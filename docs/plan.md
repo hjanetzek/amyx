@@ -51,10 +51,21 @@ Consequences:
   SOF clock will drift against it, so the audio function has to be
   **asynchronous**, with the device as clock master and a feedback endpoint (or
   implicit feedback). The device can't follow the host because there's no APLL.
-- **DWC2 resources are tight** on the S3: there are only a few IN endpoints
-  (EP0 plus 5 IN usable at once) and about 1 KB of shared FIFO RAM. Today we use 3 IN
-  endpoints (CDC notif, CDC data, MIDI). Adding audio IN plus a feedback IN brings that
-  to 5, which is right at the limit. **Check this first (Phase 0).**
+- **DWC2 resources are tight. Measured in Phase 0** from the board's GHWCFG registers
+  (2026-11-27):
+  - GHWCFG4 INEps = 5 *including EP0*, which leaves **4 non-EP0 IN endpoints**. CDC
+    notif, CDC data and MIDI already use 3, so there's room for exactly one more:
+    audio capture. **An explicit feedback EP doesn't fit while CDC stays, so we use
+    implicit feedback.**
+  - FIFO RAM is 256 words. GHWCFG3 reports 200, but EP0's TX FIFO sits at words
+    240–255 and works. TinyUSB 0.17 allocates RX = 15 + 2·(max OUT pkt/4) + 2·6 and
+    TX = ceil(pkt/4) per IN EP. GAHBCFG.TXFELVL = 1, so TX FIFOs aren't doubled.
+  - S16 stereo at 44.1 kHz (184 B EP) needs RX 119 + TX 96 = **215 of 256 words**.
+    S32 (368 B EP) needs 348, so **S32 doesn't fit and the format is S16 only**.
+  - TinyUSB 0.17 only treats `usage == 0` IN EPs as audio data. An implicit-feedback
+    (`usage = 2`) capture EP needs a small patch to `audio_device.c`, vendored in
+    `tulip/amyboard/`; the micropython submodule isn't touched. IN flow control is
+    off, and the firmware sizes each IN packet from its own sample clock.
 - **The CV I2C bus is shared** with the OLED, `machine.I2C`, the CV read task and the
   CV DAC writes that run on the audio thread. MIDI-to-CV must not add blocking I2C
   writes on the audio thread. It goes through a single CV writer task instead
@@ -82,13 +93,13 @@ Consequences:
 Device (IAD, class MISC/COMMON/IAD), VID:PID caf0:40xx (new PID for expander mode)
 ├─ IAD → CDC ACM                 itf 0,1   EP 0x81 notif, 0x02/0x82 data   (REPL, kept)
 ├─ IAD → UAC2 Audio function     itf 2,3,4
-│   ├─ itf 2  AudioControl       (Clock Source: internal fixed, Input/Output Terminals,
-│   │                             Feature Unit: mute/volume per direction)
-│   ├─ itf 3  AudioStreaming OUT  alt0 = zero-bw, alt1 = 2ch/24-in-32, alt2 = 2ch/16bit
-│   │                             EP 0x03 iso OUT async  + EP 0x83 iso IN feedback
-│   └─ itf 4  AudioStreaming IN   alt0 = zero-bw, alt1 = 2ch/24-in-32, alt2 = 2ch/16bit
-│                                 EP 0x84 iso IN async
-└─ IAD → MIDI (AC + MS)          itf 5,6   EP 0x05 / 0x85 bulk, 3 embedded+3 external jacks
+│   ├─ itf 2  AudioControl       (Clock Source: internal fixed, Input/Output Terminals;
+│   │                             Feature Unit mute/volume later, not in Phase 0)
+│   ├─ itf 3  AudioStreaming OUT  alt0 = zero-bw, alt1 = 2ch/S16
+│   │                             EP 0x03 iso OUT async (no explicit feedback EP)
+│   └─ itf 4  AudioStreaming IN   alt0 = zero-bw, alt1 = 2ch/S16
+│                                 EP 0x83 iso IN async, usage = implicit feedback
+└─ IAD → MIDI (AC + MS)          itf 5,6   EP 0x04 / 0x84 bulk, 3 embedded+3 external jacks
       cable 0 "AMYboard Synth"   → amy MIDI input / AMY MIDI out
       cable 1 "AMYboard DIN"     ↔ UART1 TRS jacks (thru, no synth)
       cable 2 "AMYboard CV"      ↔ CV engine (§3.4)
@@ -101,16 +112,18 @@ Device (IAD, class MISC/COMMON/IAD), VID:PID caf0:40xx (new PID for expander mod
   runs at (44.1 kHz). The clock source reports a single discrete rate, so
   there's no resampling on the device. 48 kHz is deliberately not offered; it would mean
   re-clocking AMY and the codecs, which is a later option (§6).
-- **Feedback**: use an explicit 10.14 feedback EP first, because Linux supports it
-  without quirks. If Phase 0 shows we're short of IN endpoints, switch to
-  **implicit feedback** (the capture endpoint paces playback), which recent kernels
-  pick up from the descriptor's usage type. Check this on the kernel versions we
-  target.
-- **Format**: offer only formats SDL3 can open on a raw `hw:` device without
-  conversion: **S32_LE (24-in-32, 4-byte subslots)** and **S16_LE**. No packed 3-byte
-  24-bit, because SDL3 has no matching `SDL_AUDIO_*` format, so it would force `plughw:`.
-  At 44.1 kHz, S32 stereo is at most 360 B per packet and S16 at most 180 B. If the DWC2
-  FIFO budget (Phase 0) can't fit S32 in both directions, ship S16 only.
+- **Feedback: implicit (decided in Phase 0, see §1)**. The capture EP paces playback.
+  Linux's generic UAC2 detection (`sound/usb/implicit.c`) requires:
+  - the playback AS interface N to have one iso OUT EP with sync type async;
+  - interface N+1, at the same alt setting number, to have an iso IN EP with usage
+    *implicit feedback*.
+
+  Playback therefore only runs while capture is streaming. The kernel starts capture
+  itself when playback opens.
+- **Format: S16_LE only (decided in Phase 0, see §1)**. SDL3 can open this on a raw
+  `hw:` device without conversion. S32 (24-in-32) doesn't fit the DWC2 FIFO RAM while
+  CDC and MIDI are present. Packed 3-byte 24-bit is out anyway, because SDL3 has no
+  matching format. Getting 24-bit later would mean dropping CDC in expander mode.
 - **New PID / product string** for expander mode, so the host tooling (and
   WebMIDI pages that expect the 1-cable layout) can tell the two modes apart.
   MIDI port names come from the jack string descriptors, which
@@ -397,30 +410,57 @@ without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 
 ## 6. Open questions / risks
 
-1. **DWC2 endpoint/FIFO budget.** If CDC, UAC2 in/out, feedback and MIDI don't all
-   fit, the options are implicit feedback, dropping CDC in expander mode (with the
-   REPL over a MIDI SysEx tunnel instead), or 16-bit only.
-2. **Single ALSA client (decided).** Only one process can use the expander at a time.
+1. **DWC2 endpoint/FIFO budget (resolved in Phase 0).** It fits only with implicit
+   feedback and S16, at 215 of 256 FIFO words. Dropping CDC in expander mode, with the
+   REPL over a SysEx tunnel instead, remains the escape hatch if we need 24-bit or an
+   explicit feedback EP.
+2. **Deferred option: expander mode without CDC, with the REPL over MIDI.** Not planned
+   for Phases 0–2, where CDC stays as an independent console for USB debugging, and the
+   default firmware mode (CDC + MIDI, no audio) serves as "dev mode".
+   - **What it frees:** 2 IN EPs (CDC notif and data) and 18 FIFO words. That makes room
+     for an **explicit feedback EP**, so playback no longer depends on capture. S16 with
+     explicit FB uses 198 of 256 words.
+   - **What it doesn't buy:** 24-bit/S32. TinyUSB reserves RX FIFO space for 2 of the
+     largest OUT packets, so S32 needs 336 words. It would fit only with an additional
+     patch to `calc_grxfsiz` that reserves 1 packet (244 words), which is untested and
+     risky for iso OUT.
+   - **Cost:**
+     - REPL bytes travel as 7-bit SysEx on a dedicated MIDI cable ("AMYboard REPL"),
+       because raw 8-bit bytes only survive ALSA rawmidi, not CoreMIDI, Windows or
+       WebMIDI.
+     - Firmware: the cable-aware MIDI demux from Phase 2 must feed that cable into
+       MicroPython's stdin ring, including Ctrl-C keyboard interrupts.
+     - Host: `amyx-test repl` has to bridge the tunnel to a pty, so `mpremote` and
+       `picocom` keep working.
+     - The 1200-bps bootloader touch is replaced by a SysEx "reboot to bootloader"
+       command (`machine.bootloader()`).
+   - **Bonus:** a browser REPL over WebMIDI on amyboard.com.
+   - **Revisit if:** playback-only use without a running capture stream matters, a host
+     handles implicit feedback badly, or 24-bit becomes worth the RX FIFO patch.
+   - **Regardless of this decision**, the SysEx control channel (§2.2, §3.4) must include
+     "reboot to default mode" and "reboot to bootloader", so a board in expander mode is
+     always recoverable without the REPL.
+3. **Single ALSA client (decided).** Only one process can use the expander at a time.
    That's fine for the target program. If multiple clients are needed later, add a
    PipeWire profile: its default graph rate is 48 kHz, so it would need 44100 in
    `default.clock.allowed-rates` to avoid resampling. SDL3's ALSA backend period/buffer
    choices set the latency floor. If that's too high, the fallback is a thin
    direct-alsa-lib backend behind the same API.
-3. **SDL3 device selection on ALSA.** It's unverified whether SDL3's ALSA enumeration
+4. **SDL3 device selection on ALSA.** It's unverified whether SDL3's ALSA enumeration
    lists the card's `hw:` device, and which default-device hint the pinned SDL3
    version honours. The Phase 0 spike must confirm one of the two routes in §4.1.
-4. **CPU headroom.** USB iso servicing and ring copies run alongside AMY rendering on
+5. **CPU headroom.** USB iso servicing and ring copies run alongside AMY rendering on
    the same cores. Should expander mode cap AMY's polyphony?
-5. **I2C contention** between the OLED flush, CV reads and CV writes. The writer task
+6. **I2C contention** between the OLED flush, CV reads and CV writes. The writer task
    plus the existing background I2C queue (`i2c_bg_task`) should be enough, but this
    needs measuring under load.
-6. **CV in resolution.** The bench calibration gives raw = 20080 + 2003·V, which is about
+7. **CV in resolution.** The bench calibration gives raw = 20080 + 2003·V, which is about
    125 real 12-bit LSB per volt (about 8 mV/LSB, or about 10 LSB per semitone). That's
    enough for CV→note quantization, but it needs hysteresis against noise, and inputs
    above +6.3 V clip.
-7. **Mode UX on Windows.** A new PID means a fresh driver binding. Keep the IAD layout
+8. **Mode UX on Windows.** A new PID means a fresh driver binding. Keep the IAD layout
    identical in style to today's descriptor to avoid the "shows up only as a sound
    card" problem.
-8. **AMY submodule changes** (audio-out mix hook, cable-aware USB MIDI, UART thru flag)
+9. **AMY submodule changes** (audio-out mix hook, cable-aware USB MIDI, UART thru flag)
    have to follow the AMY PR → test → merge → pin flow in `CLAUDE.md`, including
    refreshing `amy_kwmap.h` and the refdocs when the pin moves.
