@@ -17,8 +17,9 @@ Two deliverables:
    next to the existing CDC REPL.
 2. **Linux host side** — no kernel driver (the device must be class-compliant
    and work with `snd-usb-audio`), used through **plain ALSA by a single client**
-   (no PipeWire/JACK at first). The host test app is written against **SDL3** (directly, not through `sdl2-compat`), the
-   same audio stack as the program that will drive the expander.
+   (no PipeWire/JACK at first). The target program is a C++ app using **RtAudio +
+   RtMidi on ALSA** (§4.1), and the host test app `amyx-test` uses the same stack.
+   SDL3 is kept as a comparison backend.
 
 **First target: AMYboard v1.4** (ESP32-S3-WROOM-1, 16 MB flash + octal PSRAM, as in
 `boards/AMYBOARD/sdkconfig.board`). Later revisions only need re-validation (§1.1).
@@ -282,53 +283,68 @@ scope for v1.
 
 ### 4.1 Host audio/MIDI stack (same as the target program)
 
-The program that will use the expander is SDL-based, so the test app uses exactly
-the same path. Anything that works in the test app then works in the real program.
+The program that will drive the expander is a **C++ application**. The test app uses
+the same stack, so anything that works in `amyx-test` works in the real program.
+**Decided 2026-11-28: RtAudio + RtMidi on ALSA.** SDL3 is kept only as a comparison
+backend in `amyx-test`; measurements are in §6.
 
-- **Audio: SDL3**, linked directly (`pkg-config sdl3`), not SDL2 through
-  `sdl2-compat`, which is what distros like Arch/CachyOS now ship as "SDL2". Use
-  `SDL_HINT_AUDIO_DRIVER=alsa`. (The Tulip Desktop builds,
-  `tulip/shared/desktop/unix_display.c`, are still SDL2. That doesn't matter here; the
-  test app only has to match the program that will drive the expander.)
-  - **Device selection**: SDL3 opens devices by `SDL_AudioDeviceID` from enumeration
-    (`SDL_GetAudioPlaybackDevices` / `SDL_GetAudioRecordingDevices`), not by an
-    arbitrary ALSA name. Two routes, to be settled in the Phase 0 spike:
-    1. Pick the enumerated device whose name matches the AMYboard card, if SDL3's
-       ALSA backend lists the card's `hw:` device.
-    2. Otherwise, point the ALSA default device at the card
-       (`SDL_HINT_AUDIO_ALSA_DEFAULT_DEVICE` = `hw:CARD=AMYboard,DEV=0`) and open
-       `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK` / `_RECORDING`.
-    Either way, never let it resolve to the system `default`, which may go through
-    dmix or a sound server. Check the hint names against the SDL3 version we pin.
-  - **Format**: SDL3 always puts an `SDL_AudioStream` between the app and the device,
-    so a conversion can't be refused at open time. Instead, after opening, read the
-    device's real format with `SDL_GetAudioDeviceFormat()` and assert that it's
-    44100 / 2 ch / `SDL_AUDIO_S32` (or `S16`). Then create the stream with that same
-    spec on both sides, so the stream is a plain passthrough with no resampling or
-    conversion. A mismatch is a hard error.
-  - **Buffer size**: `SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES` = 128 or 256 (256 = one AMY
-    block), set before opening. Read back the actual frame count from
-    `SDL_GetAudioDeviceFormat()`. Measure latency against xruns at both sizes.
-  - **Threading**: use `SDL_OpenAudioDeviceStream()` with a get/put callback on each
-    stream, one for playback and one for recording. The app keeps its own frame
-    counter per stream to measure round-trip delay and drift. Use
-    `SDL_GetAudioStreamQueued()` to keep the playback queue at about one buffer, so the
-    stream adds no extra latency.
-- **MIDI: ALSA rawmidi** (alsa-lib), because SDL has no MIDI API. `snd-usb-audio`
-  exposes each USB-MIDI cable as a subdevice of one rawmidi device:
-  `hw:AMYboard,0,0` = Synth, `,0,1` = DIN, `,0,2` = CV. rawmidi is the lowest-latency,
-  single-client route, and matches the "no server" choice. Open it non-blocking and
-  poll it from the app's own thread.
-  - Wrap this in a small C module, `amyx_midi.c` (open by cable index or port name,
-    send, and a receive callback), so the real program can use the same file.
+- **Audio: RtAudio ≥ 6.0.1, `LINUX_ALSA` API**, on `hw:CARD=AMYboard,DEV=0`.
+  RtAudio names it "AMYboard (USB Audio)" and opens `hw:AMYboard,0`, a real hw device,
+  not plug or dmix.
+  - **One output-only stream plus one input-only stream. Never RtAudio's duplex
+    stream.** Its single linked thread starts with an empty playback buffer and then
+    writes one period per period read. Playback runs behind the hardware about 99% of
+    the time, and because RtAudio sets ALSA's stop/silence thresholds, those xruns are
+    never reported: 11,898 hidden playback xruns in 120 s at 256×2. With split streams
+    the output thread blocks on a full buffer. Both RtAudio instances must list
+    devices before either one opens, because RtAudio skips busy devices.
+  - **Format:** S16 / 2 ch / 44100, interleaved, so `doConvertBuffer` is false and
+    RtAudio does no conversion. RtAudio picks the *nearest* rate rather than failing, so
+    the app must refuse the stream unless the opened rate is exactly 44100.
+  - **Buffering:** `bufferFrames` = 128 and `numberOfBuffers` = 2, which sets the
+    ALSA period count (about 2.9 ms per period). 64×2 is also clean.
+  - **Priority:** `RTAUDIO_SCHEDULE_REALTIME`, priority about 70, which gives SCHED_RR
+    via the `audio` group's rtprio limit. RtAudio silently falls back to normal
+    scheduling if that isn't allowed, so check it.
+  - **Xruns:** detect them from `/proc/asound/<card>/pcm0{p,c}/sub0/status`
+    (`avail_max`, negative delay), not from RtAudio's status flags (see above).
+  - **Measured on the desktop:** split streams were clean at all 64–384 frames ×
+    2/3 periods, with and without RT. A 1 h soak at 128×2 with RT 70 gave 0 xruns, 0
+    discontinuities, −11 ppm, and the device missed 0 frames in 3.6 M OUT packets.
+    Re-measure on each real host.
+- **JACK route (optional): RtAudio `UNIX_JACK`**, e.g. through `pipewire-jack`, for
+  use inside a sound-server graph. This works, but the graph must run at 44.1 kHz
+  (desktop test, quantum 256: about 24 ms latency, no resampling). At 48 kHz PipeWire
+  resamples the board and RtAudio uses the server quantum (about 48 ms). It isn't the
+  expander default, and it needs the WirePlumber disable rule (§4.3) switched off.
+- **MIDI: RtMidi ≥ 6.0, ALSA sequencer API**, with the `<card name>:` port; the N-th
+  port is cable N. The sequencer is shareable, so other clients don't block it with
+  EBUSY. This needs `CONFIG_SND_SEQUENCER` and `snd-seq-midi` in the host kernel
+  (being added to the ODROID-N2 kernel, §4.5).
+  - Fallback: **ALSA rawmidi** via `amyx_midi.c`. `snd-usb-audio` exposes each cable as
+    a subdevice: `hw:AMYboard,0,0` = Synth, `,0,1` = DIN, `,0,2` = CV. It's the lowest
+    latency, but single-client: it fails with EBUSY if a sequencer client such as
+    `snd-seq-midi` subscribers holds the substream.
+- **Host build requirements** (for nura-builds): rtaudio ≥ 6.0.1 built with ALSA and
+  JACK (meson `-Dalsa=enabled -Djack=enabled`); rtmidi ≥ 6.0 with ALSA (cmake
+  `-DRTMIDI_API_ALSA=ON`, JACK optional); alsa-lib; libjack or pipewire-jack only for the
+  JACK route; sdl3 only for amyx-test's comparison backend.
+- **SDL3 (comparison backend only):** its ALSA backend always uses 2 periods and polls
+  with 1–5 ms sleeps, so it is clean only at ≥384 frames per period. Enumerated devices
+  open as `sysdefault:` names, which alsa-lib rejects, so select the device with the
+  `SDL_HINT_AUDIO_ALSA_DEFAULT_{,PLAYBACK_,RECORDING_}DEVICE` hints. Use one buffer per
+  callback thread. Relevant for SDL-based apps like MicroDexed-touch: they need
+  `SDL_AUDIO_DEVICE_SAMPLE_FRAMES` ≥ 384.
 - **Device exclusivity**: if a desktop sound server is running, it will grab the card.
   The udev rule in §4.3 sets `PULSE_IGNORE=1` / `ACP_IGNORE=1` on the AMYboard so
   PipeWire/Pulse leave it alone. Otherwise the test app reports `EBUSY` clearly.
 
-### 4.2 `amyx-test`: SDL test app (new, `tools/amyboard-usbif/`)
+### 4.2 `amyx-test`: test app (`tools/amyboard-usbif/`, backends rtaudio-alsa / rtaudio-jack / sdl)
 
-A C program built with SDL3 and alsa-lib, using a plain Makefile with `pkg-config sdl3 alsa`.
-It has an SDL window for interactive use and headless subcommands for CI and hwci.
+A C/C++ program (alsa-lib, RtAudio, RtMidi, SDL3; plain Makefile with
+`pkg-config sdl3 alsa rtaudio rtmidi`). The backend is chosen with
+`--backend rtaudio-alsa|rtaudio-jack|sdl` and `--midi rtmidi|rawmidi`. It has headless
+subcommands for CI and hwci; an SDL window for interactive use is planned.
 
 **Interactive mode (window)**
 - Input/output level meters, plus a scope view of the capture stream.
@@ -405,14 +421,14 @@ What the overlay shows (`0001-…s3ve3g-full-device-tree.patch`, the kernel conf
   - The phone runs PipeWire + WirePlumber for its own card (Pro Audio profile, 48 kHz,
     quantum 960; ALSA `default` → PipeWire), and that stays as it is.
   - The AMYboard card is excluded from PipeWire and opened **exclusively as `hw:`** by
-    the SDL3 program (route (b), §4.1).
+    the target program (RtAudio `LINUX_ALSA`, §4.1).
   - `amyboard-usbif` ships the udev ENV flags plus a WirePlumber rule that disables the
     `caf0` device.
   - `bringup-check.sh` verifies that no PipeWire node exists for it and that its PCM is
     owned only by our process.
-- **CPU:** a quad Cortex-A7 is plenty for SDL3 at 44.1 kHz/S16. Choose the period size
-  on the phone itself: on the desktop, SDL3 needed 512 frames or more for clean capture
-  (§6).
+- **CPU:** a quad Cortex-A7 is plenty for 44.1 kHz/S16. Choose the period size on the
+  phone itself: on the desktop, RtAudio split streams were clean from 64×2 and SDL3 from
+  384 (§4.1).
 - **To check on the AMYboard side:** it must enumerate **without its own USB VBUS** when
   powered from Eurorack. The ESP32-S3 PHY needs a forced VBUS-valid in device mode;
   confirm MicroPython's `usb.c` PHY setup does that.
@@ -428,29 +444,44 @@ the kernel and device.
    (`lsusb`, `caf0:4019`).
 2. `/proc/asound/AMYboard/stream0` reports implicit feedback, and ehci shows no
    split-iso errors in dmesg.
-3. Cross-build `amyx-test` for armv7 (Alpine/pmOS has SDL3 and alsa-lib). Run `list`,
-   then `meter --frames 512/1024` and playback-only `aplay`.
+3. Build `amyx-test` for armv7 via nura-builds (alsa-lib, rtaudio, rtmidi, sdl3). Run
+   `list`, then `meter --backend rtaudio-alsa --split --frames 128/256 --rt 70`, SDL at
+   384/512 for comparison, and playback-only `aplay`.
 4. Injected-VBUS power: the phone charges while staying host, and the AMYboard is
    powered.
 
-### 4.5 Other embedded Linux hosts
+### 4.5 Development host: ODROID-N2, and other embedded Linux hosts
+
+**ODROID-N2** (Nura edge aarch64, systemd, kernel 7.2.14) is now the AMYboard
+development host. Its USB-A host port avoids the S3's OTG, role and VBUS issues, while
+the S3 (§4.4) remains a target.
+- It enumerates the board as `caf0:4019`: card `AMYboard`, `stream0` reports implicit
+  feedback, and MIDI is `hw:1,0,0`.
+- The kernel is being rebuilt with the **ALSA sequencer** (`SND_SEQUENCER`,
+  `snd-seq-midi`) for RtMidi. Until then, MIDI there is rawmidi only.
+- MicroDexed-touch on the N2 uses SDL ALSA at 44.1 kHz through a plug PCM. Keep the
+  plug a pure passthrough (S16_LE/2ch/44100) and use ≥384-frame periods (§4.1, SDL3).
+- Test packaging of `amyx-test` for aarch64 goes through nura-builds.
+
+Other embedded hosts:
 
 The same setup should also work on a Raspberry Pi or similar board used as the host
 (for example, a headless MIDI/CV brain in a rack). Test on Raspberry Pi OS (dwc_otg
 / xHCI on the Pi 4/5). Behind Pi USB hubs there's a known risk of FS iso
 endpoints sharing a TT, which needs checking. `amyx-test` headless mode must run
-without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
+without a display (no video subsystem).
 
 ### 4.6 Test harness (driven by `amyx-test`)
 
 - **Enumeration**: parse the descriptors with `lsusb -v`, and check that
   `snd-usb-audio` creates the PCM playback/capture devices and 3 rawmidi subdevices
   with the expected names (`amyx-test list`).
-- **Format check**: SDL3 opens the AMYboard `hw:` device, and `SDL_GetAudioDeviceFormat()`
-  reports 44100/2ch/S32 (and S16). Any mismatch between the stream and device
-  spec, which means SDL is converting, counts as a failure.
-- **Audio loopback**: patch line out to line in, then play a sweep or MLS through SDL
-  and record it through SDL capture. Measure round-trip latency, THD+N and dropouts
+- **Format check**: the opened AMYboard `hw:` device reports exactly 44100/2ch/S16 in
+  `/proc/asound/.../hw_params`, and the backend does no conversion (RtAudio
+  `doConvertBuffer` false; SDL stream spec equals device spec). Anything else counts as
+  a failure.
+- **Audio loopback**: patch line out to line in, then play a sweep or MLS and record
+  it with the RtAudio backend (split streams). Measure round-trip latency, THD+N and dropouts
   over a **12 h soak**. Also log the device feedback value to confirm there's no
   long-term drift.
 - **MIDI**: echo tests on each rawmidi subdevice, SysEx sizes up to the 768 B WebMIDI
@@ -468,11 +499,11 @@ without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working (and smoke-tested on macOS/Windows); SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
-| **0b. Phone host (s3ve3g)** | §4.4 checklist: OTG role via SM5502, enumeration through ChipIdea/EHCI-TT, `amyx-test` on armv7, injected-VBUS power | Phone enumerates the AMYboard as host while charging; playback-only and duplex run at 44100 frames/s through SDL3 |
+| **0b. Phone host (s3ve3g)** | §4.4 checklist: OTG role via SM5502, enumeration through ChipIdea/EHCI-TT, `amyx-test` on armv7, injected-VBUS power | Phone enumerates the AMYboard as host while charging; playback-only and duplex run at 44100 frames/s through RtAudio (split streams) |
 | **1. Audio path** | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented |
 | **2. Multi-cable MIDI** | 3 cables, DIN thru, cable-aware gadget parser (amy PR) | Cable echo tests pass; WebMIDI editor still works in default mode |
 | **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
-| **4. Host tooling** | Full `amyx-test` (window + headless), `amyx_midi.c`, udev rules, docs | Fresh Linux box with no sound server: plug in, and an SDL program opens audio and all 3 MIDI cables with no extra setup |
+| **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
 | **5. Hardening/release** | hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
 ---
@@ -512,11 +543,25 @@ without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 3. **Single ALSA client (decided).** Only one process can use the expander at a time.
    That's fine for the target program. If multiple clients are needed later, add a
    PipeWire profile: its default graph rate is 48 kHz, so it would need 44100 in
-   `default.clock.allowed-rates` to avoid resampling. SDL3's ALSA backend period/buffer
-   choices set the latency floor. If that's too high, the fallback is a thin
-   direct-alsa-lib backend behind the same API.
-4. **SDL3 device selection on ALSA.** It's unverified whether SDL3's ALSA enumeration
-   lists the card's `hw:` device, and which default-device hint the pinned SDL3
+   `default.clock.allowed-rates` to avoid resampling. SDL3's ALSA backend sets the
+   latency floor. **Measured 2026-11-27 (desktop, AMYboard, SDL 3.4.20):**
+   - SDL3 always uses exactly 2 periods and polls availability with 1–5 ms sleeps
+     instead of waiting for period wakeups.
+   - The **smallest clean period is 384 frames** (8.7 ms; 512 frames for margin). At
+     256 frames (one AMY block) it loses data even capture-only, and SCHED_FIFO on SDL's
+     audio threads reduces the loss without fixing it.
+   - A plain alsa-lib blocking duplex loop on the same device is clean at 256×2, 128×2
+     and 64×2.
+   - **So: target program settings are 384–512 frames, with separate buffers per
+     callback thread. If the target needs ≤256 frames, the fallback is a thin
+     direct-alsa-lib backend behind the same API.** Re-measure on the phone (Cortex-A7)
+     in Phase 0b.
+4. **SDL3 device selection on ALSA (resolved).** SDL3's enumerated names open as
+   `sysdefault:CARD=…,DEV=…`, which alsa-lib 1.2.16 rejects, and they're not `hw:` anyway.
+   Use the `SDL_HINT_AUDIO_ALSA_DEFAULT_{,PLAYBACK_,RECORDING_}DEVICE` hints, set to
+   `hw:CARD=<id>,DEV=0` (route (b)). Original note: it was unverified whether SDL3's ALSA
+   enumeration lists the card's `hw:` device, and which default-device hint the pinned
+   SDL3
    version honours. The Phase 0 spike must confirm one of the two routes in §4.1.
 5. **CPU headroom.** USB iso servicing and ring copies run alongside AMY rendering on
    the same cores. Should expander mode cap AMY's polyphony?

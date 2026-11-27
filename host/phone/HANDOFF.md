@@ -6,6 +6,10 @@ jeff@192.168.178.101`), and usb0 is down. Install on the phone only with the use
 go-ahead. `device-testing` owns the kernel and the switch-over.
 
 ## 1. Build
+- Build requirements for `amyx-test` and the target app: alsa-lib; rtaudio ≥ 6.0.1
+  with ALSA and JACK (meson `-Dalsa=enabled -Djack=enabled`); rtmidi ≥ 6.0 with ALSA
+  (cmake `-DRTMIDI_API_ALSA=ON`); sdl3 only for the comparison backend. The kernel needs
+  the ALSA sequencer (`SND_SEQUENCER`, `snd-seq-midi`) for RtMidi.
 - After tulipcc is pushed: set `_commit` in `nura-builds/aports/base/amyboard-usbif/APKBUILD`
   to a commit that contains `tools/amyboard-usbif/{phone,linux}`, run `abuild checksum`,
   then `tools/vm-deploy.sh -d s3 -b amyboard-usbif`.
@@ -29,9 +33,11 @@ go-ahead. `device-testing` owns the kernel and the switch-over.
 ## 4. Checks, in order
 1. `amyboard-bringup-check`: PASS for 1a-c, 2a/2b and 5a/5b.
 2. `amyx-test list --no-sdl`, then `amyx-test list`.
-3. `amyx-test meter --no-capture --tone --frames 512 --seconds 30`, then with 1024.
-4. Duplex: `amyx-test meter --frames 512 --seconds 60`. Expect f 440, disc 0, ppm within
-   ±1000, exit 0.
+3. `amyx-test meter --backend rtaudio-alsa --split --no-capture --tone --frames 128 --rt 70 --seconds 30`.
+4. Duplex: `amyx-test meter --backend rtaudio-alsa --split --frames 128 --rt 70 --seconds 60`,
+   then 256. Expect f 440, disc 0, ppm within ±1000, exit 0. For comparison:
+   `--backend sdl --frames 384` and `512`. Never use RtAudio's non-split duplex mode,
+   which silently starves playback.
 5. `aplay -D hw:CARD=AMYboard,DEV=0 -f S16_LE -r 44100 -c 2 <wav>`
 6. MIDI: `amyx-test midi-mon --sub 0` / `midi-send`. If check 5c reports an owner PID,
    unsubscribe the ALSA sequencer client (MDT / PipeWire Midi-Bridge) from the AMYboard

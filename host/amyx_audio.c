@@ -5,8 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static void seterr(char *err, size_t n, const char *fmt, ...)
 {
@@ -266,71 +264,9 @@ bool amyx_audio_open(amyx_audio *a, const amyx_audio_config *cfg, char *err, siz
     return false;
 }
 
-/* Is `pid` a thread of this process? ALSA records the opening thread's pid. */
-static bool pid_is_ours(long pid)
-{
-    char p[64];
-    struct stat st;
-    snprintf(p, sizeof p, "/proc/self/task/%ld", pid);
-    return pid > 0 && stat(p, &st) == 0;
-}
-
-static bool sub_status(const amyx_audio *a, bool playback, const char *file, char *buf, size_t len)
-{
-    char path[128];
-    snprintf(path, sizeof path, "/proc/asound/card%d/pcm%d%c/sub0/%s", a->card.index, AMYX_PCM_DEVICE,
-             playback ? 'p' : 'c', file);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return false;
-    size_t n = fread(buf, 1, len - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    return true;
-}
-
-static long owner_pid(const amyx_audio *a, bool playback, char *state, size_t statelen)
-{
-    char buf[1024];
-    if (state && statelen)
-        snprintf(state, statelen, "?");
-    if (!sub_status(a, playback, "status", buf, sizeof buf))
-        return -1;
-    char *s = strstr(buf, "state:");
-    if (s && state) {
-        s += 6;
-        while (*s == ' ')
-            s++;
-        snprintf(state, statelen, "%.*s", (int)strcspn(s, "\n"), s);
-    }
-    char *o = strstr(buf, "owner_pid");
-    if (!o)
-        return 0;
-    o = strchr(o, ':');
-    return o ? strtol(o + 1, NULL, 10) : 0;
-}
-
 bool amyx_audio_alsa_hw_params(const amyx_audio *a, bool playback, char *out, size_t len)
 {
-    char buf[1024];
-    if (!a->have_card || !sub_status(a, playback, "hw_params", buf, sizeof buf))
-        return false;
-    /* compact "key: value\n" lines into "key=value " */
-    size_t o = 0;
-    for (char *p = buf; *p && o + 2 < len; p++) {
-        if (*p == '\n')
-            out[o++] = ' ';
-        else if (*p == ':' && p[1] == ' ') {
-            out[o++] = '=';
-            while (p[1] == ' ')
-                p++;
-        } else
-            out[o++] = *p;
-    }
-    while (o && out[o - 1] == ' ')
-        o--;
-    out[o] = 0;
-    return true;
+    return a->have_card && amyx_pcm_proc_compact(a->card.index, playback, "hw_params", out, len);
 }
 
 bool amyx_audio_start(amyx_audio *a, char *err, size_t errlen)
@@ -346,26 +282,10 @@ bool amyx_audio_start(amyx_audio *a, char *err, size_t errlen)
     if (!a->have_card || !driver_is_alsa())
         return true;
     /* Anti-fallback check: the card's hw substreams must be owned by us. */
-    for (int dir = 0; dir < 2; dir++) {
-        bool playback = dir == 0;
-        if (playback ? !a->play : !a->rec)
-            continue;
-        long pid = -1;
-        char state[64] = "?";
-        for (int tries = 0; tries < 50; tries++) {
-            pid = owner_pid(a, playback, state, sizeof state);
-            if (pid_is_ours(pid))
-                break;
-            SDL_Delay(10);
-        }
-        if (!pid_is_ours(pid)) {
-            seterr(err, errlen, "%s: /proc/asound/card%d/pcm%d%c/sub0 is not opened by this process "
-                   "(owner_pid=%ld, state=%s) - SDL did not open the AMYboard hw device",
-                   playback ? "playback" : "recording", a->card.index, AMYX_PCM_DEVICE, playback ? 'p' : 'c',
-                   pid, state);
-            return false;
-        }
-    }
+    if (a->play && !amyx_pcm_check_owner(a->card.index, true, 500, err, errlen))
+        return false;
+    if (a->rec && !amyx_pcm_check_owner(a->card.index, false, 500, err, errlen))
+        return false;
     return true;
 }
 

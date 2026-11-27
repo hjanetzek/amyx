@@ -1,16 +1,22 @@
 /* amyx-test - Phase 0 host test tool for the AMYboard USB expander.
  *
- *   amyx-test list      [--no-sdl] [--skip-card ID]
- *   amyx-test meter     [--seconds N] [--frames 128|256] [--device-id ID]
+ *   amyx-test list      [--no-sdl] [--skip-card ID] [--rtaudio] [--rtmidi]
+ *   amyx-test meter     [--backend sdl|rtaudio-alsa|rtaudio-jack] [--seconds N] [--frames N]
+ *                       [--periods N] [--split] [--jack-match STR] [--device-id ID]
  *                       [--route auto|enum|hint|sysdefault] [--tone|--silence]
  *                       [--tone-freq HZ] [--level DBFS] [--no-playback] [--no-capture]
- *                       [--disc-thresh PCT] [-v] [--test-rate HZ]
- *   amyx-test midi-mon  [--device-id ID] [--dev D] [--sub N] [--seconds N]
- *   amyx-test midi-send [--device-id ID] [--dev D] [--sub N] HEX...
+ *                       [--disc-thresh PCT] [--dump FILE.wav] [--rt PRIO] [-v] [--test-rate HZ]
+ *   amyx-test midi-mon  [--midi rawmidi|rtmidi] [--device-id ID] [--dev D] [--sub N]
+ *                       [--port-match STR] [--seconds N]
+ *   amyx-test midi-send [--midi rawmidi|rtmidi] ... HEX...
  *   amyx-test selftest
  *
  * See README.md. */
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -24,9 +30,29 @@
 #include "amyx_audio.h"
 #include "amyx_card.h"
 #include "amyx_midi.h"
+#include "amyx_rtaudio.h"
+#include "amyx_rtmidi.h"
 
 static volatile sig_atomic_t g_stop;
 static int g_rate = AMYX_RATE;
+static int g_rt_prio; /* --rt N: SCHED_FIFO priority for SDL's audio device threads, 0 = leave alone */
+
+/* Called at the top of each audio callback: on the first call, move the
+ * calling SDL device thread to SCHED_FIFO. SDL 3.4.20 on Linux leaves its
+ * audio threads at SCHED_OTHER (it only renices them), and
+ * SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL did not change that here. */
+static void maybe_rt(bool *done)
+{
+    if (*done || g_rt_prio <= 0)
+        return;
+    *done = true;
+    struct sched_param sp = {.sched_priority = g_rt_prio};
+    int e = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (e)
+        fprintf(stderr, "warning: SCHED_FIFO %d for audio thread: %s (needs rtprio rlimit, e.g. @audio)\n", g_rt_prio,
+                strerror(e));
+}
+
 static double g_disc_frac = 0.01; /* discontinuity threshold, fraction of window peak */
 static void on_sigint(int s)
 {
@@ -177,12 +203,16 @@ static void list_sdl(const amyx_card *cards, int ncards)
 
 static int cmd_list(int argc, char **argv)
 {
-    bool sdl = true;
+    bool sdl = true, rta = false, rtm = false;
     const char *skip[8];
     int nskip = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--no-sdl"))
             sdl = false;
+        else if (!strcmp(argv[i], "--rtaudio"))
+            rta = true;
+        else if (!strcmp(argv[i], "--rtmidi"))
+            rtm = true;
         else if (!strcmp(argv[i], "--skip-card") && i + 1 < argc && nskip < 8)
             skip[nskip++] = argv[++i];
         else {
@@ -213,6 +243,17 @@ static int cmd_list(int argc, char **argv)
     printf("%d AMYboard card(s) found\n", namy);
     if (sdl)
         list_sdl(cards, n);
+    if (rta) {
+        printf("\nRtAudio %s devices, API alsa (RtAudio opens each device to probe it; busy ones are skipped):\n",
+               amyx_rt_version());
+        amyx_rt_list(AMYX_RT_ALSA);
+        printf("RtAudio devices, API jack:\n");
+        amyx_rt_list(AMYX_RT_JACK);
+    }
+    if (rtm) {
+        printf("\nRtMidi ports (ALSA sequencer):\n");
+        amyx_rtmidi_list();
+    }
     return namy ? 0 : 3;
 }
 
@@ -253,28 +294,44 @@ typedef struct {
     SDL_Mutex *lock;
     cap_state cap;
     play_state play;
-    int16_t buf[8192];
+    /* Separate buffers: the playback and recording callbacks run concurrently
+     * on two SDL device threads. (Sharing one buffer here let the playback
+     * callback overwrite capture data with silence mid-analysis.) */
+    bool play_rt, rec_rt;
+    double last_block, gap_max;        /* capture block arrival times (s); gap_max per window */
+    unsigned long in_overflow, out_underflow; /* RtAudio status flags (callbacks) */
+    int16_t pbuf[8192];
+    int16_t cbuf[8192];
+    /* --dump: raw capture, preallocated, written to a wav after the run */
+    int16_t *dump;
+    uint64_t dump_cap, dump_len; /* frames */
 } meter_ctx;
+
+static void gen_play(meter_ctx *m, int16_t *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int16_t v = (int16_t)lrint(m->play.amp * sin(m->play.phase));
+        m->play.phase += m->play.inc;
+        if (m->play.phase > 2 * M_PI)
+            m->play.phase -= 2 * M_PI;
+        out[2 * i] = out[2 * i + 1] = v;
+    }
+    SDL_LockMutex(m->lock);
+    m->play.total_frames += (uint64_t)n;
+    SDL_UnlockMutex(m->lock);
+}
 
 static void SDLCALL play_cb(void *ud, SDL_AudioStream *s, int additional, int total)
 {
     (void)total;
     meter_ctx *m = ud;
+    maybe_rt(&m->play_rt);
     int frames = additional / (int)(sizeof(int16_t) * AMYX_CHANNELS);
     while (frames > 0) {
         int n = frames > 4096 ? 4096 : frames;
-        for (int i = 0; i < n; i++) {
-            int16_t v = (int16_t)lrint(m->play.amp * sin(m->play.phase));
-            m->play.phase += m->play.inc;
-            if (m->play.phase > 2 * M_PI)
-                m->play.phase -= 2 * M_PI;
-            m->buf[2 * i] = m->buf[2 * i + 1] = v;
-        }
-        SDL_PutAudioStreamData(s, m->buf, n * (int)sizeof(int16_t) * AMYX_CHANNELS);
+        gen_play(m, m->pbuf, n);
+        SDL_PutAudioStreamData(s, m->pbuf, n * (int)sizeof(int16_t) * AMYX_CHANNELS);
         frames -= n;
-        SDL_LockMutex(m->lock);
-        m->play.total_frames += (uint64_t)n;
-        SDL_UnlockMutex(m->lock);
     }
     int q = SDL_GetAudioStreamQueued(s);
     SDL_LockMutex(m->lock);
@@ -413,29 +470,147 @@ static int cmd_selftest(void)
     return fails ? 1 : 0;
 }
 
+static void take_capture(meter_ctx *m, const int16_t *x, int frames)
+{
+    if (m->dump) {
+        uint64_t k = (uint64_t)frames;
+        if (k > m->dump_cap - m->dump_len)
+            k = m->dump_cap - m->dump_len;
+        memcpy(m->dump + m->dump_len * AMYX_CHANNELS, x, (size_t)k * AMYX_CHANNELS * sizeof(int16_t));
+        m->dump_len += k;
+    }
+    double t = now_s();
+    SDL_LockMutex(m->lock);
+    if (m->cap.t0 == 0)
+        m->cap.t0 = t;
+    else if (t - m->last_block > m->gap_max)
+        m->gap_max = t - m->last_block;
+    m->last_block = t;
+    analyze(&m->cap, x, frames);
+    SDL_UnlockMutex(m->lock);
+}
+
 static void SDLCALL rec_cb(void *ud, SDL_AudioStream *s, int additional, int total)
 {
     (void)additional;
     (void)total;
     meter_ctx *m = ud;
+    maybe_rt(&m->rec_rt);
     for (;;) {
-        int got = SDL_GetAudioStreamData(s, m->buf, (int)sizeof m->buf);
+        int got = SDL_GetAudioStreamData(s, m->cbuf, (int)sizeof m->cbuf);
         if (got <= 0)
             break;
-        int frames = got / (int)(sizeof(int16_t) * AMYX_CHANNELS);
-        SDL_LockMutex(m->lock);
-        if (m->cap.t0 == 0)
-            m->cap.t0 = now_s();
-        analyze(&m->cap, m->buf, frames);
-        SDL_UnlockMutex(m->lock);
+        take_capture(m, m->cbuf, got / (int)(sizeof(int16_t) * AMYX_CHANNELS));
+    }
+}
+
+/* RtAudio duplex callback: one thread, capture and playback of one period. */
+static void rt_duplex_cb(void *ud, int16_t *out, const int16_t *in, unsigned frames, unsigned status)
+{
+    meter_ctx *m = ud;
+    if (status & AMYX_RT_INPUT_OVERFLOW)
+        m->in_overflow++;
+    if (status & AMYX_RT_OUTPUT_UNDERFLOW)
+        m->out_underflow++;
+    if (in)
+        take_capture(m, in, (int)frames);
+    if (out)
+        gen_play(m, out, (int)frames);
+}
+
+static void put_le(FILE *f, uint32_t v, int bytes)
+{
+    for (int i = 0; i < bytes; i++)
+        fputc((int)((v >> (8 * i)) & 0xff), f);
+}
+
+static bool write_wav(const char *path, const int16_t *x, uint64_t frames, int rate)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    uint32_t data = (uint32_t)(frames * AMYX_CHANNELS * 2);
+    fwrite("RIFF", 1, 4, f);
+    put_le(f, 36 + data, 4);
+    fwrite("WAVEfmt ", 1, 8, f);
+    put_le(f, 16, 4);
+    put_le(f, 1, 2);
+    put_le(f, AMYX_CHANNELS, 2);
+    put_le(f, (uint32_t)rate, 4);
+    put_le(f, (uint32_t)rate * AMYX_CHANNELS * 2, 4);
+    put_le(f, AMYX_CHANNELS * 2, 2);
+    put_le(f, 16, 2);
+    fwrite("data", 1, 4, f);
+    put_le(f, data, 4);
+    fwrite(x, 2, (size_t)frames * AMYX_CHANNELS, f); /* host is little-endian */
+    return fclose(f) == 0;
+}
+
+/* Print scheduling policy/priority of this process's threads (to see what
+ * SDL's audio device threads actually run at). Reads /proc/self/task. */
+static void print_threads(void)
+{
+    DIR *d = opendir("/proc/self/task");
+    if (!d)
+        return;
+    struct dirent *e;
+    printf("  threads:");
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.')
+            continue;
+        char path[300], comm[64] = "?", stat[1024];
+        snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fgets(comm, sizeof comm, f))
+                comm[strcspn(comm, "\n")] = 0;
+            fclose(f);
+        }
+        snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
+        f = fopen(path, "r");
+        if (!f)
+            continue;
+        size_t n = fread(stat, 1, sizeof stat - 1, f);
+        fclose(f);
+        stat[n] = 0;
+        /* fields after ") ": 3=state ... 19=nice(field 19) 40=rt_priority 41=policy */
+        char *p = strrchr(stat, ')');
+        long fld[45] = {0};
+        int k = 3;
+        for (char *t = p ? strtok(p + 2, " ") : NULL; t && k < 45; t = strtok(NULL, " "), k++)
+            fld[k] = strtol(t, NULL, 10);
+        static const char *pol[] = {"OTHER", "FIFO", "RR", "BATCH", "ISO", "IDLE", "DEADLINE"};
+        long po = fld[41];
+        printf(" %s[%s %s%ld nice %ld]", comm, e->d_name, po >= 0 && po < 7 ? pol[po] : "?",
+               po == 1 || po == 2 ? fld[40] : 0, fld[19]);
+    }
+    closedir(d);
+    printf("\n");
+}
+
+typedef enum { BK_SDL, BK_RT_ALSA, BK_RT_JACK } backend_t;
+
+static void print_proc_pcm(int card, bool play, bool cap)
+{
+    static const char *files[] = {"hw_params", "sw_params", "status"};
+    char buf[1024];
+    for (int dir = 0; dir < 2; dir++) {
+        if (dir == 0 ? !play : !cap)
+            continue;
+        for (int f = 0; f < 3; f++)
+            if (amyx_pcm_proc_compact(card, dir == 0, files[f], buf, sizeof buf))
+                printf("  /proc/asound/card%d/pcm0%c/sub0/%-9s %s\n", card, dir == 0 ? 'p' : 'c', files[f], buf);
     }
 }
 
 static int cmd_meter(int argc, char **argv)
 {
-    int seconds = 10, frames = 256;
+    const char *dump_path = NULL, *jack_match = NULL;
+    int seconds = 10, frames = 256, periods = 2;
     double tone_freq = 1000.0, level = -30.0;
     bool tone = false, verbose = false;
+    backend_t bk = BK_SDL;
+    bool rt_split = false;
     amyx_audio_config cfg = {.route = AMYX_ROUTE_AUTO, .playback = true, .capture = true};
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -444,6 +619,24 @@ static int cmd_meter(int argc, char **argv)
             seconds = atoi(argv[++i]);
         else if (!strcmp(a, "--frames") && has)
             frames = atoi(argv[++i]);
+        else if (!strcmp(a, "--periods") && has)
+            periods = atoi(argv[++i]);
+        else if (!strcmp(a, "--backend") && has) {
+            const char *b = argv[++i];
+            if (!strcmp(b, "sdl"))
+                bk = BK_SDL;
+            else if (!strcmp(b, "rtaudio-alsa"))
+                bk = BK_RT_ALSA;
+            else if (!strcmp(b, "rtaudio-jack"))
+                bk = BK_RT_JACK;
+            else {
+                fprintf(stderr, "meter: bad --backend %s\n", b);
+                return 1;
+            }
+        } else if (!strcmp(a, "--split"))
+            rt_split = true;
+        else if (!strcmp(a, "--jack-match") && has)
+            jack_match = argv[++i];
         else if (!strcmp(a, "--device-id") && has)
             cfg.card_sel = argv[++i];
         else if (!strcmp(a, "--route") && has) {
@@ -463,6 +656,10 @@ static int cmd_meter(int argc, char **argv)
             cfg.playback = false;
         else if (!strcmp(a, "--no-capture"))
             cfg.capture = false;
+        else if (!strcmp(a, "--rt") && has)
+            g_rt_prio = atoi(argv[++i]);
+        else if (!strcmp(a, "--dump") && has)
+            dump_path = argv[++i];
         else if (!strcmp(a, "--disc-thresh") && has)
             g_disc_frac = atof(argv[++i]) / 100.0;
         else if (!strcmp(a, "--test-rate") && has)
@@ -474,8 +671,8 @@ static int cmd_meter(int argc, char **argv)
             return 1;
         }
     }
-    if (frames != 128 && frames != 256)
-        fprintf(stderr, "meter: warning: --frames %d (plan uses 128 or 256)\n", frames);
+    if (bk == BK_SDL && frames < 384)
+        fprintf(stderr, "meter: note: SDL 3.4's ALSA backend xruns below ~384 frames (see README)\n");
     if (level > -12.0) {
         fprintf(stderr, "meter: clamping --level %.1f to -12 dBFS (volume safety)\n", level);
         level = -12.0;
@@ -490,72 +687,174 @@ static int cmd_meter(int argc, char **argv)
     m.play.inc = 2 * M_PI * tone_freq / g_rate;
     m.play.amp = tone ? 32767.0 * pow(10.0, level / 20.0) : 0.0;
     cap_init(&m.cap);
-    cfg.sample_frames = frames;
-    cfg.play_cb = play_cb;
-    cfg.rec_cb = rec_cb;
-    cfg.userdata = &m;
-    cfg.verbose = verbose;
-
-    char err[768];
-    if (!amyx_audio_init(err, sizeof err)) {
-        fprintf(stderr, "error: %s\n", err);
-        return 2;
+    if (dump_path) {
+        m.dump_cap = (uint64_t)(seconds + 2) * (uint64_t)g_rate;
+        m.dump = calloc((size_t)m.dump_cap * AMYX_CHANNELS, sizeof(int16_t));
+        if (!m.dump) {
+            fprintf(stderr, "meter: out of memory for --dump\n");
+            return 1;
+        }
     }
     m.lock = SDL_CreateMutex();
-    printf("SDL %d.%d.%d, audio driver %s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
-           SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentAudioDriver());
-    amyx_audio au;
-    if (!amyx_audio_open(&au, &cfg, err, sizeof err)) {
-        fprintf(stderr, "error: %s\n", err);
-        amyx_audio_quit();
-        return 2;
-    }
-    if (au.have_card)
-        printf("card %d (%s), route %s\n", au.card.index, au.card.id, amyx_route_name(au.route_used));
-    else
-        printf("route %s (TEST ONLY: system default device, no AMYboard checks)\n", amyx_route_name(au.route_used));
-    if (au.rec)
-        printf("  recording: \"%s\" %s/%dch/%d Hz, device buffer %d frames (requested %d)\n", au.rec_name,
-               SDL_GetAudioFormatName(au.spec.format), au.spec.channels, au.spec.freq, au.rec_frames, frames);
-    if (au.play)
-        printf("  playback : \"%s\" %s/%dch/%d Hz, device buffer %d frames (requested %d), sending %s\n", au.play_name,
-               SDL_GetAudioFormatName(au.spec.format), au.spec.channels, au.spec.freq, au.play_frames, frames,
-               tone ? "tone" : "silence");
-    if (tone)
-        printf("  tone %.1f Hz at %.1f dBFS\n", tone_freq, level);
 
-    if (!amyx_audio_start(&au, err, sizeof err)) {
-        fprintf(stderr, "error: %s\n", err);
-        amyx_audio_close(&au);
-        amyx_audio_quit();
-        return 2;
+    char err[768];
+    amyx_audio au;
+    memset(&au, 0, sizeof au);
+    amyx_rt *rt = NULL;
+    amyx_card card;
+    bool have_card = false;
+    int buffer_frames = frames * periods; /* for the end-of-run rate tolerance */
+
+    if (bk == BK_SDL) {
+        cfg.sample_frames = frames;
+        cfg.play_cb = play_cb;
+        cfg.rec_cb = rec_cb;
+        cfg.userdata = &m;
+        cfg.verbose = verbose;
+        if (!amyx_audio_init(err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            return 2;
+        }
+        printf("backend sdl: SDL %d.%d.%d, audio driver %s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
+               SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()),
+               SDL_GetCurrentAudioDriver());
+        if (!amyx_audio_open(&au, &cfg, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            amyx_audio_quit();
+            return 2;
+        }
+        have_card = au.have_card;
+        card = au.card;
+        buffer_frames = 2 * (au.rec_frames > au.play_frames ? au.rec_frames : au.play_frames);
+        if (au.have_card)
+            printf("card %d (%s), route %s\n", au.card.index, au.card.id, amyx_route_name(au.route_used));
+        else
+            printf("route %s (TEST ONLY: system default device, no AMYboard checks)\n", amyx_route_name(au.route_used));
+        if (au.rec)
+            printf("  recording: \"%s\" %s/%dch/%d Hz, device buffer %d frames (requested %d)\n", au.rec_name,
+                   SDL_GetAudioFormatName(au.spec.format), au.spec.channels, au.spec.freq, au.rec_frames, frames);
+        if (au.play)
+            printf("  playback : \"%s\" %s/%dch/%d Hz, device buffer %d frames (requested %d)\n", au.play_name,
+                   SDL_GetAudioFormatName(au.spec.format), au.spec.channels, au.spec.freq, au.play_frames, frames);
+        if (!amyx_audio_start(&au, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            amyx_audio_close(&au);
+            amyx_audio_quit();
+            return 2;
+        }
+    } else {
+        if (cfg.rate && cfg.rate != AMYX_RATE)
+            fprintf(stderr, "meter: --test-rate with rtaudio: expecting %d Hz\n", cfg.rate);
+        have_card = amyx_card_find(cfg.card_sel, &card);
+        if (bk == BK_RT_ALSA && !have_card) {
+            fprintf(stderr, "error: no AMYboard found (no ALSA card with id AMYboard* or USB VID %04x); "
+                            "use --device-id\n", AMYX_USB_VID);
+            return 2;
+        }
+        amyx_card jcard;
+        if (bk == BK_RT_JACK) {
+            memset(&jcard, 0, sizeof jcard);
+            snprintf(jcard.name, sizeof jcard.name, "%s", jack_match ? jack_match : have_card ? card.name : "");
+        }
+        amyx_rt_config rc = {
+            .api = bk == BK_RT_JACK ? AMYX_RT_JACK : AMYX_RT_ALSA,
+            .card = bk == BK_RT_JACK ? (jcard.name[0] ? &jcard : NULL) : &card,
+            .rate = (unsigned)g_rate,
+            .frames = (unsigned)frames,
+            .nbuffers = (unsigned)periods,
+            .rt_prio = g_rt_prio,
+            .playback = cfg.playback,
+            .capture = cfg.capture,
+            .split = rt_split,
+            .cb = rt_duplex_cb,
+            .userdata = &m,
+        };
+        amyx_rt_info ri;
+        rt = amyx_rt_open(&rc, &ri, err, sizeof err);
+        if (!rt) {
+            fprintf(stderr, "error: %s\n", err);
+            return 2;
+        }
+        printf("backend rtaudio %s, API %s: \"%s\" S16/2ch/%u Hz, %u frames x %d periods requested, "
+               "stream latency %ld frames%s%s\n", amyx_rt_version(), ri.api_name, ri.device_name, ri.rate, ri.frames,
+               periods, ri.latency, g_rt_prio > 0 ? ", RTAUDIO_SCHEDULE_REALTIME" : "",
+               rt_split ? ", split (2 streams)" : ", duplex (1 stream)");
+        if (ri.frames != (unsigned)frames)
+            printf("  note: RtAudio adjusted the buffer to %u frames\n", ri.frames);
+        buffer_frames = (int)ri.frames * periods;
+        if (!amyx_rt_start(rt, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            amyx_rt_close(rt);
+            return 2;
+        }
+        if (bk == BK_RT_ALSA &&
+            ((cfg.playback && !amyx_pcm_check_owner(card.index, true, 500, err, sizeof err)) ||
+             (cfg.capture && !amyx_pcm_check_owner(card.index, false, 500, err, sizeof err)))) {
+            fprintf(stderr, "error: %s\n", err);
+            amyx_rt_close(rt);
+            return 2;
+        }
+        if (bk == BK_RT_JACK)
+            have_card = false; /* the card belongs to the sound server; no /proc checks */
     }
-    char hw[256];
-    if (au.rec && amyx_audio_alsa_hw_params(&au, false, hw, sizeof hw))
-        printf("  ALSA capture  hw_params: %s\n", hw);
-    if (au.play && amyx_audio_alsa_hw_params(&au, true, hw, sizeof hw))
-        printf("  ALSA playback hw_params: %s\n", hw);
+    if (tone)
+        printf("  playback: tone %.1f Hz at %.1f dBFS\n", tone_freq, level);
+    else
+        printf("  playback: silence\n");
+    SDL_Delay(200); /* let the callbacks run (state RUNNING, --rt applied) */
+    if (have_card)
+        print_proc_pcm(card.index, cfg.playback, cfg.capture);
+    if (verbose)
+        print_threads();
     fflush(stdout);
 
+    /* Kernel-side xrun detector: RtAudio sets stop_threshold = boundary, so
+     * ALSA never enters XRUN and RtAudio's status flags stay 0. Sample
+     * /proc/.../status every 10 ms instead: avail_max (reset by each read)
+     * above buffer_size means the playback ran dry / the capture overflowed. */
+    bool watch = have_card && bk != BK_RT_JACK;
+    long pbuf_sz = watch && cfg.playback ? amyx_pcm_buffer_size(card.index, true) : 0;
+    long cbuf_sz = watch && cfg.capture ? amyx_pcm_buffer_size(card.index, false) : 0;
+    unsigned long p_xr_total = 0, c_xr_total = 0;
     install_sigint();
     double start = now_s();
     uint64_t prev_play = 0;
     int sec = 0;
     while (!g_stop && sec < seconds) {
         double target = start + sec + 1;
-        while (!g_stop && now_s() < target)
+        long p_amax = 0, c_amax = 0, p_dmin = LONG_MAX;
+        unsigned long p_xr = 0, c_xr = 0;
+        while (!g_stop && now_s() < target) {
             SDL_Delay(10);
+            amyx_pcm_status ps;
+            if (pbuf_sz && amyx_pcm_status_read(card.index, true, &ps)) {
+                if (ps.avail_max > p_amax)
+                    p_amax = ps.avail_max;
+                if (ps.delay < p_dmin)
+                    p_dmin = ps.delay;
+                p_xr += ps.avail_max > pbuf_sz || ps.delay < 0;
+            }
+            if (cbuf_sz && amyx_pcm_status_read(card.index, false, &ps)) {
+                if (ps.avail_max > c_amax)
+                    c_amax = ps.avail_max;
+                c_xr += ps.avail_max > cbuf_sz;
+            }
+        }
+        p_xr_total += p_xr;
+        c_xr_total += c_xr;
         sec++;
         SDL_LockMutex(m.lock);
         cap_state c = m.cap;
         play_state p = m.play;
+        double gap = m.gap_max;
+        unsigned long ov = m.in_overflow, un = m.out_underflow;
         cap_window_end(&m.cap);
         m.play.queued_max = 0;
+        m.gap_max = 0;
         SDL_UnlockMutex(m.lock);
 
-        int playq = au.play ? SDL_GetAudioStreamQueued(au.play) : 0;
         printf("t=%3ds", sec);
-        if (au.rec) {
+        if (cfg.capture) {
             for (int ch = 0; ch < 2; ch++) {
                 double rms = c.wframes ? sqrt(c.sumsq[ch] / (double)c.wframes) : 0;
                 double f = win_freq(&c, ch);
@@ -565,14 +864,23 @@ static int cmd_meter(int argc, char **argv)
             double el = c.t0 ? now_s() - c.t0 : 0;
             double exp = el * g_rate;
             double d = (double)c.total_frames - exp;
-            printf(" | cap %llu fr (win %llu) exp %.0f d %+.0f (%+.0f ppm)", (unsigned long long)c.total_frames,
-                   (unsigned long long)c.wframes, exp, d, exp > 0 ? d / exp * 1e6 : 0.0);
+            printf(" | cap %llu fr (win %llu) exp %.0f d %+.0f (%+.0f ppm) gap %.1f ms",
+                   (unsigned long long)c.total_frames, (unsigned long long)c.wframes, exp, d,
+                   exp > 0 ? d / exp * 1e6 : 0.0, gap * 1e3);
         }
-        if (au.play) {
-            printf(" | play %llu fr (win %llu) q %d B max %d B", (unsigned long long)p.total_frames,
-                   (unsigned long long)(p.total_frames - prev_play), playq, p.queued_max);
+        if (cfg.playback) {
+            printf(" | play %llu fr (win %llu)", (unsigned long long)p.total_frames,
+                   (unsigned long long)(p.total_frames - prev_play));
+            if (bk == BK_SDL)
+                printf(" q %d B max %d B", au.play ? SDL_GetAudioStreamQueued(au.play) : 0, p.queued_max);
             prev_play = p.total_frames;
         }
+        if (bk != BK_SDL)
+            printf(" | rt-status in-ovf %lu out-unf %lu", ov, un);
+        if (pbuf_sz)
+            printf(" | kp avail_max %ld/%ld delay_min %ld xr %lu", p_amax, pbuf_sz, p_dmin == LONG_MAX ? 0 : p_dmin, p_xr);
+        if (cbuf_sz)
+            printf(" | kc avail_max %ld/%ld xr %lu", c_amax, cbuf_sz, c_xr);
         printf("\n");
         fflush(stdout);
     }
@@ -581,26 +889,52 @@ static int cmd_meter(int argc, char **argv)
     cap_state c = m.cap;
     double cap_el = c.t0 ? now_s() - c.t0 : 0;
     SDL_UnlockMutex(m.lock);
-    amyx_audio_close(&au);
+    if (have_card) {
+        char st[512];
+        for (int dir = 0; dir < 2; dir++)
+            if ((dir == 0 ? cfg.playback : cfg.capture) &&
+                amyx_pcm_proc_compact(card.index, dir == 0, "status", st, sizeof st))
+                printf("  end pcm0%c status: %s\n", dir == 0 ? 'p' : 'c', st);
+    }
+    if (bk == BK_SDL) {
+        amyx_audio_close(&au);
+        amyx_audio_quit();
+    } else
+        amyx_rt_close(rt);
     SDL_DestroyMutex(m.lock);
-    amyx_audio_quit();
 
+    if (m.dump) {
+        if (write_wav(dump_path, m.dump, m.dump_len, g_rate))
+            printf("wrote %llu captured frames to %s\n", (unsigned long long)m.dump_len, dump_path);
+        else
+            fprintf(stderr, "meter: cannot write %s\n", dump_path);
+        free(m.dump);
+    }
     unsigned long long disc = c.disc_total[0] + c.disc_total[1];
-    printf("summary: captured %llu frames, discontinuities L %llu R %llu\n", (unsigned long long)c.total_frames,
+    double exp_frames = cap_el * g_rate;
+    printf("summary: captured %llu frames in %.1f s (%+.0f ppm), discontinuities L %llu R %llu",
+           (unsigned long long)c.total_frames, cap_el,
+           exp_frames > 0 ? ((double)c.total_frames - exp_frames) / exp_frames * 1e6 : 0.0,
            (unsigned long long)c.disc_total[0], (unsigned long long)c.disc_total[1]);
+    if (bk != BK_SDL)
+        printf(", rt-status in-ovf %lu out-unf %lu", m.in_overflow, m.out_underflow);
+    if (watch)
+        printf(", kernel xrun samples playback %lu capture %lu", p_xr_total, c_xr_total);
+    printf("\n");
     if (cfg.capture && c.total_frames == 0) {
         fprintf(stderr, "error: no capture data received\n");
         return 3;
     }
     if (disc)
         return 4;
-    /* Crystal drift between host and device is tens of ppm; a rate error
-     * beyond 1000 ppm means lost (overrun) or duplicated capture blocks. */
-    double exp_frames = cap_el * g_rate;
-    if (cfg.capture && cap_el >= 2.0 && fabs((double)c.total_frames - exp_frames) > 1e-3 * exp_frames) {
-        fprintf(stderr, "error: captured %llu frames in %.2f s, expected %.0f (%+.0f ppm) - overruns or wrong clock\n",
-                (unsigned long long)c.total_frames, cap_el, exp_frames,
-                ((double)c.total_frames - exp_frames) / exp_frames * 1e6);
+    if (p_xr_total || c_xr_total)
+        return 6;
+    /* Crystal drift between host and device is tens of ppm; beyond 1000 ppm
+     * (plus start-up slack of one buffer) means lost or duplicated capture blocks. */
+    if (cfg.capture && cap_el >= 2.0 &&
+        fabs((double)c.total_frames - exp_frames) > 1e-3 * exp_frames + buffer_frames) {
+        fprintf(stderr, "error: captured %llu frames in %.2f s, expected %.0f - overruns or wrong clock\n",
+                (unsigned long long)c.total_frames, cap_el, exp_frames);
         return 5;
     }
     return 0;
@@ -611,14 +945,15 @@ static int cmd_meter(int argc, char **argv)
 typedef struct {
     int card, dev, sub, seconds;
     const char *card_sel;
+    bool rtmidi;              /* --midi rtmidi: ALSA sequencer via RtMidi */
+    const char *port_match;   /* rtmidi port name substring (default: card name) */
+    char card_name[96];
 } midi_opts;
 
 static int parse_midi_opts(int argc, char **argv, midi_opts *o, int *first_pos)
 {
-    o->dev = 0;
-    o->sub = 0;
+    memset(o, 0, sizeof *o);
     o->seconds = 10;
-    o->card_sel = NULL;
     *first_pos = argc;
     for (int i = 0; i < argc; i++) {
         bool has = i + 1 < argc;
@@ -630,6 +965,16 @@ static int parse_midi_opts(int argc, char **argv, midi_opts *o, int *first_pos)
             o->sub = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--seconds") && has)
             o->seconds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--midi") && has) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "rtmidi"))
+                o->rtmidi = true;
+            else if (strcmp(m, "rawmidi")) {
+                fprintf(stderr, "bad --midi %s (rawmidi|rtmidi)\n", m);
+                return -1;
+            }
+        } else if (!strcmp(argv[i], "--port-match") && has)
+            o->port_match = argv[++i];
         else if (argv[i][0] == '-' && argv[i][1] == '-') {
             fprintf(stderr, "unknown option %s\n", argv[i]);
             return -1;
@@ -638,6 +983,8 @@ static int parse_midi_opts(int argc, char **argv, midi_opts *o, int *first_pos)
             break;
         }
     }
+    if (o->rtmidi && o->port_match)
+        return 0; /* no ALSA card lookup needed */
     amyx_card c;
     if (!amyx_card_find(o->card_sel, &c)) {
         if (o->card_sel)
@@ -647,7 +994,58 @@ static int parse_midi_opts(int argc, char **argv, midi_opts *o, int *first_pos)
         return -2;
     }
     o->card = c.index;
+    snprintf(o->card_name, sizeof o->card_name, "%s", c.name);
     return 0;
+}
+
+/* One MIDI port, rawmidi or RtMidi (same calls for midi-mon/midi-send). */
+typedef struct {
+    amyx_midi raw;
+    amyx_rtmidi *rt;
+    char desc[200];
+} midi_port;
+
+static int port_open(midi_port *p, const midi_opts *o, int dirs)
+{
+    memset(p, 0, sizeof *p);
+    if (o->rtmidi) {
+        char err[256];
+        char def[104];
+        snprintf(def, sizeof def, "%s:", o->card_name); /* sequencer client = card name */
+        const char *match = o->port_match ? o->port_match : def;
+        p->rt = amyx_rtmidi_open(match, o->sub, dirs, err, sizeof err);
+        if (!p->rt) {
+            fprintf(stderr, "error: %s\n", err);
+            return -1;
+        }
+        snprintf(p->desc, sizeof p->desc, "rtmidi \"%s\"", amyx_rtmidi_port_name(p->rt));
+        return 0;
+    }
+    int err = amyx_midi_open(&p->raw, o->card, o->dev, o->sub, dirs);
+    if (err < 0) {
+        fprintf(stderr, "error: open hw:%d,%d,%d: %s\n", o->card, o->dev, o->sub, snd_strerror(err));
+        return -1;
+    }
+    snprintf(p->desc, sizeof p->desc, "rawmidi %s \"%s\"", p->raw.alsa_name, p->raw.sub_name);
+    return 0;
+}
+
+static long port_poll(midi_port *p, int ms, void (*cb)(void *, const uint8_t *, size_t), void *u)
+{
+    return p->rt ? amyx_rtmidi_poll(p->rt, ms, cb, u) : amyx_midi_poll(&p->raw, ms, cb, u);
+}
+
+static long port_send(midi_port *p, const uint8_t *d, size_t n)
+{
+    return p->rt ? amyx_rtmidi_send(p->rt, d, n) : amyx_midi_send(&p->raw, d, n, 2000);
+}
+
+static void port_close(midi_port *p)
+{
+    if (p->rt)
+        amyx_rtmidi_close(p->rt);
+    else
+        amyx_midi_close(&p->raw);
 }
 
 static void print_rx(void *user, const uint8_t *d, size_t n)
@@ -667,27 +1065,24 @@ static int cmd_midi_mon(int argc, char **argv)
     int r = parse_midi_opts(argc, argv, &o, &pos);
     if (r < 0)
         return r == -1 ? 1 : 2;
-    amyx_midi m;
-    int err = amyx_midi_open(&m, o.card, o.dev, o.sub, AMYX_MIDI_IN);
-    if (err < 0) {
-        fprintf(stderr, "error: open hw:%d,%d,%d for input: %s\n", o.card, o.dev, o.sub, snd_strerror(err));
+    midi_port m;
+    if (port_open(&m, &o, AMYX_MIDI_IN) < 0)
         return 2;
-    }
-    printf("monitoring %s \"%s\" for %d s (Ctrl-C stops)\n", m.alsa_name, m.sub_name, o.seconds);
+    printf("monitoring %s for %d s (Ctrl-C stops)\n", m.desc, o.seconds);
     fflush(stdout);
     install_sigint();
     double t0 = now_s();
     long total = 0;
     while (!g_stop && now_s() - t0 < o.seconds) {
-        long n = amyx_midi_poll(&m, 100, print_rx, &t0);
+        long n = port_poll(&m, 100, print_rx, &t0);
         if (n < 0) {
-            fprintf(stderr, "error: read: %s\n", snd_strerror((int)n));
-            amyx_midi_close(&m);
+            fprintf(stderr, "error: read failed (%ld)\n", n);
+            port_close(&m);
             return 2;
         }
         total += n;
     }
-    amyx_midi_close(&m);
+    port_close(&m);
     printf("%ld bytes received\n", total);
     return 0;
 }
@@ -741,19 +1136,17 @@ static int cmd_midi_send(int argc, char **argv)
         fprintf(stderr, "midi-send: no bytes given\n");
         return 1;
     }
-    amyx_midi m;
-    int err = amyx_midi_open(&m, o.card, o.dev, o.sub, AMYX_MIDI_OUT);
-    if (err < 0) {
-        fprintf(stderr, "error: open hw:%d,%d,%d for output: %s\n", o.card, o.dev, o.sub, snd_strerror(err));
+    midi_port m;
+    if (port_open(&m, &o, AMYX_MIDI_OUT) < 0)
         return 2;
-    }
-    long w = amyx_midi_send(&m, buf, n, 2000);
-    amyx_midi_close(&m);
+    long w = port_send(&m, buf, n);
     if (w < 0) {
-        fprintf(stderr, "error: write %s: %s\n", m.alsa_name, snd_strerror((int)w));
+        fprintf(stderr, "error: write %s failed (%ld)\n", m.desc, w);
+        port_close(&m);
         return 2;
     }
-    printf("sent %ld bytes to %s \"%s\"\n", w, m.alsa_name, m.sub_name);
+    printf("sent %ld bytes to %s\n", w, m.desc);
+    port_close(&m);
     return 0;
 }
 
@@ -763,13 +1156,17 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  amyx-test list      [--no-sdl] [--skip-card ID]\n"
-            "  amyx-test meter     [--seconds N] [--frames 128|256] [--device-id ID]\n"
+            "  amyx-test list      [--no-sdl] [--skip-card ID] [--rtaudio] [--rtmidi]\n"
+            "  amyx-test meter     [--backend sdl|rtaudio-alsa|rtaudio-jack] [--seconds N] [--frames N]\n"
+            "                      [--periods N] [--split] [--jack-match STR] [--device-id ID]\n"
             "                      [--route auto|enum|hint|sysdefault] [--tone|--silence]\n"
-            "                      [--tone-freq HZ] [--level DBFS] [--no-playback] [--no-capture] [--disc-thresh PCT] [-v]\n"
+            "                      [--tone-freq HZ] [--level DBFS] [--no-playback] [--no-capture]\n"
+            "                      [--disc-thresh PCT] [--dump FILE.wav] [--rt PRIO] [-v]\n"
             "                      [--test-rate HZ]   (testing on non-AMYboard cards only)\n"
-            "  amyx-test midi-mon  [--device-id ID] [--dev D] [--sub N] [--seconds N]\n"
-            "  amyx-test midi-send [--device-id ID] [--dev D] [--sub N] HEX...\n"
+            "  amyx-test midi-mon  [--midi rawmidi|rtmidi] [--device-id ID] [--dev D] [--sub N]\n"
+            "                      [--port-match STR] [--seconds N]\n"
+            "  amyx-test midi-send [--midi rawmidi|rtmidi] [--device-id ID] [--dev D] [--sub N]\n"
+            "                      [--port-match STR] HEX...\n"
             "  amyx-test selftest  (offline check of the meter's analyzer)\n");
 }
 
