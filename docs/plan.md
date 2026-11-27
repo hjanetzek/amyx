@@ -1,0 +1,426 @@
+# AMYboard USB Expander — Development Plan
+
+Goal: plug an AMYboard into a Linux host and have it show up as an **external
+USB audio + MIDI interface**:
+
+- **Audio out**: host → USB → AMYboard line/Eurorack out (PCM5101A DAC)
+- **Audio in**: AMYboard line/Eurorack in (PCM9211 ADC) → USB → host
+- **MIDI port "AMYboard Synth"**: host ↔ the AMY synth on the board (as today)
+- **MIDI port "AMYboard DIN"**: host ↔ the TRS MIDI in/out jacks (a plain USB-MIDI cable)
+- **MIDI port "AMYboard CV"**: host ↔ the CV jacks. Notes/CCs go out on the two
+  GP8413 CV outs; the two ADS1015 CV ins come back as MIDI messages.
+
+Two deliverables:
+
+1. **ESP32 firmware** — an "expander" USB mode in the AMYboard firmware
+   (`tulip/amyboard`), adding a USB Audio Class 2 function and multi-cable MIDI
+   next to the existing CDC REPL.
+2. **Linux host side** — no kernel driver (the device must be class-compliant
+   and work with `snd-usb-audio`), used through **plain ALSA by a single client**
+   (no PipeWire/JACK at first). The host test app is written against **SDL3** (directly, not through `sdl2-compat`), the
+   same audio stack as the program that will drive the expander.
+
+**First target: AMYboard v1.4** (ESP32-S3-WROOM-1, 16 MB flash + octal PSRAM, as in
+`boards/AMYBOARD/sdkconfig.board`). Later revisions only need re-validation (§1.1).
+
+**Sample rate: 44.1 kHz only**, matching AMY's I2S clock. 48 kHz is a non-goal;
+the host opens the device at 44.1 kHz directly.
+
+---
+
+## 1. Hardware facts the design depends on
+
+Taken from `tulip/amyboard/pins.h`, `amyboard_support.c`,
+`tulip/shared/amy_connector.c`, `docs/amyboard/modular.md` and the v1.4 schematic.
+
+| Block | Part | Interface | Notes |
+|---|---|---|---|
+| MCU | ESP32-S3-WROOM-1 (v1.4) | USB D−/D+ on GPIO19/20 (internal FS PHY) | USB-OTG is **Full-Speed only** (12 Mbit/s). Dual core; MicroPython runs on core 1. No APLL — I2S rate can't be fine-tuned to follow the host. |
+| Audio DAC | PCM5101A | I2S DOUT GPIO6, BCLK 8, LRCLK 2, MCLK 3 | Line out, DIP 3/4 switch to 10 Vpp |
+| Audio ADC | PCM9211 | I2S DIN GPIO9, init over I2C @0x40 | Line in, DIP 1/2 attenuate for 10 Vpp |
+| CV out ×2 | GP8413, 15-bit | I2C0 (SDA17/SCL18) @0x58, regs 0x02/0x04 | ≈ −10 V … +10 V; v1.4 powers up correctly (the half-scale issue is v1.5), `init_gp8413()` is harmless to keep |
+| CV in ×2 | ADS1015, 12-bit | I2C0 @0x48 | Readable −10 V … +6.3 V, ~3.3 kSPS shared by both channels, currently polled once per AMY block (~5.8 ms) by `cv_read_task` |
+| MIDI | opto in GPIO21, out GPIO14/15 (TRS type A/B) | UART1 | Owned by AMY's MIDI driver |
+| USB today | TinyUSB device: CDC (REPL) + 1-cable MIDI | `mp_usbd_descriptor.c` | VID/PID `caf0:4009`, hand-added IAD for the MIDI function |
+
+Consequences:
+
+- **Bandwidth is fine**: 2 ch × 24-bit × 44.1 kHz = 264.6 B/ms per direction (frames of
+  44 or 45 samples → max 270 B per packet), roughly 540 B per 1 ms frame for both directions. A FS iso endpoint can carry up to 1023 B.
+- **Clocking**: the I2S codecs are clocked from the ESP32 crystal. The host's USB
+  SOF clock will drift against it, so the audio function has to be
+  **asynchronous**, with the device as clock master and a feedback endpoint (or
+  implicit feedback). The device can't follow the host because there's no APLL.
+- **DWC2 resources are tight** on the S3: there are only a few IN endpoints
+  (EP0 plus 5 IN usable at once) and about 1 KB of shared FIFO RAM. Today we use 3 IN
+  endpoints (CDC notif, CDC data, MIDI). Adding audio IN plus a feedback IN brings that
+  to 5, which is right at the limit. **Check this first (Phase 0).**
+- **The CV I2C bus is shared** with the OLED, `machine.I2C`, the CV read task and the
+  CV DAC writes that run on the audio thread. MIDI-to-CV must not add blocking I2C
+  writes on the audio thread. It goes through a single CV writer task instead
+  (see §3.4).
+
+### 1.1 Board revisions
+
+- **v1.4 (first target)**: ESP32-S3-WROOM-1. The schematic's MCU symbol is still
+  named `ESP32-S2-SOLO` (a library leftover); the firmware and pin map are S3. All
+  Phase 0–3 bring-up, calibration constants and soak tests run on v1.4.
+- **v1.5**: same MCU and pin map, as far as the firmware is concerned. The only known
+  difference that matters here is the GP8413 batch that powers up half-scale, which
+  `init_gp8413()` already fixes at boot. Re-run the CV calibration and the hwci CV
+  tests on v1.5 before calling it supported. No separate firmware build is expected.
+- Nothing in the USB design depends on the board revision. The USB PHY, endpoints and
+  codecs are the same.
+
+---
+
+## 2. USB device design
+
+### 2.1 Composite layout (expander mode)
+
+```
+Device (IAD, class MISC/COMMON/IAD), VID:PID caf0:40xx (new PID for expander mode)
+├─ IAD → CDC ACM                 itf 0,1   EP 0x81 notif, 0x02/0x82 data   (REPL, kept)
+├─ IAD → UAC2 Audio function     itf 2,3,4
+│   ├─ itf 2  AudioControl       (Clock Source: internal fixed, Input/Output Terminals,
+│   │                             Feature Unit: mute/volume per direction)
+│   ├─ itf 3  AudioStreaming OUT  alt0 = zero-bw, alt1 = 2ch/24-in-32, alt2 = 2ch/16bit
+│   │                             EP 0x03 iso OUT async  + EP 0x83 iso IN feedback
+│   └─ itf 4  AudioStreaming IN   alt0 = zero-bw, alt1 = 2ch/24-in-32, alt2 = 2ch/16bit
+│                                 EP 0x84 iso IN async
+└─ IAD → MIDI (AC + MS)          itf 5,6   EP 0x05 / 0x85 bulk, 3 embedded+3 external jacks
+      cable 0 "AMYboard Synth"   → amy MIDI input / AMY MIDI out
+      cable 1 "AMYboard DIN"     ↔ UART1 TRS jacks (thru, no synth)
+      cable 2 "AMYboard CV"      ↔ CV engine (§3.4)
+```
+
+- **UAC2 rather than UAC1.** Linux, macOS and Windows 10+ all handle UAC2 at Full
+  Speed, and its Clock Source entity makes the fixed device clock explicit. Keep a
+  UAC1 build option as a fallback in case a host misbehaves.
+- **Sample rate is fixed at `AMY_SAMPLE_RATE`**, the rate the I2S bus already
+  runs at (44.1 kHz). The clock source reports a single discrete rate, so
+  there's no resampling on the device. 48 kHz is deliberately not offered; it would mean
+  re-clocking AMY and the codecs, which is a later option (§6).
+- **Feedback**: use an explicit 10.14 feedback EP first, because Linux supports it
+  without quirks. If Phase 0 shows we're short of IN endpoints, switch to
+  **implicit feedback** (the capture endpoint paces playback), which recent kernels
+  pick up from the descriptor's usage type. Check this on the kernel versions we
+  target.
+- **Format**: offer only formats SDL3 can open on a raw `hw:` device without
+  conversion: **S32_LE (24-in-32, 4-byte subslots)** and **S16_LE**. No packed 3-byte
+  24-bit, because SDL3 has no matching `SDL_AUDIO_*` format, so it would force `plughw:`.
+  At 44.1 kHz, S32 stereo is at most 360 B per packet and S16 at most 180 B. If the DWC2
+  FIFO budget (Phase 0) can't fit S32 in both directions, ship S16 only.
+- **New PID / product string** for expander mode, so the host tooling (and
+  WebMIDI pages that expect the 1-cable layout) can tell the two modes apart.
+  MIDI port names come from the jack string descriptors, which
+  `snd-usb-audio` shows as the ALSA port names.
+
+### 2.2 Mode selection
+
+Expander mode changes the descriptor, so it's chosen **at boot** and stored
+in NVS / a file on the board's FS:
+
+- `amyboard.usb_mode('expander' | 'default')`, then a reboot (same pattern as the
+  existing 1200-bps-touch reset).
+- Optional: hold the boot button at power-up to toggle, so a misconfigured board
+  can always be recovered.
+- A vendor SysEx on cable 0 to query and set the mode, so `amyx-test` can switch
+  boards without the REPL.
+
+If `MICROPY_HW_ENABLE_USB_RUNTIME_DEVICE` gets enabled later, the descriptors
+could be switched at runtime. That's out of scope for v1.
+
+---
+
+## 3. Firmware work (ESP32-S3, `tulip/amyboard`)
+
+### 3.1 TinyUSB plumbing
+
+- Turn on `CFG_TUD_AUDIO` in `tulip/amyboard/mpconfigport.h` / `mpconfigboard.h`,
+  along with the EP sizes, `CFG_TUD_AUDIO_FUNC_1_*` channel/format/FIFO sizes,
+  `CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP` and `CFG_TUD_MIDI` with 3 cables.
+- Add `class/audio/audio_device.c` to `MICROPY_SOURCE_TINYUSB` in
+  `tulip/amyboard/esp32_common.cmake`. Check that the pinned
+  `micropython/lib/tinyusb` has the UAC2 FS feedback fixes; if it doesn't, bump it,
+  or vendor it through `grab_submodules.sh`'s patch step.
+- Write a second descriptor table, `mp_usbd_expander_desc_cfg[]`, in
+  `mp_usbd_descriptor.c`, and have `tud_descriptor_configuration_cb` choose between
+  the two tables based on the boot mode. Extend `tud_descriptor_string_cb` with the
+  audio and jack strings. Keep the existing IAD-on-every-function rule (see the
+  Windows comment in that file).
+- Implement the UAC2 class callbacks: `tud_audio_get_req_entity_cb` and
+  `tud_audio_set_req_entity_cb` (clock rate/valid, mute/volume ranges), plus
+  `tud_audio_set_itf_cb` and `tud_audio_set_itf_close_EP_cb` (stream start/stop).
+  Put them in a new file, `tulip/amyboard/usb_audio.c`.
+
+### 3.2 Audio path
+
+AMY already runs full-duplex I2S (`AMY_AUDIO_IS_I2S`, `features.audio_in = 1`) and
+calls a render/fill loop once per block. Hook into that loop instead of opening a
+second I2S driver:
+
+- **USB OUT → DAC**: TinyUSB's RX FIFO feeds a lock-free ring buffer of 2–4 AMY
+  blocks. On every AMY block, pop `AMY_BLOCK_SIZE` frames and **mix** them with AMY's
+  output, with a per-mode gain setting (`usb_only`, `usb+amy`, `amy_only`). Expose
+  this as an AMY hook: either add `amy_external_audio_out_mix_hook` to AMY (that's an
+  amy change, so follow the AMY submodule PR flow in `CLAUDE.md`), or use an existing
+  hook if one fits.
+- **ADC → USB IN**: copy AMY's audio-in block, before or after AMY processing (a
+  setting), into the TX ring, which TinyUSB drains at the nominal rate.
+- **Rate control**: compute feedback from the OUT ring's fill level, smoothed with a
+  slow PI loop, or from the I2S-vs-SOF frame counter, which is more accurate. Then
+  call `tud_audio_fb_set()`. When the IN stream is running and playback isn't, the
+  ring can absorb drift by dropping or duplicating one frame now and then.
+- **Underrun/overrun**: insert silence or drop the oldest samples, never block the
+  audio task, and count these events so `tulip.usb_audio_stats()` can report them.
+- **Core placement**: run `tud_task` (MicroPython schedules it today) at high
+  priority on core 0 next to AMY's fill task. Measure how much CPU audio streaming
+  adds on top of an 8-voice AMY load, and make sure the overload failsafe
+  (`tulip_amy_overload_hook`) still has headroom.
+
+### 3.3 MIDI cables 0/1
+
+- Cable 0 keeps today's behavior: the TinyUSB MIDI RX that AMY reads
+  (`AMY_MIDI_IS_USB_GADGET`), and `send_usb_midi_out()` for output. Update the
+  parser to look at the CIN/cable nibble and route by cable instead of assuming
+  everything is cable 0. This lives partly in amy's USB gadget MIDI code, so it's
+  an amy PR.
+- Cable 1 (DIN): bytes from USB go straight to UART1 TX, and UART1 RX goes back to
+  USB cable 1 without passing through the synth. This needs a "thru-only" flag in
+  AMY's UART MIDI handling, so incoming DIN MIDI can be forwarded and, optionally,
+  kept away from the synth. Configurable: `din_to_synth` = on/off.
+- Running status, SysEx reassembly per cable, and real-time messages (clock/start/
+  stop) passed through untouched with the lowest possible latency.
+
+### 3.4 MIDI ↔ CV engine (cable 2)
+
+New C module, `tulip/amyboard/cv_midi.c`, with a Python config API in
+`amyboard.py`.
+
+**Output (USB cable 2 → CV out 1/2).** Each CV out gets one of these sources:
+
+| Source | Mapping |
+|---|---|
+| `pitch` | last/low/high note priority, **1 V/oct**, note 60 = 0 V (configurable ref), plus pitch bend (± N semitones) |
+| `gate` | 0 V / +5 V (or +10 V), retrigger option |
+| `velocity` | 0…127 → 0…+8 V |
+| `cc N` | 0…127 → configurable range (default 0…+10 V or −5…+5 V), 14-bit via CC N/N+32 |
+| `pitchbend` | −8192…8191 → −5…+5 V |
+| `aftertouch` | channel pressure → 0…+8 V |
+| `clock` | MIDI clock → trigger pulses at a set PPQN division, 5 ms pulse width |
+
+Defaults: CV1 = pitch, CV2 = gate, MIDI channel 1 (omni optional).
+
+- **Calibration**: the GP8413 has a gain/offset error, so store a 2-point
+  calibration per channel (−5 V / +5 V, measured with a meter) in NVS. Reuse or
+  extend the existing ADS1015-vs-GP8413 calibration routine in `amyboard.py`. Pitch
+  CV needs about 1 mV accuracy for 1 V/oct, so calibrate after warm-up and document
+  that.
+- **Writing the DAC**: one high-priority CV writer task on core 0 owns the GP8413.
+  Events from the MIDI parser set a target value and notify the task, which merges
+  them (only the latest value per channel is written). That keeps blocking
+  `i2c_master_write_to_device` calls out of the USB and audio tasks. A 3-byte write
+  at 400 kHz takes about 100 µs, so latency stays under 1 ms.
+- **Ownership conflict**: while cable-2 CV is enabled for a channel, turn off
+  `set_cv_out` / `external_map` routing for that channel (or report the conflict
+  clearly). Better still, make the existing `external_cv_render` path go through the
+  same writer task, which also takes its I2C writes off the audio thread.
+- Optional later: a portamento/slew limiter at the writer task's rate.
+
+**Input (CV in 1/2 → USB cable 2).**
+
+- Read the values published by `cv_read_task` (the double-buffered `cv_pair_buf`).
+  Don't touch I2C again.
+- Map each input to one of: `cc N` (7-bit, or 14-bit on N/N+32), `pitchbend`,
+  `note` (quantize the volts to a semitone, sending note-on/off on change, gated by a
+  threshold on the other input or by a "send on change" rule), or `gate→note`
+  (threshold with hysteresis, fixed note).
+- Rate-limit messages and apply a deadband (for example, send only if Δ > 1 LSB of
+  the target resolution, at most 200 msgs/s per input), so a noisy input doesn't
+  flood the host.
+- Optional: raise the ADS1015 polling rate in expander mode (it can do about 1.6 kHz
+  per channel when only the two inputs are scanned) if CV→gate timing matters.
+
+**Configuration** happens through:
+- Python: `amyboard.cv_midi(out=[('pitch', ch=1), ('gate', ch=1)], inp=[('cc', 74), ('cc', 75)])`
+- SysEx on cable 2 (vendor ID `00 03 45`, the same prefix `amyboard.py` already
+  uses), with commands for get/set config, store to NVS, calibrate, and get stats.
+  `amyx-test` uses these.
+
+### 3.5 Python/API surface
+
+- `amyboard.usb_mode()`, `amyboard.usb_audio(mix='usb+amy', in_tap='pre')`,
+  `amyboard.cv_midi(...)`, `amyboard.cv_calibrate(channel)`
+- `tulip.usb_audio_stats()` → underruns, overruns, feedback value, ring fill, and
+  current alt settings
+- Document all of it in `docs/amyboard/` (a new `usb_interface.md`) and add it to
+  the sketch-generator refdocs if needed.
+
+---
+
+## 4. Linux host side
+
+The device has to work with **no driver**: `snd-usb-audio` binds the UAC2 and
+MIDI functions, and `cdc_acm` binds the REPL. At first, the host is **plain ALSA
+with a single client**: one process opens the card's `hw:` PCM devices exclusively.
+There's no sound server, no dmix and no resampling. PipeWire/JACK support is out of
+scope for v1.
+
+### 4.1 Host audio/MIDI stack (same as the target program)
+
+The program that will use the expander is SDL-based, so the test app uses exactly
+the same path. Anything that works in the test app then works in the real program.
+
+- **Audio: SDL3**, linked directly (`pkg-config sdl3`), not SDL2 through
+  `sdl2-compat`, which is what distros like Arch/CachyOS now ship as "SDL2". Use
+  `SDL_HINT_AUDIO_DRIVER=alsa`. (The Tulip Desktop builds,
+  `tulip/shared/desktop/unix_display.c`, are still SDL2. That doesn't matter here; the
+  test app only has to match the program that will drive the expander.)
+  - **Device selection**: SDL3 opens devices by `SDL_AudioDeviceID` from enumeration
+    (`SDL_GetAudioPlaybackDevices` / `SDL_GetAudioRecordingDevices`), not by an
+    arbitrary ALSA name. Two routes, to be settled in the Phase 0 spike:
+    1. Pick the enumerated device whose name matches the AMYboard card, if SDL3's
+       ALSA backend lists the card's `hw:` device.
+    2. Otherwise, point the ALSA default device at the card
+       (`SDL_HINT_AUDIO_ALSA_DEFAULT_DEVICE` = `hw:CARD=AMYboard,DEV=0`) and open
+       `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK` / `_RECORDING`.
+    Either way, never let it resolve to the system `default`, which may go through
+    dmix or a sound server. Check the hint names against the SDL3 version we pin.
+  - **Format**: SDL3 always puts an `SDL_AudioStream` between the app and the device,
+    so a conversion can't be refused at open time. Instead, after opening, read the
+    device's real format with `SDL_GetAudioDeviceFormat()` and assert that it's
+    44100 / 2 ch / `SDL_AUDIO_S32` (or `S16`). Then create the stream with that same
+    spec on both sides, so the stream is a plain passthrough with no resampling or
+    conversion. A mismatch is a hard error.
+  - **Buffer size**: `SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES` = 128 or 256 (256 = one AMY
+    block), set before opening. Read back the actual frame count from
+    `SDL_GetAudioDeviceFormat()`. Measure latency against xruns at both sizes.
+  - **Threading**: use `SDL_OpenAudioDeviceStream()` with a get/put callback on each
+    stream, one for playback and one for recording. The app keeps its own frame
+    counter per stream to measure round-trip delay and drift. Use
+    `SDL_GetAudioStreamQueued()` to keep the playback queue at about one buffer, so the
+    stream adds no extra latency.
+- **MIDI: ALSA rawmidi** (alsa-lib), because SDL has no MIDI API. `snd-usb-audio`
+  exposes each USB-MIDI cable as a subdevice of one rawmidi device:
+  `hw:AMYboard,0,0` = Synth, `,0,1` = DIN, `,0,2` = CV. rawmidi is the lowest-latency,
+  single-client route, and matches the "no server" choice. Open it non-blocking and
+  poll it from the app's own thread.
+  - Wrap this in a small C module, `amyx_midi.c` (open by cable index or port name,
+    send, and a receive callback), so the real program can use the same file.
+- **Device exclusivity**: if a desktop sound server is running, it will grab the card.
+  The udev rule in §4.3 sets `PULSE_IGNORE=1` / `ACP_IGNORE=1` on the AMYboard so
+  PipeWire/Pulse leave it alone. Otherwise the test app reports `EBUSY` clearly.
+
+### 4.2 `amyx-test`: SDL test app (new, `tools/amyboard-usbif/`)
+
+A C program built with SDL3 and alsa-lib, using a plain Makefile with `pkg-config sdl3 alsa`.
+It has an SDL window for interactive use and headless subcommands for CI and hwci.
+
+**Interactive mode (window)**
+- Input/output level meters, plus a scope view of the capture stream.
+- Test-signal generator for playback (sine, sweep, MLS, silence) and a passthrough
+  mode (capture → playback) to check by ear.
+- Live xrun counters, measured round-trip latency, and device-side stats
+  (underruns, feedback value, ring fill), polled via SysEx.
+- A MIDI panel per cable: send notes/CCs and log what comes in. The CV page shows
+  CV in 1/2 as values and graphs, and has sliders and a keyboard driving CV out
+  through cable 2.
+
+**Headless subcommands**
+- `amyx-test list` — find AMYboards by VID:PID, and show the mode, firmware version,
+  ALSA card, PCM devices and rawmidi subdevices.
+- `amyx-test mode expander|default` — switch USB mode (SysEx, falling back to the
+  REPL over `/dev/amyboard-repl`) and wait for re-enumeration.
+- `amyx-test cv show|set ...` — read and write the CV mapping (§3.4) and store it
+  to NVS.
+- `amyx-test cv calibrate` — interactive 2-point calibration with a meter, or an
+  automatic loopback calibration when CV out is patched into CV in (coarse, since the
+  ADC is 12-bit).
+- `amyx-test audio mix usb+amy|usb_only|amy_only`, `audio stats`.
+- `amyx-test loopback --seconds N --samples 128|256` — the audio test in §4.5,
+  exiting with a nonzero status on failure.
+
+### 4.3 System integration files (`tools/amyboard-usbif/linux/`)
+
+- `99-amyboard.rules` (udev):
+  - Stable symlinks (`/dev/amyboard-repl`) and `uaccess` so users get access.
+  - `ID_MM_DEVICE_IGNORE=1` so ModemManager leaves the CDC port alone.
+  - `PULSE_IGNORE=1` / `ACP_IGNORE=1` so a desktop sound server doesn't claim the card.
+- A fixed ALSA card id, `AMYboard` (via the USB product string, or `options snd-usb-audio
+  id=AMYboard index=...` as a fallback), so `hw:CARD=AMYboard` is stable.
+- Later, optionally: a PipeWire "pro-audio" profile/rule and a JACK example, once a
+  multi-client setup is actually needed.
+
+### 4.4 Embedded Linux hosts
+
+The same setup needs to work on a Raspberry Pi or similar board used as the host
+(for example, a headless MIDI/CV brain in a rack). Test on Raspberry Pi OS (dwc_otg
+/ xHCI on the Pi 4/5). Behind Pi USB hubs there's a known risk of FS iso
+endpoints sharing a TT, which needs checking. `amyx-test` headless mode must run
+without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
+
+### 4.5 Test harness (driven by `amyx-test`)
+
+- **Enumeration**: parse the descriptors with `lsusb -v`, and check that
+  `snd-usb-audio` creates the PCM playback/capture devices and 3 rawmidi subdevices
+  with the expected names (`amyx-test list`).
+- **Format check**: SDL3 opens the AMYboard `hw:` device, and `SDL_GetAudioDeviceFormat()`
+  reports 44100/2ch/S32 (and S16). Any mismatch between the stream and device
+  spec, which means SDL is converting, counts as a failure.
+- **Audio loopback**: patch line out to line in, then play a sweep or MLS through SDL
+  and record it through SDL capture. Measure round-trip latency, THD+N and dropouts
+  over a **12 h soak**. Also log the device feedback value to confirm there's no
+  long-term drift.
+- **MIDI**: echo tests on each rawmidi subdevice, SysEx sizes up to the 768 B WebMIDI
+  limit noted in `amyboard.py`, and a timing-jitter measurement.
+- **CV**: patch CV out to CV in, sweep notes over cable 2 and read them back,
+  checking pitch linearity against calibration and gate timing.
+- **Stress**: run all three streams at once with an 8-voice AMY patch playing and the
+  OLED updating, and record the underrun counters and CPU load.
+- Hook the parts that need hardware into the existing `tulip/amyboard/hwci` setup.
+
+---
+
+## 5. Phases & milestones
+
+| Phase | Scope | Exit criteria |
+|---|---|---|
+| **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working (and smoke-tested on macOS/Windows); SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
+| **1. Audio path** | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented |
+| **2. Multi-cable MIDI** | 3 cables, DIN thru, cable-aware gadget parser (amy PR) | Cable echo tests pass; WebMIDI editor still works in default mode |
+| **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
+| **4. Host tooling** | Full `amyx-test` (window + headless), `amyx_midi.c`, udev rules, docs | Fresh Linux box with no sound server: plug in, and an SDL program opens audio and all 3 MIDI cables with no extra setup |
+| **5. Hardening/release** | hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
+
+---
+
+## 6. Open questions / risks
+
+1. **DWC2 endpoint/FIFO budget.** If CDC, UAC2 in/out, feedback and MIDI don't all
+   fit, the options are implicit feedback, dropping CDC in expander mode (with the
+   REPL over a MIDI SysEx tunnel instead), or 16-bit only.
+2. **Single ALSA client (decided).** Only one process can use the expander at a time.
+   That's fine for the target program. If multiple clients are needed later, add a
+   PipeWire profile: its default graph rate is 48 kHz, so it would need 44100 in
+   `default.clock.allowed-rates` to avoid resampling. SDL3's ALSA backend period/buffer
+   choices set the latency floor. If that's too high, the fallback is a thin
+   direct-alsa-lib backend behind the same API.
+3. **SDL3 device selection on ALSA.** It's unverified whether SDL3's ALSA enumeration
+   lists the card's `hw:` device, and which default-device hint the pinned SDL3
+   version honours. The Phase 0 spike must confirm one of the two routes in §4.1.
+4. **CPU headroom.** USB iso servicing and ring copies run alongside AMY rendering on
+   the same cores. Should expander mode cap AMY's polyphony?
+5. **I2C contention** between the OLED flush, CV reads and CV writes. The writer task
+   plus the existing background I2C queue (`i2c_bg_task`) should be enough, but this
+   needs measuring under load.
+6. **CV in resolution.** The bench calibration gives raw = 20080 + 2003·V, which is about
+   125 real 12-bit LSB per volt (about 8 mV/LSB, or about 10 LSB per semitone). That's
+   enough for CV→note quantization, but it needs hysteresis against noise, and inputs
+   above +6.3 V clip.
+7. **Mode UX on Windows.** A new PID means a fresh driver binding. Keep the IAD layout
+   identical in style to today's descriptor to avoid the "shows up only as a sound
+   card" problem.
+8. **AMY submodule changes** (audio-out mix hook, cable-aware USB MIDI, UART thru flag)
+   have to follow the AMY PR → test → merge → pin flow in `CLAUDE.md`, including
+   refreshing `amy_kwmap.h` and the refdocs when the pin moves.
