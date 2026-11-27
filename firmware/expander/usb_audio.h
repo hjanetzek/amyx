@@ -60,15 +60,17 @@ typedef struct {
     uint32_t out_odd_packets;   // packets whose size isn't a whole number of frames
     uint16_t out_pkt_min;       // smallest / largest packet since last reset (bytes)
     uint16_t out_pkt_max;
-    uint32_t out_usb_frames_missed; // USB frames elapsed without a received packet
-    uint32_t out_incomplete;    // callbacks that saw GINTSTS.incompISOOUT (latched, then cleared)
+    uint32_t out_usb_frames_missed; // USB frames without a received packet, while streaming
+    uint32_t out_incomplete;    // OUT packets after which GINTSTS.incompISOOUT was latched
+                                // (>= 1 incomplete iso OUT frame since the previous one), while streaming
+    uint32_t out_task_packets;  // packets that went through tud_task (before ISR hand-over)
     // IN (device -> host, capture; implicit feedback for OUT)
     uint32_t in_packets;        // packets queued
     uint32_t in_frames;         // audio frames queued
     uint32_t in_short_writes;   // FIFO took fewer bytes than offered
     uint32_t in_fifo_leftover;  // FIFO wasn't empty when a new packet was queued
-    uint32_t in_usb_frames_missed;  // USB frames elapsed without a packet sent
-    uint32_t in_incomplete;     // callbacks that saw GINTSTS.IISOIXFR (latched, then cleared)
+    uint32_t in_usb_frames_missed;  // USB frames without a packet sent, while streaming
+    uint32_t in_incomplete;     // IN packets after which GINTSTS.IISOIXFR was latched, while streaming
 } usb_audio_stats_t;
 
 typedef struct {

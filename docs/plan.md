@@ -351,7 +351,7 @@ It has an SDL window for interactive use and headless subcommands for CI and hwc
   automatic loopback calibration when CV out is patched into CV in (coarse, since the
   ADC is 12-bit).
 - `amyx-test audio mix usb+amy|usb_only|amy_only`, `audio stats`.
-- `amyx-test loopback --seconds N --samples 128|256` — the audio test in §4.5,
+- `amyx-test loopback --seconds N --samples 128|256` — the audio test in §4.6,
   exiting with a nonzero status on failure.
 
 ### 4.3 System integration files (`tools/amyboard-usbif/linux/`)
@@ -365,15 +365,83 @@ It has an SDL window for interactive use and headless subcommands for CI and hwc
 - Later, optionally: a PipeWire "pro-audio" profile/rule and a JACK example, once a
   multi-client setup is actually needed.
 
-### 4.4 Embedded Linux hosts
+### 4.4 Target host: Samsung Galaxy S III Neo (s3ve3g, postmarketOS)
 
-The same setup needs to work on a Raspberry Pi or similar board used as the host
+The program that will drive the expander runs on a **postmarketOS phone**: a Galaxy
+S III Neo (`s3ve3g`), MSM8226, mainline kernel 7.3.6. The device overlay lives at
+`~/bastel/github/nura-builds/overlays/s3ve3g/device/testing`. The phone is the
+**USB host** (topology A), and the AMYboard is the UAC2/MIDI device. The phone's
+kernel and drivers are ours to change.
+
+**Priority: audio OUT (phone → AMYboard DAC) over audio IN.** With implicit feedback,
+`snd-usb-audio` starts the capture EP itself as the clock source, so playback-only
+works without a capture client.
+
+What the overlay shows (`0001-…s3ve3g-full-device-tree.patch`, the kernel config):
+
+- **USB controller:** ChipIdea HS OTG (`USB_CHIPIDEA{,_HOST,_UDC,_MSM}=y`,
+  `PHY_QCOM_USB_HS=y`). In host mode it's EHCI with an integrated TT, so the
+  AMYboard's Full-Speed iso endpoints are served by split transactions (siTDs).
+  Linux supports that, but it's the part most worth testing on this phone.
+- **Role detection:** an SM5502 MUIC (`siliconmitus,sm5502-muic` on `i2c-gpio`,
+  `EXTCON_SM5502=y`) provides both extcons on `&usb` (VBUS and ID). A micro-USB
+  **OTG cable/adapter (ID grounded)** should switch ChipIdea to host. To check:
+  `extcon-sm5502` reports `EXTCON_USB_HOST` for ID = ground, and the MUIC routes
+  D+/D− to the SoC (not to UART/audio) in that state.
+- **VBUS:** `&usb` has no `vbus-supply`, and `qcom_smbb`'s OTG boost regulator isn't
+  wired up, so **the phone doesn't power the AMYboard**. Power plan:
+  - The AMYboard runs from Eurorack 12 V, or from 5 V injected into the link.
+  - The phone is "externally powered" by **injecting 5 V into the link's VBUS** with a
+    Y-cable/splitter. That VBUS charges the phone (`qcom_smbb` USBIN) and reaches the
+    AMYboard's D14 (harmless: it's a sink, and its inputs are diode-OR'd).
+  - Driver work: with ID grounded **and** VBUS present (the ACA-like case), the MUIC
+    and ChipIdea must stay host and `qcom_smbb` must charge from USBIN. The phone must
+    never enable its own boost into an injected supply.
+  - The standard alternative is an ACA ID resistor (RID_A = 124 kΩ, "host + charging").
+    Check which SM5502 ADC code it maps to, and teach `extcon-sm5502` that code if it's
+    missing.
+- **Audio/MIDI stack:** `SND_USB_AUDIO=m` and `SND_RAWMIDI=m` are already enabled.
+  **PipeWire is bypassed for the AMYboard (decided).**
+  - The phone runs PipeWire + WirePlumber for its own card (Pro Audio profile, 48 kHz,
+    quantum 960; ALSA `default` → PipeWire), and that stays as it is.
+  - The AMYboard card is excluded from PipeWire and opened **exclusively as `hw:`** by
+    the SDL3 program (route (b), §4.1).
+  - `amyboard-usbif` ships the udev ENV flags plus a WirePlumber rule that disables the
+    `caf0` device.
+  - `bringup-check.sh` verifies that no PipeWire node exists for it and that its PCM is
+    owned only by our process.
+- **CPU:** a quad Cortex-A7 is plenty for SDL3 at 44.1 kHz/S16. Choose the period size
+  on the phone itself: on the desktop, SDL3 needed 512 frames or more for clean capture
+  (§6).
+- **To check on the AMYboard side:** it must enumerate **without its own USB VBUS** when
+  powered from Eurorack. The ESP32-S3 PHY needs a forced VBUS-valid in device mode;
+  confirm MicroPython's `usb.c` PHY setup does that.
+
+**Phone access during host-mode tests (decided):** the phone's micro-USB port normally
+carries the `usb0` USB network (172.16.42.1). While the AMYboard is attached it is in host
+mode, `usb0` is down, and **ssh goes over Wi-Fi (`jeff@192.168.178.101`)**. Switching the
+port between gadget and host is coordinated with the `device-testing` session, which owns
+the kernel and device.
+
+**Phone bring-up checklist (Phase 0b):**
+1. `dmesg`/`/sys/class/extcon` show ID = ground → host, and the AMYboard enumerates
+   (`lsusb`, `caf0:4019`).
+2. `/proc/asound/AMYboard/stream0` reports implicit feedback, and ehci shows no
+   split-iso errors in dmesg.
+3. Cross-build `amyx-test` for armv7 (Alpine/pmOS has SDL3 and alsa-lib). Run `list`,
+   then `meter --frames 512/1024` and playback-only `aplay`.
+4. Injected-VBUS power: the phone charges while staying host, and the AMYboard is
+   powered.
+
+### 4.5 Other embedded Linux hosts
+
+The same setup should also work on a Raspberry Pi or similar board used as the host
 (for example, a headless MIDI/CV brain in a rack). Test on Raspberry Pi OS (dwc_otg
 / xHCI on the Pi 4/5). Behind Pi USB hubs there's a known risk of FS iso
 endpoints sharing a TT, which needs checking. `amyx-test` headless mode must run
 without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 
-### 4.5 Test harness (driven by `amyx-test`)
+### 4.6 Test harness (driven by `amyx-test`)
 
 - **Enumeration**: parse the descriptors with `lsusb -v`, and check that
   `snd-usb-audio` creates the PCM playback/capture devices and 3 rawmidi subdevices
@@ -400,6 +468,7 @@ without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working (and smoke-tested on macOS/Windows); SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
+| **0b. Phone host (s3ve3g)** | §4.4 checklist: OTG role via SM5502, enumeration through ChipIdea/EHCI-TT, `amyx-test` on armv7, injected-VBUS power | Phone enumerates the AMYboard as host while charging; playback-only and duplex run at 44100 frames/s through SDL3 |
 | **1. Audio path** | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented |
 | **2. Multi-cable MIDI** | 3 cables, DIN thru, cable-aware gadget parser (amy PR) | Cable echo tests pass; WebMIDI editor still works in default mode |
 | **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
@@ -464,3 +533,17 @@ without a display (`SDL_Init(SDL_INIT_AUDIO)` only, with no video subsystem).
 9. **AMY submodule changes** (audio-out mix hook, cable-aware USB MIDI, UART thru flag)
    have to follow the AMY PR → test → merge → pin flow in `CLAUDE.md`, including
    refreshing `amy_kwmap.h` and the refdocs when the pin moves.
+10. **Deferred track: AMYboard as USB *host* (`usb_mode('host')`).** Investigated
+    2026-11-27. Not needed for the phone (topology A). It's useful later for plugging
+    class-compliant USB MIDI controllers straight into the AMYboard.
+    - **Hardware (v1.4):** the USB-C port is sink-only. CC has Rd (R52/R53), VBUS runs
+      through FB3 → D14 into VPWR with no switch, and there's no VBUS sense or ESD on
+      D+/D−. Host mode works only with **external 5 V on VBUS** (Eurorack power + OTG
+      adapter + powered hub). A proper fix would be a PCB change: a VBUS load switch,
+      sense and ESD.
+    - **Firmware:**
+      - Reuse the MIDI part of Tulip's `tulip/esp32s3/usb_host.c` (ESP-IDF usb_host,
+        one MIDI device, bulk). The role is chosen per boot: TinyUSB 0.17's dwc2 has no
+        `dcd_deinit`, so the device stack can't be released at runtime.
+      - In host mode the REPL moves to UART0 on the `HOST` header (IO43/44).
+      - MIDI-host MVP: about 3–5 days. USB *audio* host: 1–2+ weeks and high risk; defer.

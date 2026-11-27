@@ -1,0 +1,34 @@
+# AMYboard (shorepine, USB vendor caf0; expander mode caf0:4019): class-compliant UAC2 +
+# USB-MIDI + CDC-ACM, bound by snd-usb-audio and cdc_acm (usb-expander-plan.md §4.3).
+#
+# - group audio, mode 0660, uaccess: the card's PCM/rawmidi/control nodes, the REPL tty and the
+#   raw usbdevfs node for users in "audio" (and the seat's user, where logind/elogind run)
+# - ID_MM_DEVICE_IGNORE: ModemManager leaves the CDC port alone
+# - PULSE_IGNORE / ACP_IGNORE: PulseAudio and PipeWire's ALSA monitor skip the card, so a
+#   single client (amyx-test, the SDL3 program) can open hw:CARD=AMYboard exclusively.
+#   WirePlumber 0.5 also gets an explicit rule (60-amyboard-no-pipewire.conf)
+# - /dev/amyboard-repl: stable name of the REPL tty
+#
+# TAG+="uaccess" only takes effect when this file sorts before 73-seat-late.rules: install it
+# as 70-amyboard.rules (the Nura package does) or keep relying on GROUP="audio".
+
+ACTION=="remove", GOTO="amyboard_end"
+
+# the USB device itself (usbdevfs, for lsusb -v / descriptor checks)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="caf0", \
+  ENV{ID_MM_DEVICE_IGNORE}="1", GROUP="audio", MODE="0660", TAG+="uaccess"
+
+# every interface/child of it: ModemManager off
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="caf0", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# the ALSA card and its nodes (controlC*, pcmC*D*, midiC*D*): no sound server
+SUBSYSTEM=="sound", ATTRS{idVendor}=="caf0", \
+  ENV{PULSE_IGNORE}="1", ENV{ACP_IGNORE}="1", \
+  GROUP="audio", MODE="0660", TAG+="uaccess"
+
+# the REPL (cdc_acm)
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="caf0", \
+  ENV{ID_MM_DEVICE_IGNORE}="1", GROUP="audio", MODE="0660", TAG+="uaccess", \
+  SYMLINK+="amyboard-repl"
+
+LABEL="amyboard_end"
