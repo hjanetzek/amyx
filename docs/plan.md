@@ -109,6 +109,9 @@ Device (IAD, class MISC/COMMON/IAD), VID:PID caf0:40xx (new PID for expander mod
 - **UAC2 rather than UAC1.** Linux, macOS and Windows 10+ all handle UAC2 at Full
   Speed, and its Clock Source entity makes the fixed device clock explicit. Keep a
   UAC1 build option as a fallback in case a host misbehaves.
+  - **Linux is the only target (decided 2026-11-28).** Expander mode targets Linux
+    hosts (the S3 phone and the ODROID-N2); Windows and macOS are non-targets. For the record: Windows' `usbaudio2.sys` doesn't
+    support implicit feedback, so Windows playback wouldn't work with this design.
 - **Sample rate is fixed at `AMY_SAMPLE_RATE`**, the rate the I2S bus already
   runs at (44.1 kHz). The clock source reports a single discrete rate, so
   there's no resampling on the device. 48 kHz is deliberately not offered; it would mean
@@ -202,7 +205,8 @@ Naming: USB directions are from the host's point of view. **OUT = host → board
 (the host's playback), **IN = board → host** (the host's recording).
 
 **DWC2 FIFO budget.** S16 at 44.1 kHz with up to 46 frames per packet costs 92 B per
-channel per 1 ms frame. With TinyUSB 0.17, the FIFO RAM (256 words) needs
+channel per 1 ms frame. *(Superseded below by the upstream #3984 formula.)* With
+TinyUSB 0.17, the FIFO RAM (256 words) needs
 77 + 46·OUT + 23·IN words, because the RX FIFO is sized for **2** of the largest OUT
 packets.
 
@@ -237,8 +241,26 @@ packets.
   - A third patched TinyUSB file.
   - Host-side channel mapping: UAC2 channel config `NON_PREDEFINED` vs. named stereo
     pairs.
-- Prior art and TinyUSB tuning: see the research notes (Pico/RP2040 USB audio devices
-  and similar projects) when they land.
+- **Use the upstream RX FIFO formula instead of a bare 1-packet RX** (TinyUSB PR
+  #3984, commits `f21f01f9dd` and `5c014fda03`; master only, prompted by an ESP32-S3
+  UAC2 report). It's `13 + 1 + max(L+1, (P1+1)+(P2+1)) + 2·ep_count`, which reserves
+  one iso packet plus one bulk packet. The bulk headroom matters: a leftover 64 B
+  CDC/MIDI packet in the RX FIFO would otherwise block the next iso packet. Budget
+  with this formula: 2/2 = 186 words; **4/2 = 232 words (64 B bulk EPs)**; 4/4 and 6/2
+  = 254 words with 32 B bulk EPs; 8/2 doesn't fit. Backport it into the vendored
+  `usb_dcd_dwc2.c` (about 40 lines in `fifo_alloc()`).
+- **Multiple alt settings:** if OUT gets alt1 = 2 ch and alt2 = 4 ch, the IN interface
+  needs matching alt numbers (duplicate 2 ch alts are fine), or alt2 playback runs
+  without its implicit feedback source.
+- **Channel map:** Linux maps NON_PREDEFINED 4 ch as 3.1. Use `bmChannelConfig 0x33`
+  for a clean quad. Raw `hw:` ignores the map anyway.
+- **AMY hook:** AMY already has `amy_set_external_input_buffer()`
+  (`amy/src/api.c:241`), which feeds oscillators with `wave=AUDIO_EXT0/1`
+  (`amy.h:365`). USB OUT 3/4 as an FX send needs no AMY change. Only the OUT 1/2 →
+  DAC mix point may need a new hook.
+- Prior art and full notes: `tools/amyboard-usbif/docs/usb-audio-prior-art.md`
+  (WeebLabs DSPi RP2040 8 ch; esp-iot-solution `usb_device_uac`; TinyUSB PRs
+  #3150/#3153/#3984/#4013/#4115/#4234).
 
 ### 3.3 MIDI cables 0/1
 
@@ -545,7 +567,7 @@ without a display (no video subsystem).
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working (and smoke-tested on macOS/Windows); SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
+| **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working ; SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
 | **0b. Phone host (s3ve3g)** | §4.4 checklist: OTG role via SM5502, enumeration through ChipIdea/EHCI-TT, `amyx-test` on armv7, injected-VBUS power | Phone enumerates the AMYboard as host while charging; playback-only and duplex run at 44100 frames/s through RtAudio (split streams) |
 | **1. Audio path** | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented |
 | **1b. Multichannel + AMY FX** | §3.2b: 4 OUT / 2 IN (1-packet RX FIFO patch), USB channels as AMY audio-in sources, FX/mix to the DAC | 4 OUT / 2 IN streams clean for 1 h with RtAudio split streams; AMY effects audibly applied to OUT 3/4 via the loopback cable; FIFO budget read back from the registers |
@@ -620,7 +642,8 @@ without a display (no video subsystem).
    125 real 12-bit LSB per volt (about 8 mV/LSB, or about 10 LSB per semitone). That's
    enough for CV→note quantization, but it needs hysteresis against noise, and inputs
    above +6.3 V clip.
-8. **Mode UX on Windows.** A new PID means a fresh driver binding. Keep the IAD layout
+8. **Mode UX on Windows (non-target for expander mode; this only concerns not breaking
+   the default mode).** A new PID means a fresh driver binding. Keep the IAD layout
    identical in style to today's descriptor to avoid the "shows up only as a sound
    card" problem.
 9. **AMY submodule changes** (audio-out mix hook, cable-aware USB MIDI, UART thru flag)
@@ -640,3 +663,22 @@ without a display (no video subsystem).
         `dcd_deinit`, so the device stack can't be released at runtime.
       - In host mode the REPL moves to UART0 on the `HOST` header (IO43/44).
       - MIDI-host MVP: about 3–5 days. USB *audio* host: 1–2+ weeks and high risk; defer.
+11. **TinyUSB backports and robustness (research 2026-11-28).** Keep the vendored 0.17
+    files and backport; don't bump. MicroPython's newest TinyUSB 0.21 still lacks
+    these, and a bump brings API breaks. In priority order:
+    1. #3984 RX FIFO sizing (§3.2b).
+    2. Locking from #4013, #4115 and #4234 around the DIEPEMPMSK, GINTMSK/DAINTMSK and
+       TX FIFO accesses. With the ISR re-arm, `dcd_edpt_xfer` runs from both ISR and
+       task. A lost bit wedges a bulk EP (CDC/MIDI) for good; iso EPs self-heal.
+    3. Optional: #3293 (dwc2 ZLP OUT) and #3295 (direct single-packet IN writes).
+
+    Upstream #3150 moved audio iso re-arming into the ISR the same way we did, which
+    validates the design.
+
+    Other pitfalls:
+    - IN packets at 44.1 kHz must be **44 or 45 frames only**. Steer which packets carry
+      45 (rate from I2S frames vs SOF, plus a slow fill trim), not the size.
+    - The USB ISR is LOWMED and not in IRAM, so flash writes (NVS, littlefs) stall it
+      and drop packets.
+    - Alt 1→0→1 switching can busy-wait about 5 s in `edpt_disable()` (TinyUSB #3689,
+      seen on the ESP32-S2). Add it to the soak tests.
