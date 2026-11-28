@@ -15,6 +15,7 @@
  *
  * Changes vs upstream (all marked "AMYBOARD:"):
  *   - includes use the full "portable/synopsys/dwc2/..." path;
+ *   - RX FIFO sized with upstream #3984's formula (calc_device_grxfsiz);
  *   - DWC2_LOCK spinlock around the short register read-modify-write
  *     sequences that the ISR and tasks race on (see below);
  *   - on XFRC of a non-control EP, amyx_iso_xfer_isr() (tulip/amyboard/
@@ -161,6 +162,42 @@ static inline uint16_t calc_grxfsiz(uint16_t max_ep_size, uint8_t ep_count) {
   return 15 + 2 * (max_ep_size / 4) + 2 * ep_count;
 }
 
+// AMYBOARD: backport of upstream TinyUSB #3984 (f21f01f9dd, 5c014fda03),
+// calc_device_grxfsiz(): size the RX FIFO by the packets that can actually be
+// pending, i.e. one periodic + one bulk packet, instead of 2x the largest:
+//   GRXFSIZ = 13 + 1 + max(L+1, (P1+1)+(P2+1)) + 2*ep_count      (words)
+//   L = largest OUT packet (incl. EP0), P1/P2 = the 2 largest of {B, B, I1, I2},
+//   B = largest bulk/interrupt OUT, I1/I2 = the 2 largest isochronous OUT.
+// With the 4-ch UAC2 OUT (368 B) this needs 136+14 words instead of 211, which
+// is what lets 4 OUT / 2 IN fit the S3's 256-word FIFO RAM.
+static uint16_t rx_L = 16, rx_B, rx_I1, rx_I2;   // packet sizes in words
+
+static void rx_track_reset(void) {
+  rx_L = 16; rx_B = 0; rx_I1 = 0; rx_I2 = 0;
+}
+
+static void rx_track(uint16_t words, bool iso) {
+  if (words > rx_L) rx_L = words;
+  if (iso) {
+    if (words > rx_I1) { rx_I2 = rx_I1; rx_I1 = words; }
+    else if (words > rx_I2) rx_I2 = words;
+  } else if (words > rx_B) {
+    rx_B = words;
+  }
+}
+
+static uint16_t calc_device_grxfsiz(uint8_t ep_count) {
+  // two largest of {B, B, I1, I2}
+  uint16_t c[4] = { rx_B, rx_B, rx_I1, rx_I2 };
+  uint16_t p1 = 0, p2 = 0;
+  for (int i = 0; i < 4; i++) {
+    if (c[i] > p1) { p2 = p1; p1 = c[i]; }
+    else if (c[i] > p2) p2 = c[i];
+  }
+  uint16_t a = rx_L + 1, b = (uint16_t)((p1 + 1) + (p2 + 1));
+  return (uint16_t)(13 + 1 + (a > b ? a : b) + 2 * ep_count);
+}
+
 TU_ATTR_ALWAYS_INLINE static inline void fifo_flush_tx(dwc2_regs_t* dwc2, uint8_t epnum) {
   // flush TX fifo and wait for it cleared
   dwc2->grstctl = GRSTCTL_TXFFLSH | (epnum << GRSTCTL_TXFNUM_Pos);
@@ -172,7 +209,7 @@ TU_ATTR_ALWAYS_INLINE static inline void fifo_flush_rx(dwc2_regs_t* dwc2) {
   while (dwc2->grstctl & GRSTCTL_RXFFLSH_Msk) {}
 }
 
-static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size) {
+static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, bool iso) {  // AMYBOARD: + iso
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   uint8_t const ep_count = _dwc2_controller[rhport].ep_count;
   uint8_t const epnum = tu_edpt_number(ep_addr);
@@ -204,7 +241,8 @@ static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size) {
   // - IN EP 1 gets FIFO 1, IN EP "n" gets FIFO "n".
   if (dir == TUSB_DIR_OUT) {
     // Calculate required size of RX FIFO
-    uint16_t const sz = calc_grxfsiz(4 * fifo_size, ep_count);
+    rx_track(fifo_size, iso);                        // AMYBOARD: #3984 formula
+    uint16_t const sz = calc_device_grxfsiz(ep_count);
 
     // If size_rx needs to be extended check if possible and if so enlarge it
     if (dwc2->grxfsiz < sz) {
@@ -401,7 +439,8 @@ static void bus_reset(uint8_t rhport) {
   //   overwrite this.
 
   // EP0 out max is 64
-  dwc2->grxfsiz = calc_grxfsiz(64, ep_count);
+  rx_track_reset();                                  // AMYBOARD
+  dwc2->grxfsiz = calc_device_grxfsiz(ep_count);
 
   // Setup the control endpoint 0
   _allocated_fifo_words_tx = 16;
@@ -777,7 +816,8 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
  *------------------------------------------------------------------*/
 
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_edpt) {
-  TU_ASSERT(fifo_alloc(rhport, desc_edpt->bEndpointAddress, tu_edpt_packet_size(desc_edpt)));
+  TU_ASSERT(fifo_alloc(rhport, desc_edpt->bEndpointAddress, tu_edpt_packet_size(desc_edpt),
+                       desc_edpt->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS));
   edpt_activate(rhport, desc_edpt);
   return true;
 }
@@ -805,7 +845,8 @@ void dcd_edpt_close_all(uint8_t rhport) {
   }
 
   // reset allocated fifo OUT
-  dwc2->grxfsiz = calc_grxfsiz(64, ep_count);
+  rx_track_reset();                                  // AMYBOARD
+  dwc2->grxfsiz = calc_device_grxfsiz(ep_count);
   // reset allocated fifo IN
   _allocated_fifo_words_tx = 16;
 
@@ -814,7 +855,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
 }
 
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
-  TU_ASSERT(fifo_alloc(rhport, ep_addr, largest_packet_size));
+  TU_ASSERT(fifo_alloc(rhport, ep_addr, largest_packet_size, true));
   return true;
 }
 

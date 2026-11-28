@@ -12,16 +12,19 @@ import serial, sys, time, ast, random, subprocess, wave, os
 # Needs: the expander firmware on the board, its REPL at /dev/amyboard-repl,
 # alsa-utils, pyserial, numpy, and a built ../amyx-test. The alsa mode checks
 # the capture through an analog line-out -> line-in loop cable.
-# usage: restart_test.py [CYCLES=20] [SEED=1] [WORKDIR=/tmp]
+# usage: restart_test.py [CYCLES=20] [SEED=1] [WORKDIR=/tmp] [OUT_CHANNELS=2]
+#   OUT_CHANNELS=4 plays 4 channels (UAC2 alt 2; ch 3/4 = copy of 1/2, which the
+#   board ignores unless an AMY AUDIO_EXT oscillator is running).
 import numpy as np
 N=int(sys.argv[1]) if len(sys.argv)>1 else 20
 random.seed(int(sys.argv[2]) if len(sys.argv)>2 else 1)
 SP=sys.argv[3] if len(sys.argv)>3 else '/tmp'
+OC=int(sys.argv[4]) if len(sys.argv)>4 else 2
 AMYX=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),'amyx-test')
-TONE=os.path.join(SP,'restart_tone1k.wav')
+TONE=os.path.join(SP,'restart_tone1k_%dch.wav' % OC)
 if not os.path.exists(TONE):
     sr=44100; t=np.arange(8*sr)/sr; v=(10**(-12/20)*32767*np.sin(2*np.pi*1000*t)).astype('<i2')
-    w=wave.open(TONE,'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr); w.writeframes(np.stack([v,v],1).tobytes()); w.close()
+    w=wave.open(TONE,'wb'); w.setnchannels(OC); w.setsampwidth(2); w.setframerate(sr); w.writeframes(np.repeat(v[:,None],OC,1).tobytes()); w.close()
 DEV='hw:CARD=AMYboard,DEV=0'
 ser=serial.Serial('/dev/amyboard-repl',115200,timeout=0.05)
 def repl(cmd, want=b'}'):
@@ -57,7 +60,7 @@ for cyc in range(N):
         time.sleep(1.0)
         pp=subprocess.Popen(['aplay','-q','-D',DEV,TONE])
     else:
-        pa=subprocess.Popen([AMYX,'meter','--backend','rtaudio-alsa','--split','--frames','128','--rt','70','--tone','--tone-freq','440','--level','-12','--seconds','10'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        pa=subprocess.Popen([AMYX,'meter','--backend','rtaudio-alsa','--split','--out-channels',str(OC),'--frames','128','--rt','70','--tone','--tone-freq','440','--level','-12','--seconds','10'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         pp=None
     time.sleep(max(0,3.5-(time.time()-t0))); A=stats()
     time.sleep(max(0,9.0-(time.time()-t0))); B=stats()

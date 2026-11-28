@@ -564,6 +564,15 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
                 reboot_to_rom_bootloader();
             }
             break;
+        case 'A': {  // audio config (usb_audio.c): 'A' [mix=..;ch34=amy|dry|off;..]
+            char t[160];
+            uint32_t k = n - 1 < sizeof(t) - 1 ? n - 1 : sizeof(t) - 1;
+            memcpy(t, p + 1, k);
+            t[k] = 0;
+            usb_audio_ctrl(t, txt, sizeof(txt));
+            ctrl_reply('A', txt);
+            break;
+        }
         case 'C':   // CV engine (cv_midi.c): 'C' <sub> [text]
             cv_midi_ctrl(p + 1, n - 1, txt, sizeof(txt));
             ctrl_reply('C', txt);

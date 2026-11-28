@@ -7,11 +7,13 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct amyx_rt {
     std::unique_ptr<RtAudio> audio;  // duplex, or output-only in split mode
     std::unique_ptr<RtAudio> audio_in; // split mode: input-only
     amyx_rt_config cfg;
+    std::vector<int16_t> stereo;     // out_channels > 2: what the callback fills
 };
 
 static std::string g_last_error;
@@ -29,6 +31,18 @@ static int rt_callback(void *out, void *in, unsigned int frames, double, RtAudio
         st |= AMYX_RT_INPUT_OVERFLOW;
     if (status & RTAUDIO_OUTPUT_UNDERFLOW)
         st |= AMYX_RT_OUTPUT_UNDERFLOW;
+    unsigned oc = r->cfg.out_channels ? r->cfg.out_channels : 2;
+    if (out && oc > 2) {
+        // The app writes stereo; ch 3/4 get a copy of ch 1/2 (UAC2 alt 2 transport test).
+        if (r->stereo.size() < frames * 2)
+            r->stereo.resize(frames * 2);
+        r->cfg.cb(r->cfg.userdata, r->stereo.data(), static_cast<const int16_t *>(in), frames, st);
+        int16_t *o = static_cast<int16_t *>(out);
+        for (unsigned i = 0; i < frames; i++)
+            for (unsigned c = 0; c < oc; c++)
+                o[i * oc + c] = r->stereo[i * 2 + (c & 1)];
+        return 0;
+    }
     r->cfg.cb(r->cfg.userdata, static_cast<int16_t *>(out), static_cast<const int16_t *>(in), frames, st);
     return 0;
 }
@@ -100,7 +114,8 @@ static bool open_one(amyx_rt *r, RtAudio &a, unsigned id, bool play, bool cap, u
     const amyx_rt_config *cfg = &r->cfg;
     RtAudio::StreamParameters op, ip;
     op.deviceId = ip.deviceId = id;
-    op.nChannels = ip.nChannels = 2;
+    op.nChannels = cfg->out_channels ? cfg->out_channels : 2;
+    ip.nChannels = 2;
     RtAudio::StreamOptions opt;
     opt.numberOfBuffers = cfg->nbuffers;
     opt.streamName = "amyx-test";

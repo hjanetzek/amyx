@@ -46,6 +46,8 @@
 
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "driver/i2s_std.h"
 #include "esp_timer.h"
@@ -89,11 +91,15 @@ static usb_audio_stats_t stats = { .out_pkt_min = 0xFFFF, .out_ring_min = 0xFFFF
 
 static usb_audio_config_t cfg = {
     .mix = AMYX_MIX_USB_AMY,
+    .ch34 = AMYX_CH34_AMY,
     .in_source = AMYX_SRC_ADC,
     // Defaults scale with the AMY block (a pop takes a whole block, a push
     // adds one): at least half a block or ~2 ms (96 frames, two USB packets
     // plus scheduling jitter) of margin, whichever is larger.
-    .out_prefill = BLOCK_FRAMES + (BLOCK_FRAMES / 2 > 96 ? BLOCK_FRAMES / 2 : 96),
+    // +64: OUT is taken in the I2S read wrapper, i.e. before AMY renders the
+    // block (Phase 1b, so OUT 3/4 reach AMY in the same block), which samples
+    // the ring up to a render time earlier than the write wrapper did.
+    .out_prefill = BLOCK_FRAMES + (BLOCK_FRAMES / 2 > 96 ? BLOCK_FRAMES / 2 : 96) + 64,
     .in_target = (BLOCK_FRAMES + BLOCK_FRAMES / 4 > BLOCK_FRAMES / 2 + 128) ?
                  BLOCK_FRAMES + BLOCK_FRAMES / 4 : BLOCK_FRAMES / 2 + 128,
 };
@@ -109,7 +115,9 @@ typedef struct {
     uint32_t tail;   // written by the consumer only
 } ring_idx_t;
 
-static uint32_t out_ring[OUT_RING_N];
+// OUT ring frames are 4 channels (8 bytes: ch1 | ch2 << 16, ch3 | ch4 << 16);
+// 2-ch packets (alt 1) are stored with ch3/4 = 0.
+static uint64_t out_ring[OUT_RING_N];
 static uint32_t in_ring[IN_RING_N];
 static ring_idx_t out_ri, in_ri;
 
@@ -129,6 +137,29 @@ static inline void ring_write(uint32_t *buf, uint32_t size, ring_idx_t *r, const
         memcpy(&buf[0], (const uint8_t *)src + first * 4, (n - first) * 4);
     }
     __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+}
+
+// 8-byte-frame variants for the 4-ch OUT ring.
+static inline void ring_write64(uint64_t *buf, uint32_t size, ring_idx_t *r, const void *src, uint32_t n) {
+    uint32_t h = r->head;
+    uint32_t i = h & (size - 1);
+    uint32_t first = size - i < n ? size - i : n;
+    memcpy(&buf[i], src, first * 8);
+    if (n > first) {
+        memcpy(&buf[0], (const uint8_t *)src + first * 8, (n - first) * 8);
+    }
+    __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+}
+
+static inline void ring_read64(uint64_t *buf, uint32_t size, ring_idx_t *r, void *dst, uint32_t n) {
+    uint32_t t = r->tail;
+    uint32_t i = t & (size - 1);
+    uint32_t first = size - i < n ? size - i : n;
+    memcpy(dst, &buf[i], first * 8);
+    if (n > first) {
+        memcpy((uint8_t *)dst + first * 8, &buf[0], (n - first) * 8);
+    }
+    __atomic_store_n(&r->tail, t + n, __ATOMIC_RELEASE);
 }
 
 // Consumer side.
@@ -242,6 +273,9 @@ void usb_audio_set_config(const usb_audio_config_t *c) {
     if (n.mix > AMYX_MIX_AMY_ONLY) {
         n.mix = AMYX_MIX_USB_AMY;
     }
+    if (n.ch34 > AMYX_CH34_OFF) {
+        n.ch34 = AMYX_CH34_AMY;
+    }
     if (n.in_source > AMYX_SRC_SINE) {
         n.in_source = AMYX_SRC_ADC;
     }
@@ -268,11 +302,59 @@ void usb_audio_set_config(const usb_audio_config_t *c) {
     }
 }
 
+static volatile uint8_t out_frame_bytes;   // defined below (OUT alt)
+
+static const char *const mix_names[] = { "usb+amy", "usb_only", "amy_only" };
+static const char *const src_names_a[] = { "adc", "loopback", "sine" };
+static const char *const ch34_names[] = { "amy", "dry", "off" };
+
+int usb_audio_ctrl(const char *text, char *out, size_t outlen) {
+    usb_audio_config_t c = cfg;
+    char buf[160];
+    strncpy(buf, text, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    char *save = NULL;
+    for (char *kv = strtok_r(buf, ";,", &save); kv; kv = strtok_r(NULL, ";,", &save)) {
+        char *e = strchr(kv, '=');
+        if (!e) {
+            snprintf(out, outlen, "error: bad '%s'", kv);
+            return -1;
+        }
+        *e = 0;
+        const char *k = kv, *v = e + 1;
+        int found = -1;
+        if (!strcmp(k, "mix")) {
+            for (int i = 0; i < 3; i++) if (!strcmp(v, mix_names[i])) found = i;
+            if (found >= 0) c.mix = (uint8_t)found;
+        } else if (!strcmp(k, "ch34")) {
+            for (int i = 0; i < 3; i++) if (!strcmp(v, ch34_names[i])) found = i;
+            if (found >= 0) c.ch34 = (uint8_t)found;
+        } else if (!strcmp(k, "source")) {
+            for (int i = 0; i < 3; i++) if (!strcmp(v, src_names_a[i])) found = i;
+            if (found >= 0) c.in_source = (uint8_t)found;
+        } else if (!strcmp(k, "prefill")) {
+            c.out_prefill = (uint16_t)atoi(v); found = 0;
+        } else if (!strcmp(k, "in_target")) {
+            c.in_target = (uint16_t)atoi(v); found = 0;
+        }
+        if (found < 0) {
+            snprintf(out, outlen, "error: bad '%s=%s'", k, v);
+            return -1;
+        }
+    }
+    usb_audio_set_config(&c);
+    snprintf(out, outlen, "mix=%s;ch34=%s;source=%s;prefill=%u;in_target=%u;alt_out=%u;alt_in=%u",
+             mix_names[cfg.mix], ch34_names[cfg.ch34], src_names_a[cfg.in_source],
+             cfg.out_prefill, cfg.in_target, stats.alt_out, stats.alt_in);
+    return 0;
+}
+
 static void count_out_packet(uint16_t len) {
+    uint8_t fb = out_frame_bytes ? out_frame_bytes : 4;
     stats.out_packets++;
     stats.out_bytes += len;
-    stats.out_frames = stats.out_bytes / AMYX_BYTES_PER_FRAME;
-    if (len % AMYX_BYTES_PER_FRAME) {
+    stats.out_frames += len / fb;
+    if (len % fb) {
         stats.out_odd_packets++;
     }
     if (len < stats.out_pkt_min) {
@@ -422,7 +504,11 @@ static inline bool iso_retarget_if_late(volatile uint32_t *ctl, uint32_t sent_pa
 
 static uint32_t in_isr_buf[2][AMYX_EP_SIZE / 4];
 static uint8_t in_isr_buf_idx;
-static uint32_t out_isr_buf[AMYX_EP_SIZE / 4];
+static uint32_t out_isr_buf[AMYX_EP_OUT4_SIZE / 4];
+static uint64_t out_isr_frames[AMYX_EP_OUT4_SIZE / 4];   // 2-ch packet expanded to 4-ch frames
+// Current OUT alt: frame size and max packet (set from SET_INTERFACE, read by the ISR).
+static volatile uint8_t out_frame_bytes = 4;   // (declared above)
+static volatile uint16_t out_ep_size = AMYX_EP_SIZE;
 static uint8_t out_task_buf[AMYX_EP_SIZE];
 
 bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uint16_t len) {
@@ -449,17 +535,25 @@ bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uin
         usb_audio_trace_t *t = trace_pre(0, fn, &DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F), inc);
 
         count_out_packet(len);
-        uint32_t frames = len / AMYX_BYTES_PER_FRAME;
+        uint8_t fb = out_frame_bytes;
+        uint32_t frames = len / fb;
         if (frames) {
             if (OUT_RING_N - ring_fill(&out_ri) < frames) {
                 stats.out_overruns++;
                 stats.out_dropped_frames += frames;
+            } else if (fb == 8) {
+                ring_write64(out_ring, OUT_RING_N, &out_ri, data, frames);
             } else {
-                ring_write(out_ring, OUT_RING_N, &out_ri, data, frames);
+                for (uint32_t i = 0; i < frames; i++) {
+                    uint32_t f;
+                    memcpy(&f, data + 4 * i, 4);
+                    out_isr_frames[i] = f;   // ch3/4 = 0
+                }
+                ring_write64(out_ring, OUT_RING_N, &out_ri, out_isr_frames, frames);
             }
         }
 
-        dcd_edpt_xfer(rhport, AMYX_EP_AUDIO_OUT, (uint8_t *)out_isr_buf, AMYX_EP_SIZE);
+        dcd_edpt_xfer(rhport, AMYX_EP_AUDIO_OUT, (uint8_t *)out_isr_buf, out_ep_size);
         if (iso_retarget_if_late(&DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F), t->eo_pre)) {
             stats.out_rearm_late++;
         }
@@ -519,9 +613,15 @@ esp_err_t __real_i2s_channel_write(i2s_chan_handle_t handle, const void *src, si
 static uint32_t out_seen_gen;
 static bool out_playing;
 static uint32_t frame_buf[BLOCK_FRAMES];      // fill task scratch (one block of S16 frames)
+static uint64_t frame4_buf[BLOCK_FRAMES];     // one block of 4-ch OUT frames
+static uint32_t dry_buf[BLOCK_FRAMES];        // OUT 1/2 of this block, for the write wrapper
+static uint32_t ch34_buf[BLOCK_FRAMES];       // OUT 3/4 of this block
+static uint32_t dry_got;                      // frames of real data in dry_buf/ch34_buf
+static int16_t amy_ext_buf[BLOCK_FRAMES * AMY_NCHANS];
+static bool amy_ext_zero = true;              // AMY's external input currently all zeros
 static int32_t mix_buf[BLOCK_FRAMES * AMY_NCHANS];
 
-// Takes up to BLOCK_FRAMES frames from out_ring into frame_buf, handling
+// Takes up to BLOCK_FRAMES frames from out_ring into frame4_buf, handling
 // prefill and underruns. Returns the frames taken; the rest is silence.
 static uint32_t out_consume_block(void) {
     if (!out_isr_active) {
@@ -564,7 +664,7 @@ static uint32_t out_consume_block(void) {
         stats.out_ring_max = fill;
     }
     uint32_t got = fill < BLOCK_FRAMES ? fill : BLOCK_FRAMES;
-    ring_read(out_ring, OUT_RING_N, &out_ri, frame_buf, got);
+    ring_read64(out_ring, OUT_RING_N, &out_ri, frame4_buf, got);
     stats.out_played_frames += got;
     if (got < BLOCK_FRAMES) {
         stats.out_underruns++;
@@ -646,14 +746,32 @@ esp_err_t __wrap_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t s
         stats.i2s_short_reads++;
     }
     stats.i2s_blocks_in++;
-    switch (cfg.in_source) {
-        case AMYX_SRC_LOOPBACK: {
-            uint32_t got = out_consume_block();
-            if (got < BLOCK_FRAMES) {
-                memset(&frame_buf[got], 0, (BLOCK_FRAMES - got) * 4);
-            }
-            break;
+    // OUT: one block for all channels, taken here -- before AMY renders this
+    // block -- so OUT 3/4 reach AMY's AUDIO_EXT0/1 oscillators in the same
+    // block whose output gets OUT 1/2 mixed in by the write wrapper (sample
+    // aligned, no extra block of latency for either).
+    dry_got = out_consume_block();
+    for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+        uint64_t f = i < dry_got ? frame4_buf[i] : 0;
+        dry_buf[i] = (uint32_t)f;
+        ch34_buf[i] = (uint32_t)(f >> 32);
+    }
+    if (cfg.ch34 == AMYX_CH34_AMY && dry_got) {
+        for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+            amy_ext_buf[2 * i] = (int16_t)(ch34_buf[i] & 0xFFFF);
+            amy_ext_buf[2 * i + 1] = (int16_t)(ch34_buf[i] >> 16);
         }
+        amy_set_external_input_buffer(amy_ext_buf);   // copied into AMY's block; read by this block's render
+        amy_ext_zero = false;
+    } else if (!amy_ext_zero) {
+        memset(amy_ext_buf, 0, sizeof(amy_ext_buf));
+        amy_set_external_input_buffer(amy_ext_buf);
+        amy_ext_zero = true;
+    }
+    switch (cfg.in_source) {
+        case AMYX_SRC_LOOPBACK:
+            memcpy(frame_buf, dry_buf, sizeof(frame_buf));
+            break;
         case AMYX_SRC_SINE:
             sine_block(frame_buf);
             break;
@@ -695,16 +813,25 @@ esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, si
         // OUT goes to USB IN instead (consumed in the read wrapper).
         return timed_write(handle, src, size, bytes_written, timeout_ms);
     }
-    uint32_t got = out_consume_block();
+    uint32_t got = dry_got;   // this block's OUT, taken in the read wrapper
     if (got == 0 || cfg.mix == AMYX_MIX_AMY_ONLY) {
         return timed_write(handle, src, size, bytes_written, timeout_ms);
     }
     // AMY's block: int16 << 16 per 32-bit slot. USB: S16 -> << 16, gain 1.0.
     const int32_t *amy = (const int32_t *)src;
     bool usb_only = cfg.mix == AMYX_MIX_USB_ONLY;
+    bool dry34 = cfg.ch34 == AMYX_CH34_DRY;
     for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
-        uint32_t f = i < got ? frame_buf[i] : 0;
+        uint32_t f = i < got ? dry_buf[i] : 0;
         int32_t u[2] = { (int32_t)(int16_t)(f & 0xFFFF) << 16, (int32_t)(int16_t)(f >> 16) << 16 };
+        if (dry34 && i < got) {
+            // OUT 3/4 straight to the DAC too (saturating).
+            uint32_t g = ch34_buf[i];
+            for (int c = 0; c < 2; c++) {
+                int64_t sum = (int64_t)u[c] + ((int32_t)(int16_t)(c ? g >> 16 : g & 0xFFFF) << 16);
+                u[c] = sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t)sum;
+            }
+        }
         for (int c = 0; c < 2; c++) {
             int32_t v;
             if (usb_only) {
@@ -781,6 +908,8 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
 static void set_stream(uint8_t itf, uint8_t alt) {
     if (itf == AMYX_ITF_AUDIO_OUT) {
         stats.alt_out = alt;
+        out_frame_bytes = alt == 2 ? 8 : 4;
+        out_ep_size = alt == 2 ? AMYX_EP_OUT4_SIZE : AMYX_EP_SIZE;
         if (alt) {
             // The EP was activated and its first transfer armed by TinyUSB
             // just before this callback; hand the following ones to the ISR.

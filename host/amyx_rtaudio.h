@@ -37,6 +37,8 @@ typedef struct {
     unsigned nbuffers;         /* ALSA periods (StreamOptions.numberOfBuffers) */
     int rt_prio;               /* >0: RTAUDIO_SCHEDULE_REALTIME with this priority */
     bool playback, capture;
+    unsigned out_channels;     /* playback channels: 2 (default) or 4 (UAC2 alt 2; the callback still
+                                * fills 2 ch, which are copied to ch 3/4) */
     bool split;                /* two RtAudio streams (output-only + input-only, two threads)
                                 * instead of one linked duplex stream; see README */
     amyx_rt_cb cb;

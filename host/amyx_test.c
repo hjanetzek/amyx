@@ -611,6 +611,7 @@ static int cmd_meter(int argc, char **argv)
     bool tone = false, verbose = false;
     backend_t bk = BK_SDL;
     bool rt_split = false;
+    int out_channels = 2;  /* --out-channels: RtAudio playback channels (4 = UAC2 alt 2) */
     amyx_audio_config cfg = {.route = AMYX_ROUTE_AUTO, .playback = true, .capture = true};
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -635,6 +636,8 @@ static int cmd_meter(int argc, char **argv)
             }
         } else if (!strcmp(a, "--split"))
             rt_split = true;
+        else if (!strcmp(a, "--out-channels") && has)
+            out_channels = atoi(argv[++i]);
         else if (!strcmp(a, "--jack-match") && has)
             jack_match = argv[++i];
         else if (!strcmp(a, "--device-id") && has)
@@ -766,6 +769,7 @@ static int cmd_meter(int argc, char **argv)
             .playback = cfg.playback,
             .capture = cfg.capture,
             .split = rt_split,
+            .out_channels = (unsigned)out_channels,
             .cb = rt_duplex_cb,
             .userdata = &m,
         };
@@ -1158,7 +1162,7 @@ static void usage(void)
             "usage:\n"
             "  amyx-test list      [--no-sdl] [--skip-card ID] [--rtaudio] [--rtmidi]\n"
             "  amyx-test meter     [--backend sdl|rtaudio-alsa|rtaudio-jack] [--seconds N] [--frames N]\n"
-            "                      [--periods N] [--split] [--jack-match STR] [--device-id ID]\n"
+            "                      [--periods N] [--split] [--out-channels 2|4] [--jack-match STR] [--device-id ID]\n"
             "                      [--route auto|enum|hint|sysdefault] [--tone|--silence]\n"
             "                      [--tone-freq HZ] [--level DBFS] [--no-playback] [--no-capture]\n"
             "                      [--disc-thresh PCT] [--dump FILE.wav] [--rt PRIO] [-v]\n"

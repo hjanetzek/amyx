@@ -13,6 +13,7 @@
 #define AMYBOARD_USB_AUDIO_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #define AMYX_SAMPLE_RATE        44100
 #define AMYX_N_CHANNELS         2
@@ -20,6 +21,9 @@
 #define AMYX_BYTES_PER_FRAME    (AMYX_N_CHANNELS * AMYX_BYTES_PER_SAMPLE)
 // TUD_AUDIO_EP_SIZE(44100, 2, 2): one frame more than ceil(44.1) per 1 ms USB frame.
 #define AMYX_EP_SIZE            184
+// OUT alt 2: 4 channels (OUT 1/2 = dry to the DAC, OUT 3/4 = FX send / extra).
+#define AMYX_OUT_MAX_CHANNELS   4
+#define AMYX_EP_OUT4_SIZE       368     // TUD_AUDIO_EP_SIZE(44100, 2, 4)
 
 // Interface numbers in the expander configuration descriptor.
 #define AMYX_ITF_CDC            0   // + 1 = CDC data
@@ -128,14 +132,21 @@ void usb_audio_get_stats(usb_audio_stats_t *out);
 #define AMYX_SRC_ADC      0     // USB IN = PCM9211 input, raw (default)
 #define AMYX_SRC_LOOPBACK 1     // USB IN = USB OUT, via the rings, clocked by I2S (no codecs)
 #define AMYX_SRC_SINE     2     // USB IN = 440 Hz -12 dBFS test sine, clocked by I2S
+#define AMYX_CH34_AMY     0     // OUT 3/4 -> AMY's AUDIO_EXT0/1 oscillators (default)
+#define AMYX_CH34_DRY     1     // OUT 3/4 -> mixed straight into the DAC with OUT 1/2
+#define AMYX_CH34_OFF     2     // OUT 3/4 ignored
 typedef struct {
     uint8_t mix;
     uint8_t in_source;
+    uint8_t ch34;
     uint16_t out_prefill;       // frames in the OUT ring before playout starts
     uint16_t in_target;         // IN ring average fill the steering aims for (frames)
 } usb_audio_config_t;
 void usb_audio_get_config(usb_audio_config_t *cfg);
 void usb_audio_set_config(const usb_audio_config_t *cfg);  // values are clamped
+// Text config for the SysEx channel ('zX' 'A' [text]): "mix=..;ch34=..;source=..;prefill=N;in_target=N".
+// Empty text only reads. Returns 0 or -1 (error text in out).
+int usb_audio_ctrl(const char *text, char *out, size_t outlen);
 // Copies up to max trace entries (oldest first); returns the number copied.
 uint32_t usb_audio_get_trace(usb_audio_trace_t *out, uint32_t max);
 void usb_audio_reset_stats(void);
