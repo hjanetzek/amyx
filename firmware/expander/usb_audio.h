@@ -101,6 +101,13 @@ typedef struct {
     // I2S side
     uint32_t i2s_blocks_out;    // blocks written to the DAC by AMY's fill task
     uint32_t i2s_blocks_in;     // blocks read from the ADC
+    uint32_t i2s_rd_wait_us;    // last read's wait for the RX DMA
+    uint32_t i2s_wr_wait_us;    // last write's wait for a free TX DMA descriptor
+    uint32_t i2s_wr_wait_max_us;
+    uint32_t i2s_period_max_us; // longest gap between two block reads (nominal: one block)
+    uint32_t i2s_late_blocks;   // reads more than 1.5 blocks after the previous one
+    uint32_t i2s_short_reads;
+    uint32_t i2s_short_writes;
 } usb_audio_stats_t;
 
 typedef struct {

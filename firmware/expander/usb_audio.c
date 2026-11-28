@@ -48,6 +48,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "driver/i2s_std.h"
+#include "esp_timer.h"
 #include "tusb.h"
 #include "device/dcd.h"
 #include "amy.h"
@@ -88,8 +89,12 @@ static usb_audio_stats_t stats = { .out_pkt_min = 0xFFFF, .out_ring_min = 0xFFFF
 static usb_audio_config_t cfg = {
     .mix = AMYX_MIX_USB_AMY,
     .in_source = AMYX_SRC_ADC,
-    .out_prefill = BLOCK_FRAMES + BLOCK_FRAMES / 2,
-    .in_target = BLOCK_FRAMES + BLOCK_FRAMES / 4,
+    // Defaults scale with the AMY block (a pop takes a whole block, a push
+    // adds one): at least half a block or ~2 ms (96 frames, two USB packets
+    // plus scheduling jitter) of margin, whichever is larger.
+    .out_prefill = BLOCK_FRAMES + (BLOCK_FRAMES / 2 > 96 ? BLOCK_FRAMES / 2 : 96),
+    .in_target = (BLOCK_FRAMES + BLOCK_FRAMES / 4 > BLOCK_FRAMES / 2 + 128) ?
+                 BLOCK_FRAMES + BLOCK_FRAMES / 4 : BLOCK_FRAMES / 2 + 128,
 };
 
 //--------------------------------------------------------------------+
@@ -609,10 +614,32 @@ static void sine_block(uint32_t *frames) {
     }
 }
 
+// I2S timing (fill task): how long the reads/writes wait on the DMA, and the
+// loop period. A write that waits means the TX DMA queue is full, i.e. a
+// written block plays about AMY_I2S_DMA_BLOCKS blocks later.
+#define BLOCK_US ((int64_t)BLOCK_FRAMES * 1000000 / AMY_SAMPLE_RATE)
+static int64_t last_read_t;
+
 esp_err_t __wrap_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t size, size_t *bytes_read, uint32_t timeout_ms) {
+    int64_t t0 = esp_timer_get_time();
     esp_err_t r = __real_i2s_channel_read(handle, dest, size, bytes_read, timeout_ms);
     if (size != I2S_BLOCK_BYTES) {
         return r;
+    }
+    int64_t t1 = esp_timer_get_time();
+    stats.i2s_rd_wait_us = (uint32_t)(t1 - t0);
+    if (last_read_t) {
+        uint32_t period = (uint32_t)(t1 - last_read_t);
+        if (period > stats.i2s_period_max_us) {
+            stats.i2s_period_max_us = period;
+        }
+        if (period > BLOCK_US + BLOCK_US / 2) {
+            stats.i2s_late_blocks++;   // a block came back late: the fill loop fell behind
+        }
+    }
+    last_read_t = t1;
+    if (bytes_read && *bytes_read != size) {
+        stats.i2s_short_reads++;
     }
     stats.i2s_blocks_in++;
     switch (cfg.in_source) {
@@ -641,6 +668,20 @@ esp_err_t __wrap_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t s
     return r;
 }
 
+static esp_err_t timed_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms) {
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t r = __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+    uint32_t w = (uint32_t)(esp_timer_get_time() - t0);
+    stats.i2s_wr_wait_us = w;
+    if (w > stats.i2s_wr_wait_max_us) {
+        stats.i2s_wr_wait_max_us = w;
+    }
+    if (bytes_written && *bytes_written != size) {
+        stats.i2s_short_writes++;
+    }
+    return r;
+}
+
 esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms) {
     if (size != I2S_BLOCK_BYTES) {
         return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
@@ -648,11 +689,11 @@ esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, si
     stats.i2s_blocks_out++;
     if (cfg.in_source == AMYX_SRC_LOOPBACK) {
         // OUT goes to USB IN instead (consumed in the read wrapper).
-        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+        return timed_write(handle, src, size, bytes_written, timeout_ms);
     }
     uint32_t got = out_consume_block();
     if (got == 0 || cfg.mix == AMYX_MIX_AMY_ONLY) {
-        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+        return timed_write(handle, src, size, bytes_written, timeout_ms);
     }
     // AMY's block: int16 << 16 per 32-bit slot. USB: S16 -> << 16, gain 1.0.
     const int32_t *amy = (const int32_t *)src;
@@ -672,7 +713,7 @@ esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, si
             mix_buf[2 * i + c] = v;
         }
     }
-    return __real_i2s_channel_write(handle, mix_buf, size, bytes_written, timeout_ms);
+    return timed_write(handle, mix_buf, size, bytes_written, timeout_ms);
 }
 
 //--------------------------------------------------------------------+

@@ -196,6 +196,34 @@ second I2S driver:
   adds on top of an 8-voice AMY load, and make sure the overload failsafe
   (`tulip_amy_overload_hook`) still has headroom.
 
+### 3.2a Latency step (done 2026-11-28)
+
+Playback latency is measured from USB packet arrival to line out (±1 ms), via linked
+analog vs digital loopback round trips. The host app buffer and about 1 ms of USB time
+come on top; host 64×2 vs 128×2 barely matters, because the kernel's implicit-feedback
+URB queue dominates.
+
+| AMY block × I2S DMA blocks | Playback | AMY load idle / heavy (8 Juno voices + FX) | Result |
+|---|---|---|---|
+| 256×6 (stock) | 40.4 ms | 0.028 / 0.44 | clean |
+| 256×2 | 17.0 ms | 0.028 / 0.44 | clean |
+| 128×3 | 12.9 ms | 0.034 / 0.54 | clean, restart 6/6 (fallback if more synth headroom is needed) |
+| **64×4** | **8.9 ms** | 0.048 / 0.67 | **clean, restart 6/6: the expander default** |
+| 64×3 | 6.9 ms | 0.047 / 0.67 | clean, restart 5/6 (marginal capture-side check) |
+| 32×4 | 4.9 ms | 0.069 / 0.92, 76 late blocks | not viable |
+
+- **Expander builds default to `BLOCK_SIZE_BITS=6`, `AMY_I2S_DMA_BLOCKS=4`**
+  (`AMYBOARD_AMY_DEFS`, overridable). Prefill and in_target scale with the block (64:
+  160/160). The default firmware is unchanged.
+- MicroPython GC pauses (up to 41 ms) had no audio effect.
+- **Follow-ups:**
+  - (a) `cv_read_task` runs once per block, i.e. every 1 ms at 64 frames, so the CV
+    I2C bus is about 75% busy. Decouple its period from the block in Phase 3.
+  - (b) USB-MIDI into AMY goes through `tud_task` in MicroPython's scheduler, so GC
+    adds tens of ms to MIDI-in latency. Move it to a native USB task (§3.6); a
+    candidate for Phase 2.
+  - (c) Check Python code that assumes 256-sample AMY buffers.
+
 ### 3.2b Multichannel and AMY effects on USB channels (Phase 1b)
 
 Goal: the ESP32 does **effects and mixing** on channels it receives from the host. The
@@ -614,7 +642,7 @@ without a display (no video subsystem).
 | **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
 | **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
 | **4b. Native firmware** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
-| **5. Hardening/release** | hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
+| **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
 ---
 
