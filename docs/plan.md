@@ -340,6 +340,45 @@ Defaults: CV1 = pitch, CV2 = gate, MIDI channel 1 (omni optional).
 - Document all of it in `docs/amyboard/` (a new `usb_interface.md`) and add it to
   the sketch-generator refdocs if needed.
 
+### 3.6 Firmware architecture: development build vs final native firmware (decided 2026-11-28)
+
+- **During development:** the expander stays an option on the stock AMYboard firmware
+  (MicroPython + AMY + the amyboard Python layer), **as long as those don't interfere**
+  with the USB audio, MIDI and CV paths. The REPL, `tulip.usb_audio_stats()`/trace and
+  quick Python experiments are the main reasons to keep it. Rules so it doesn't
+  interfere:
+  - Nothing timing-critical runs in MicroPython. USB iso runs in the ISR; the rings and
+    mixing run in AMY's fill task.
+  - No flash writes while streaming (littlefs, NVS), because the USB ISR isn't in IRAM.
+  - The user sketch may be skipped in expander mode.
+  - If MicroPython or the stock AMY setup *is* shown to interfere (latency step, soak or
+    stress tests), move that piece to native code early, not at the end.
+- **Final target: a fully stripped-down, pure native firmware.** No MicroPython and no
+  Python layer. It has only what the expander needs:
+  - the TinyUSB device stack (UAC2 + MIDI, and CDC only if it's still useful as a
+    console);
+  - the audio rings, mixing and clock steering;
+  - AMY as a C library, only as far as it's actually used (e.g. as the FX engine for
+    Phase 1b);
+  - the MIDI↔CV engine and the codec/DAC drivers;
+  - configuration over SysEx (§2.2, §3.4) instead of the Python API.
+- **Consequences for the code written now:**
+  - Keep the expander logic (`usb_audio.c`, the vendored TinyUSB files, `cv_midi.c`,
+    the codec init) in **plain C, free of MicroPython APIs**.
+  - Keep MicroPython bindings (in `modtulip.c`) in thin wrappers.
+  - Things currently done in Python must get a native equivalent before the final build:
+    `init_pcm9211`/`init_gp8413`, MIDI type A/B pin setup, CV calibration storage, mode
+    selection.
+  - TinyUSB integration needs its own init and task glue in place of MicroPython's
+    `mp_usbd`, and its own descriptor/string callbacks.
+- **Options for the native build:**
+  - A new ESP-IDF app with AMY and the vendored TinyUSB.
+  - AMY's existing Arduino/AMYBOARD_ARDUINO path.
+
+  Pick when Phase 5 starts, based on what the dev build has proven. Keep CDC as an
+  optional console, or move to a SysEx-only control channel (see the deferred no-CDC
+  option in §6).
+
 ---
 
 ## 4. Linux host side
@@ -574,6 +613,7 @@ without a display (no video subsystem).
 | **2. Multi-cable MIDI** | 3 cables, DIN thru, cable-aware gadget parser (amy PR) | Cable echo tests pass; WebMIDI editor still works in default mode |
 | **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
 | **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
+| **4b. Native firmware** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
 ---
