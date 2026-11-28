@@ -6,7 +6,7 @@
 #
 # Exports: CMake package "amyx" (target amyx::amyx) and pkg-config "amyx".
 cmake_minimum_required(VERSION 3.16)
-project(amyx VERSION 0.4.0 LANGUAGES C CXX)
+project(amyx VERSION 0.5.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 find_package(PkgConfig REQUIRED)

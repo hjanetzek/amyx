@@ -16,7 +16,7 @@
 
 namespace amyx {
 
-const char *version() { return "0.4.0"; }
+const char *version() { return "0.5.0"; }
 
 const char *role_name(Role r)
 {

@@ -46,11 +46,12 @@ idf.py -DMICROPY_BOARD=AMYBOARD -DAMYBOARD_EXPANDER=1 flash      # USB-CDC or a 
 | PCM `hw:CARD=AMYboard,DEV=0` | playback alt 1 = 2 ch, alt 2 = 4 ch (quad); capture 2 ch; S16_LE, 44100 Hz only, implicit feedback |
 | MIDI | one rawmidi device with 3 subdevices / sequencer ports: **AMYboard Synth** (0), **AMYboard DIN** (1), **AMYboard CV** (2) |
 | REPL | `/dev/ttyACM*` (`/dev/amyboard-repl` with the udev rule). Development only: the host software never needs it |
+| USB serial | the 12 hex digits of the factory MAC (e.g. `14c19f5d77ec`), the same across firmware builds: use it to pick a board (`--board`, `find_board()`) and in udev/WirePlumber rules |
 
 Check with `amyx-test list`:
 
 ```
-card 4  id AMYboard  serial 14c19f5d77eccd3f  usb caf0:4019 bcd 0100 at 5-4.3  "SPSS" / "AMYboard"  [expander]
+card 4  id AMYboard  serial 14c19f5d77ec  usb caf0:4019 bcd 0100 at 5-4.3  "SPSS" / "AMYboard"  [expander]
   pcm  hw:CARD=AMYboard,DEV=0  playback yes (max 4 ch)  capture yes (max 2 ch)
   midi synth hw:4,0,0  seq 32:0     "AMYboard Synth"
   midi din   hw:4,0,1  seq 32:1     "AMYboard DIN"
@@ -163,9 +164,10 @@ a line loop and `ch34=dry`, its level shows up in the `t34` column.
 
 The MIDI endpoints are serviced in the USB interrupt, independent of MicroPython. Measured
 round trips: TRS loop 1.7 ms, CV port echo 0.12 ms, AMY 0.8 ms; SysEx of 4000 B arrives
-byte-exact. Two settings exist only on the REPL: `tulip.usb_midi(din_to_synth=False,
-amy_to_din=False)`, i.e. DIN in also plays AMY, and AMY's MIDI out also goes to the TRS jack.
-Both are off in expander mode.
+byte-exact. Two routing switches: `din_to_synth` (TRS MIDI in also plays AMY) and
+`amy_to_din` (AMY's own MIDI out also goes to the TRS jack). Both are off after every boot
+(not stored). Set them with SysEx `M` (`amyx-test midi-route din_to_synth=1`,
+`amyx::Control::midi_routing_set(true, {})`) or on the REPL with `tulip.usb_midi(...)`.
 
 ## 5. CV: MIDI ↔ CV
 
@@ -190,6 +192,11 @@ iN=<mode>[,key=val...]     N = 0 (CV in 1) / 1 (CV in 2)
   `amyx-test cv set "o0=pitch,ch=1" "o1=gate,ch=1" "i0=cc,cc=74" "i1=gate,note=36,thr=1"`.
 - `cv save` (SysEx `C W`) stores the config and the calibration in NVS. It's refused while USB
   audio streams, because a flash write would stall the USB interrupt.
+- `amyboard.cv_out(volts, ch)` (Python) goes through the same CV writer as the MIDI mapping,
+  calibrated. If a cable-2 mapping owns that output (`oN` not `off`), the mapping wins: the
+  value is dropped, `cv_out()` returns `False`, and `C T` counts it in `user_conflicts`.
+- The writer sends both channels in one 4-byte GP8413 write (register 0x02, auto-increment)
+  when both are pending, e.g. pitch + gate on a note-on: 216 µs instead of 2 × 165 µs.
 - CV in messages are sent on change, with a deadband and a rate limit (`rate`). The ADC is
   polled every 2 ms.
 - `amyx-test cv read` and `monitor` decode them back to volts.
@@ -210,6 +217,31 @@ about ±10 cents. Calibrate after 10 minutes of warm-up, with nothing connected 
 4. Repeat for channel 1. Check: notes 48, 60, 72 and 84 should read −1.000, 0.000, +1.000 and
    +2.000 V (±2.5 mV) on the meter.
 
+### Calibrating CV in
+
+Each CV input has its own 2-point calibration (`actual = gain · nominal + offset`, nominal
+being the fixed ADS1015 mapping). It applies to everything that reads CV in: CV in → MIDI,
+`tulip.cv_in()`, AMY's CV hooks. The ADC only reads up to about **+6.3 V** (and down to
+−10 V), so both points must stay inside that window. The calibration lives in RAM until
+`cv save` (SysEx `C W`), which also stores it in NVS and is refused while USB audio streams.
+
+- **Automatic** (recommended): patch CV out 1 → CV in 1 and CV out 2 → CV in 2. `amyx-test cv
+  calibrate-in auto [--save]` (SysEx `C A3`, REPL `amyboard.cv_calibrate_in()`). The outputs
+  go to −4 V and +5 V for about 0.3 s, the inputs are fitted, and the outputs return to their
+  previous values; CV-in → MIDI pauses meanwhile. The reference is the CV outputs, so
+  calibrate them with a meter first (above) for absolute accuracy; uncalibrated outputs
+  are within a few tens of mV. A fit with gain outside 0.8–1.25 or an offset above 1 V is
+  rejected (`error -3`: an input isn't patched).
+- **Manual** (meter, external source): `amyx-test cv calibrate-in manual <ch>` asks for a low
+  and a high known voltage at CV in `<ch>`; or step by step with `cv calibrate-in point <ch> 0
+  <volts>` then `point <ch> 1 <volts>` (REPL: `amyboard.cv_calibrate_in(ch, auto=False,
+  point=0, volts=-4.02)`). The points must be ≥ 1 V apart.
+- `amyx-test cv cal` lists all four calibrations (SysEx `C L`); `cv cal-clear in <ch>` resets
+  one input to nominal.
+
+On the test board, the automatic fit gave gains of 1.006 / 1.008 and offsets of −6 / +9 mV
+(reading error at ±5 V before: about 30–50 mV).
+
 ## 6. SysEx control reference
 
 The control channel is on cable 0 (AMYboard Synth). Requests and replies are 7-bit ASCII
@@ -220,12 +252,18 @@ request:  F0 00 03 45 7A 58 <cmd> [ascii args] F7        (7A 58 = 'z' 'X')
 reply:    F0 00 03 45 7A 58 <cmd> <ascii text> F7         ('?' + "unknown command" if unknown)
 ```
 
-Replies carry no request id. Keep one request in flight per board (libamyx's `Control` does).
-AMY's own SysEx (`zB`, `zI`, the editor) is unaffected.
+**Request id (optional):** a request may carry `40 <id_hi> <id_lo>` (`'@'` and a 14-bit id in
+two 7-bit bytes) right before `<cmd>`; the reply then carries the same three bytes before its
+`<cmd>`. Requests without it get the old reply format. Every client sees every reply on the
+Synth port, so with several clients (threads or processes through the ALSA sequencer) each
+should send ids and ignore replies with ids it didn't send; libamyx's `Control` does (random
+start id per object) and falls back to the id-less format on firmware without `rid` in the
+`I` reply's `caps`. `amyx-test ctl-stress --clients 4` checks this. Without ids, keep one
+request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffected.
 
 | cmd | args | reply |
 |---|---|---|
-| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3` |
+| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` |
 | `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx` |
 | `A` | `[k=v;...]` (§3) | current settings: `mix=..;ch34=..;source=..;prefill=..;in_target=..;alt_out=..;alt_in=..` or `error: bad 'k=v'` |
 | `C` `G` | | the CV config text |
@@ -233,7 +271,12 @@ AMY's own SysEx (`zB`, `zI`, the editor) is unaffected.
 | `C` `W` | | `saved` / `refused: USB audio is streaming` |
 | `C` `K` | `<ch>,<m_lo>,<m_hi>` | `ok gain=.. offset=..` (2-point calibration from the meter readings at nominal −5/+5 V; RAM until `C W`) |
 | `C` `R` | `<ch>,<volts>` | `ok` (output a nominal, uncalibrated voltage) |
-| `C` `T` | | `rx=;tx=;dac=;dac_err=;coalesced=;render=;conflicts=;limited=;writer_max_us=` |
+| `M` | `[din_to_synth=0\|1;amy_to_din=0\|1]` | `din_to_synth=..;amy_to_din=..` or `error: bad '...'` (TRS MIDI routing, §4; not stored) |
+| `C` `T` | | `rx=;tx=;dac=;dac_err=;coalesced=;render=;conflicts=;limited=;writer_max_us=;single=;pair=;single_us=;pair_us=;user=;user_conflicts=` (`single`/`pair`: 1- and 2-channel DAC writes with their mean I2C µs; `user`: `amyboard.cv_out()` values) |
+| `C` `L` | | `out0=g,o,valid;out1=..;in0=..;in1=..` (all calibrations) |
+| `C` `A` | `[mask]` (1 = in 1, 2 = in 2, 3 = both, default) | automatic CV-in calibration (§5): the `C L` text, or `error -3: input did not follow ...` / `error -4: no ADC reads` |
+| `C` `P` | `<ch>,<point 0\|1>,<volts>` | manual CV-in point: `ok point 0`, then the `C L` text after point 1, or `error <n>` |
+| `C` `X` | `o<ch>` \| `i<ch>` | clear one calibration (RAM): the `C L` text |
 | `R` | | `reboot`, then a plain restart about 100 ms later |
 | `B` `0` | | `rom bootloader`: restart into the ESP32-S3 ROM's USB download mode (for esptool) |
 | `B` `1` | | `booting ota_1 (...)`: boot the other OTA slot (the stock firmware), or `error: no valid app in the other OTA slot` |
@@ -266,7 +309,8 @@ cv.note_on(1, 72, 100);                           // CV out 1 = +1 V, CV out 2 =
 ```
 
 `examples/amyx_play.cpp` is a complete template. amyx-test commands: `list`, `info`, `stats`,
-`audio`, `cv`, `reboot`, `meter`, `loopback`, `monitor`, `midi-mon`, `midi-send`, `selftest`.
+`audio`, `cv`, `midi-route`, `reboot`, `meter`, `loopback`, `monitor`, `midi-mon`, `midi-send`,
+`ctl-stress`, `selftest`.
 See its README.
 
 After `reboot`, the board re-enumerates in about 3 s, and the card index or sequencer client
@@ -282,8 +326,8 @@ can change. Close the ports, call `amyx::wait_for_board(serial, timeout)`, then 
   The input stream can't be disabled on the device side.
 - **One audio client.** `hw:` is exclusive. A JACK/PipeWire route works (RtAudio `UNIX_JACK`
   through pipewire-jack), but only with the graph at 44.1 kHz, and with about 24 ms latency.
-- Board settings (`A`) and the MIDI switches are not persistent; only the CV config and
-  calibration are (`C W`).
+- Board settings (`A`) and the MIDI switches (`M`) are not persistent; only the CV config and
+  the CV out/in calibrations are (`C W`).
 - The development firmware keeps MicroPython and the REPL. A native firmware without
   MicroPython is planned (plan §3.6). The SysEx interface is what stays.
 

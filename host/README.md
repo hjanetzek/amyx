@@ -50,7 +50,8 @@ The thread-safety rules are in the header comment of `amyx.hpp`. In short:
 
 - discovery is reentrant;
 - each object can be used from any thread, but open and close it from one owner thread;
-- `send()` and control requests are serialized internally;
+- `send()` is serialized internally; control requests carry request ids, so several threads,
+  `Control` objects or processes can use one board at once (older firmware: serialized);
 - callbacks run on library threads: the output and input callbacks run concurrently on two
   realtime threads, and MIDI listeners run on RtMidi's or the rawmidi reader's thread.
 
@@ -80,6 +81,10 @@ timeout).
 | `audio get` / `audio set k=v...` | SysEx `A`: `mix=usb+amy\|usb_only\|amy_only ch34=amy\|dry\|off source=adc\|loopback\|sine prefill=N in_target=N` |
 | `cv show [--raw]`, `cv set "<text>"... [--save]`, `cv save`, `cv stats` | the CV mapping (SysEx `C G/S/W/T`); config syntax in usb_interface.md §5 |
 | `cv ref <ch> <volts>`, `cv calibrate <ch> [<m_lo> <m_hi>] [--save]` | meter calibration of CV out (ch 0/1); without the readings it runs interactively |
+| `cv cal`, `cv cal-clear out\|in <ch> [--save]` | all CV calibrations (SysEx `C L`); reset one (`C X`) |
+| `cv calibrate-in auto [<ch>] \| manual <ch> \| point <ch> <0\|1> <volts> [--save]` | CV-in calibration: `auto` through CV out N → CV in N loop cables (`C A`), `manual` asks for two known voltages (`C P`); usb_interface.md §5 |
+| `midi-route [din_to_synth=0\|1] [amy_to_din=0\|1]` | SysEx `M`: TRS MIDI routing (not stored) |
+| `ctl-stress [--clients N] [--seconds N]` | N control clients on their own sequencer connections and threads; every reply must answer its own request (request ids). PASS/FAIL |
 | `cv read [--seconds N]` | CV in values, decoded from the CV port's MIDI per the CV-in mapping |
 | `reboot [plain\|bootloader\|other] [--wait]` | SysEx `R` / `B0` / `B1`; `--wait` waits for re-enumeration and reconnects |
 | `meter [opts]` | audio test, below |
@@ -249,6 +254,7 @@ start-up.
   to stderr.
 - Not implemented: the interactive window from plan §4.2 (`monitor` is the text
   view), switching USB modes other than `reboot other`, and PCM devices other than 0.
-- `Control` matches replies by command byte only; the firmware's replies carry no
-  request id. Use one `Control` per board; two processes talking to the same board
-  through the sequencer at the same moment can take each other's replies.
+- With firmware older than the request ids (no `rid` in the `I` caps), `Control` falls
+  back to matching replies by command byte: then use one `Control` per board. (The
+  fallback is implemented but untested on hardware: no such firmware with `zX` exists
+  outside development builds.)

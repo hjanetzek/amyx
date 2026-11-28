@@ -158,8 +158,10 @@ void cv_midi_out_volts(uint8_t channel, float volts) {
     }
 }
 
+static volatile bool in_cal_busy;   // auto CV-in calibration owns both outputs
+
 bool cv_midi_render_out(uint8_t channel, float volts) {
-    if (channel > 1) {
+    if (channel > 1 || in_cal_busy) {
         return false;
     }
     if (cfg.out[channel].src != SRC_OFF) {
@@ -173,6 +175,21 @@ bool cv_midi_render_out(uint8_t channel, float volts) {
         return true;
     }
     set_code(channel, code, true);
+    return true;
+}
+
+// Python amyboard.cv_out() in expander builds: through the writer (calibrated),
+// never direct I2C. A cable-2 mapping owns the channel and wins.
+bool cv_midi_user_out(uint8_t channel, float volts) {
+    if (channel > 1 || in_cal_busy) {
+        return false;
+    }
+    if (cfg.out[channel].src != SRC_OFF) {
+        cstats.user_conflicts++;
+        return false;
+    }
+    cstats.user_writes++;
+    set_code(channel, volts_to_code(channel, volts), true);
     return true;
 }
 
@@ -207,21 +224,45 @@ static void cv_writer_task(void *arg) {
         }
         portEXIT_CRITICAL(&wmux);
         int64_t t0 = esp_timer_get_time();
+        bool d[2];
+        int32_t code[2];
+        portENTER_CRITICAL(&wmux);
         for (int ch = 0; ch < 2; ch++) {
-            portENTER_CRITICAL(&wmux);
-            bool d = wch[ch].dirty;
-            int32_t code = wch[ch].target;
+            d[ch] = wch[ch].dirty && wch[ch].target != wch[ch].written;
+            code[ch] = wch[ch].target;
             wch[ch].dirty = false;
-            portEXIT_CRITICAL(&wmux);
-            if (!d || code == wch[ch].written) {
-                continue;
-            }
-            uint8_t b[3] = { (uint8_t)(ch == 0 ? 0x02 : 0x04), (uint8_t)(code & 0xFF), (uint8_t)((code >> 8) & 0xFF) };
-            if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 3, pdMS_TO_TICKS(10)) == ESP_OK) {
-                wch[ch].written = code;
-                cstats.dac_writes++;
+        }
+        portEXIT_CRITICAL(&wmux);
+        if (d[0] && d[1]) {
+            // Both channels pending: one write, register 0x02 with auto-increment
+            // (verified on the GP8413: 0x02/0x03 = ch 1, 0x04/0x05 = ch 2).
+            uint8_t b[5] = { 0x02, (uint8_t)(code[0] & 0xFF), (uint8_t)((code[0] >> 8) & 0xFF),
+                             (uint8_t)(code[1] & 0xFF), (uint8_t)((code[1] >> 8) & 0xFF) };
+            int64_t w0 = esp_timer_get_time();
+            if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 5, pdMS_TO_TICKS(10)) == ESP_OK) {
+                wch[0].written = code[0];
+                wch[1].written = code[1];
+                cstats.dac_writes += 2;
+                cstats.dac_pair_writes++;
+                cstats.i2c_pair_us += (uint32_t)(esp_timer_get_time() - w0);
             } else {
                 cstats.dac_errors++;
+            }
+        } else {
+            for (int ch = 0; ch < 2; ch++) {
+                if (!d[ch]) {
+                    continue;
+                }
+                uint8_t b[3] = { (uint8_t)(ch == 0 ? 0x02 : 0x04), (uint8_t)(code[ch] & 0xFF), (uint8_t)((code[ch] >> 8) & 0xFF) };
+                int64_t w0 = esp_timer_get_time();
+                if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 3, pdMS_TO_TICKS(10)) == ESP_OK) {
+                    wch[ch].written = code[ch];
+                    cstats.dac_writes++;
+                    cstats.dac_single_writes++;
+                    cstats.i2c_single_us += (uint32_t)(esp_timer_get_time() - w0);
+                } else {
+                    cstats.dac_errors++;
+                }
             }
         }
         uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
@@ -536,7 +577,7 @@ static void cv_in_task(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-        if ((cfg.in[0].mode || cfg.in[1].mode) && tud_mounted()) {
+        if ((cfg.in[0].mode || cfg.in[1].mode) && tud_mounted() && !in_cal_busy) {
             cv_in_pass();
         }
     }
@@ -663,6 +704,156 @@ void cv_midi_get_cal(uint8_t channel, float *gain, float *offset, bool *valid) {
     *gain = cal[channel].gain; *offset = cal[channel].offset; *valid = cal[channel].valid;
 }
 
+//--------------------------------------------------------------------+
+// CV-in calibration: actual = gain * nominal + offset, per input. nominal is
+// amyboard_support.c's fixed ADS1015 mapping (raw = 20080 + 2003*V). Applied
+// in cv_midi_in_correct() at publish time, so cv_input_hook() / tulip.cv_in()
+// / AMY / CV-in -> MIDI all see calibrated volts.
+//--------------------------------------------------------------------+
+static cal_t in_cal[2] = { { 1, 0, 0 }, { 1, 0, 0 } };
+static float in_pt_nom[2], in_pt_act[2];   // manual point 0 (per channel)
+static bool in_pt_set[2];
+// Averaging capture, filled from cv_read_task.
+static volatile int cap_want;     // pairs still to capture (0 = idle)
+static float cap_sum[2];
+static volatile int cap_got;
+
+float cv_midi_in_correct(uint8_t ch, float nominal) {
+    if (cap_want > 0) {
+        cap_sum[ch] += nominal;
+        if (ch == 1) {
+            cap_got++;
+            cap_want--;
+        }
+    }
+    const cal_t *c = &in_cal[ch];
+    return c->valid ? c->gain * nominal + c->offset : nominal;
+}
+
+// Average of n published pairs (nominal volts). Any task; blocks ~2 ms per pair.
+static int in_capture(int n, float out[2]) {
+    cap_want = 0;
+    cap_sum[0] = cap_sum[1] = 0;
+    cap_got = 0;
+    cap_want = n;
+    for (int t = 0; t < 100 && cap_want > 0; t++) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (cap_want > 0 || cap_got < n) {
+        cap_want = 0;
+        return -1;   // no ADC reads (I2C not up, or both inputs overridden)
+    }
+    out[0] = cap_sum[0] / n;
+    out[1] = cap_sum[1] / n;
+    return 0;
+}
+
+static int in_cal_set(uint8_t ch, float n_lo, float a_lo, float n_hi, float a_hi) {
+    if (n_hi - n_lo < 1.0f || a_hi - a_lo < 1.0f) {
+        return -1;
+    }
+    float g = (a_hi - a_lo) / (n_hi - n_lo);
+    float o = a_lo - g * n_lo;
+    if (g < 0.8f || g > 1.25f || fabsf(o) > 1.0f) {
+        return -3;   // implausible: not looped / wrong voltage
+    }
+    in_cal[ch] = (cal_t){ g, o, 1 };
+    return 0;
+}
+
+// Manual: apply a known voltage (meter) to input ch, then call with point 0 at
+// a low voltage and point 1 at a high one (>= 1 V apart, <= +6.3 V: the ADC
+// window). Point 1 computes the calibration. 0 ok, -1 bad args/points,
+// -3 implausible, -4 no ADC reads.
+int cv_midi_in_cal_point(uint8_t ch, int point, float volts) {
+    if (ch > 1 || point < 0 || point > 1 || volts > 6.3f || volts < -10.0f) {
+        return -1;
+    }
+    float m[2];
+    if (in_capture(64, m) != 0) {
+        return -4;
+    }
+    if (point == 0) {
+        in_pt_nom[ch] = m[ch];
+        in_pt_act[ch] = volts;
+        in_pt_set[ch] = true;
+        return 0;
+    }
+    if (!in_pt_set[ch]) {
+        return -1;
+    }
+    in_pt_set[ch] = false;
+    if (volts < in_pt_act[ch]) {
+        return in_cal_set(ch, m[ch], volts, in_pt_nom[ch], in_pt_act[ch]);
+    }
+    return in_cal_set(ch, in_pt_nom[ch], in_pt_act[ch], m[ch], volts);
+}
+
+// Automatic: CV out N patched to CV in N. Drives the (calibrated, if saved)
+// outputs to -4 V and +5 V -- inside the ADC window (<= +6.3 V) -- and fits the
+// inputs to them. mask: bit 0 = in 1, bit 1 = in 2. Blocks ~0.3 s; outputs
+// return to their previous codes afterwards. Returns 0 or a negative error
+// (-3: an input did not follow its output, i.e. not looped).
+int cv_midi_in_cal_auto(uint8_t mask) {
+    static const float ref[2] = { -4.0f, 5.0f };
+    if (!(mask & 3) || in_cal_busy) {
+        return -1;
+    }
+    in_cal_busy = true;
+    uint8_t src[2] = { cfg.out[0].src, cfg.out[1].src };
+    int32_t prev[2] = { wch[0].target, wch[1].target };
+    cfg.out[0].src = cfg.out[1].src = SRC_OFF;   // mapping engine leaves the outputs alone
+    float m[2][2];
+    int r = 0;
+    for (int k = 0; k < 2 && r == 0; k++) {
+        for (int ch = 0; ch < 2; ch++) {
+            if (mask & (1 << ch)) {
+                set_code(ch, volts_to_code(ch, ref[k]), true);
+            }
+        }
+        if (writer_task) xTaskNotifyGive(writer_task);
+        vTaskDelay(pdMS_TO_TICKS(40));   // DAC + output stage + 2 ADC periods
+        r = in_capture(48, m[k]) == 0 ? 0 : -4;
+    }
+    cal_t old[2] = { in_cal[0], in_cal[1] };
+    for (int ch = 0; ch < 2 && r == 0; ch++) {
+        if (mask & (1 << ch)) {
+            r = in_cal_set(ch, m[0][ch], ref[0], m[1][ch], ref[1]);
+        }
+    }
+    if (r != 0) {
+        in_cal[0] = old[0];
+        in_cal[1] = old[1];
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        set_code(ch, prev[ch], true);
+    }
+    if (writer_task) xTaskNotifyGive(writer_task);
+    cfg.out[0].src = src[0];
+    cfg.out[1].src = src[1];
+    in_cal_busy = false;
+    return r;
+}
+
+void cv_midi_in_cal_clear(uint8_t ch) {
+    if (ch < 2) {
+        in_cal[ch] = (cal_t){ 1, 0, 0 };
+        in_pt_set[ch] = false;
+    }
+}
+
+void cv_midi_get_in_cal(uint8_t ch, float *gain, float *offset, bool *valid) {
+    if (ch > 1) return;
+    *gain = in_cal[ch].gain; *offset = in_cal[ch].offset; *valid = in_cal[ch].valid;
+}
+
+static int cal_text(char *out, size_t outlen) {
+    return snprintf(out, outlen, "out0=%g,%g,%d;out1=%g,%g,%d;in0=%g,%g,%d;in1=%g,%g,%d",
+        (double)cal[0].gain, (double)cal[0].offset, cal[0].valid, (double)cal[1].gain, (double)cal[1].offset, cal[1].valid,
+        (double)in_cal[0].gain, (double)in_cal[0].offset, in_cal[0].valid,
+        (double)in_cal[1].gain, (double)in_cal[1].offset, in_cal[1].valid);
+}
+
 int cv_midi_save(bool force) {
     usb_audio_stats_t a;
     usb_audio_get_stats(&a);
@@ -676,6 +867,7 @@ int cv_midi_save(bool force) {
     char text[400];
     cv_midi_get_config(text, sizeof(text));
     esp_err_t e = nvs_set_blob(h, "cal", cal, sizeof(cal));
+    if (e == ESP_OK) e = nvs_set_blob(h, "cal_in", in_cal, sizeof(in_cal));
     if (e == ESP_OK) e = nvs_set_str(h, "cfg", text);
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
@@ -692,6 +884,10 @@ static void load_nvs(void) {
     if (nvs_get_blob(h, "cal", c, &sz) == ESP_OK && sz == sizeof(c)) {
         memcpy(cal, c, sizeof(cal));
     }
+    sz = sizeof(c);
+    if (nvs_get_blob(h, "cal_in", c, &sz) == ESP_OK && sz == sizeof(c)) {
+        memcpy(in_cal, c, sizeof(in_cal));
+    }
     char text[400];
     sz = sizeof(text);
     if (nvs_get_str(h, "cfg", text, &sz) == ESP_OK) {
@@ -705,7 +901,8 @@ static void load_nvs(void) {
 // SysEx: F0 00 03 45 'z' 'X' 'C' <sub> [text] F7
 //   'G' get config   'S' <text> set   'W' save (refused while streaming)
 //   'K' <ch>,<lo>,<hi> calibrate   'R' <ch>,<volts> output a nominal reference
-//   'T' stats
+//   'T' stats   'L' list calibrations   'X' o<ch>|i<ch> clear one
+//   'A' [mask] auto CV-in calibration   'P' <ch>,<0|1>,<volts> manual CV-in point
 //--------------------------------------------------------------------+
 void cv_midi_ctrl(const uint8_t *p, uint32_t n, char *out, size_t outlen) {
     char arg[400];
@@ -739,11 +936,40 @@ void cv_midi_ctrl(const uint8_t *p, uint32_t n, char *out, size_t outlen) {
             else snprintf(out, outlen, "error");
             break;
         }
+        case 'L': cal_text(out, outlen); break;
+        case 'A': {   // 'A' [mask]: auto CV-in calibration through the loop cables (1, 2, 3 = both)
+            int mask = al ? atoi(arg) : 3;
+            int r = cv_midi_in_cal_auto((uint8_t)mask);
+            if (r == 0) cal_text(out, outlen);
+            else snprintf(out, outlen, "error %d: %s", r, r == -3 ? "input did not follow (CV out N -> CV in N patched?)"
+                                                    : r == -4 ? "no ADC reads" : "bad mask");
+            break;
+        }
+        case 'P': {   // 'P' <ch>,<point 0|1>,<volts>: manual CV-in point (known voltage at the input)
+            int ch = 0, pt = 0; float v = 0;
+            int r = sscanf(arg, "%d,%d,%f", &ch, &pt, &v) == 3 ? cv_midi_in_cal_point((uint8_t)ch, pt, v) : -1;
+            if (r == 0 && pt == 1) cal_text(out, outlen);
+            else if (r == 0) snprintf(out, outlen, "ok point 0");
+            else snprintf(out, outlen, "error %d", r);
+            break;
+        }
+        case 'X': {   // 'X' o<ch> | i<ch>: clear a calibration (RAM; 'W' to store)
+            int ch = al > 1 ? arg[1] - '0' : -1;
+            if (ch < 0 || ch > 1 || (arg[0] != 'o' && arg[0] != 'i')) { snprintf(out, outlen, "error"); break; }
+            if (arg[0] == 'o') cv_midi_cal_clear((uint8_t)ch); else cv_midi_in_cal_clear((uint8_t)ch);
+            cal_text(out, outlen);
+            break;
+        }
         case 'T':
-            snprintf(out, outlen, "rx=%lu;tx=%lu;dac=%lu;dac_err=%lu;coalesced=%lu;render=%lu;conflicts=%lu;limited=%lu;writer_max_us=%lu",
+            snprintf(out, outlen, "rx=%lu;tx=%lu;dac=%lu;dac_err=%lu;coalesced=%lu;render=%lu;conflicts=%lu;limited=%lu;writer_max_us=%lu;"
+                "single=%lu;pair=%lu;single_us=%lu;pair_us=%lu;user=%lu;user_conflicts=%lu",
                 (unsigned long)cstats.rx_events, (unsigned long)cstats.tx_events, (unsigned long)cstats.dac_writes,
                 (unsigned long)cstats.dac_errors, (unsigned long)cstats.dac_coalesced, (unsigned long)cstats.render_writes,
-                (unsigned long)cstats.render_conflicts, (unsigned long)cstats.tx_rate_limited, (unsigned long)cstats.writer_max_us);
+                (unsigned long)cstats.render_conflicts, (unsigned long)cstats.tx_rate_limited, (unsigned long)cstats.writer_max_us,
+                (unsigned long)cstats.dac_single_writes, (unsigned long)cstats.dac_pair_writes,
+                (unsigned long)(cstats.dac_single_writes ? cstats.i2c_single_us / cstats.dac_single_writes : 0),
+                (unsigned long)(cstats.dac_pair_writes ? cstats.i2c_pair_us / cstats.dac_pair_writes : 0),
+                (unsigned long)cstats.user_writes, (unsigned long)cstats.user_conflicts);
             break;
         default: snprintf(out, outlen, "error: unknown CV command"); break;
     }

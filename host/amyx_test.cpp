@@ -475,6 +475,54 @@ static int cmd_cv(Args &a)
         }
         return 0;
     }
+    auto print_cal = [](const amyx::CvCalibration &k) {
+        for (int i = 0; i < 4; i++) {
+            const amyx::CvCalibration::Entry &e = i < 2 ? k.out[i] : k.in[i - 2];
+            printf("  %s %d  gain %.6f  offset %+.6f V  %s\n", i < 2 ? "out" : "in ", i % 2 + 1, e.gain, e.offset,
+                   e.valid ? "calibrated" : "nominal");
+        }
+    };
+    if (sub == "cal") {
+        print_cal(ctl.cv_calibration());
+        return 0;
+    }
+    if (sub == "cal-clear" && a.pos.size() == 4 && (a.pos[2] == "out" || a.pos[2] == "in")) {
+        print_cal(ctl.cv_calibration_clear(a.pos[2] == "out", atoi(a.pos[3].c_str())));
+        if (save) {
+            ctl.cv_save();
+            printf("  saved to NVS\n");
+        }
+        return 0;
+    }
+    if (sub == "calibrate-in" && a.pos.size() >= 3) {
+        std::string how = a.pos[2];
+        if (how == "auto") {
+            int mask = a.pos.size() > 3 ? 1 << atoi(a.pos[3].c_str()) : 3;
+            printf("  CV out N -> CV in N loop cables: driving -4 V / +5 V ...\n");
+            print_cal(ctl.cv_calibrate_in_auto(mask));
+        } else if (how == "point" && a.pos.size() == 6) {
+            printf("  %s\n", ctl.cv_calibrate_in_point(atoi(a.pos[3].c_str()), atoi(a.pos[4].c_str()),
+                                                       atof(a.pos[5].c_str())).c_str());
+        } else if (how == "manual" && a.pos.size() == 4) {
+            int ch = atoi(a.pos[3].c_str());
+            for (int pt = 0; pt < 2; pt++) {
+                printf("Apply a %s known voltage (<= +6.3 V) to CV in %d, then type it: ", pt ? "high" : "low", ch + 1);
+                fflush(stdout);
+                std::string line;
+                if (!std::getline(std::cin, line) || line.empty())
+                    throw amyx::Error("calibration aborted");
+                printf("  %s\n", ctl.cv_calibrate_in_point(ch, pt, atof(line.c_str())).c_str());
+            }
+        } else {
+            fprintf(stderr, "cv calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts>  [--save]\n");
+            return 1;
+        }
+        if (save) {
+            ctl.cv_save();
+            printf("  saved to NVS\n");
+        }
+        return 0;
+    }
     if (sub == "read") {
         // CV in values as the CV-in mapping sends them on the CV port
         CvInDecoder dec;
@@ -493,8 +541,96 @@ static int cmd_cv(Args &a)
         return 0;
     }
     fprintf(stderr, "cv show | cv set \"<text>\" [--save] | cv save | cv stats | cv ref <ch> <volts> |\n"
-                    "cv calibrate <ch> [<m_lo> <m_hi>] [--save] | cv read [--seconds N]   (ch: 0 = CV 1, 1 = CV 2)\n");
+                    "cv calibrate <ch> [<m_lo> <m_hi>] [--save] | cv cal | cv cal-clear out|in <ch> [--save] |\n"
+                    "cv calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] |\n"
+                    "cv read [--seconds N]   (ch: 0 = CV 1, 1 = CV 2)\n");
     return 1;
+}
+
+static int cmd_midi_route(Args &a)
+{
+    Common c(a);
+    if (!a.check("midi-route") || !c.ok)
+        return 1;
+    Session s(c);
+    std::string kv;
+    for (size_t i = 1; i < a.pos.size(); i++)
+        kv += (kv.empty() ? "" : ";") + a.pos[i];
+    amyx::MidiRouting r = s.ctl->midi_routing_set(kv);
+    printf("  din_to_synth=%d (TRS in -> AMY)  amy_to_din=%d (AMY out -> TRS out)\n", r.din_to_synth, r.amy_to_din);
+    return 0;
+}
+
+// Several Control clients on one board at once, each on its own sequencer connection and
+// thread, all issuing mixed requests; every reply must answer that client's own request.
+static int cmd_ctl_stress(Args &a)
+{
+    Common c(a);
+    int clients = a.geti("clients", 2), seconds = a.geti("seconds", 5);
+    if (!a.check("ctl-stress") || !c.ok)
+        return 1;
+    if (c.midi == amyx::MidiApi::RawMidi) {
+        fprintf(stderr, "ctl-stress needs the sequencer (rawmidi opens a subdevice exclusively)\n");
+        return 1;
+    }
+    amyx::Board b = c.find();
+    struct Client {
+        amyx::MidiPort port;
+        std::unique_ptr<amyx::Control> ctl;
+        unsigned long ok = 0, bad = 0, timeouts = 0;
+        std::string first_bad;
+    };
+    std::vector<std::unique_ptr<Client>> cl;
+    for (int i = 0; i < clients; i++) {
+        auto x = std::make_unique<Client>();
+        x->port.open(b, amyx::Role::Synth, amyx::MidiApi::Seq);
+        x->ctl = std::make_unique<amyx::Control>(x->port);
+        x->ctl->timeout = std::chrono::milliseconds(c.timeout_ms);
+        cl.push_back(std::move(x));
+    }
+    // request, and a key its (and only its) reply contains
+    struct Req {
+        char cmd;
+        const char *args, *key;
+    };
+    static const Req reqs[] = {{'I', "", "fw="}, {'A', "", "mix="}, {'S', "", "out_ring="}, {'C', "G", "o0="},
+                               {'C', "T", "dac="}, {'C', "L", "in0="}, {'M', "", "din_to_synth="}};
+    const int nreq = sizeof reqs / sizeof reqs[0];
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    std::vector<std::thread> th;
+    for (int i = 0; i < clients; i++)
+        th.emplace_back([&, i] {
+            Client &x = *cl[i];
+            for (int k = i; std::chrono::steady_clock::now() < end; k++) {
+                // each client walks the list at its own offset, so different commands overlap
+                const Req &r = reqs[(k * (i + 1)) % nreq];
+                try {
+                    std::string t = x.ctl->request(r.cmd, r.args);
+                    if (t.find(r.key) != std::string::npos) {
+                        x.ok++;
+                    } else {
+                        if (!x.bad)
+                            x.first_bad = std::string(1, r.cmd) + r.args + " -> " + t.substr(0, 60);
+                        x.bad++;
+                    }
+                } catch (const amyx::Timeout &) {
+                    x.timeouts++;
+                }
+            }
+        });
+    for (auto &t : th)
+        t.join();
+    int rc = 0;
+    for (int i = 0; i < clients; i++) {
+        Client &x = *cl[i];
+        printf("  client %d  ok %lu  wrong %lu  timeouts %lu  ids %s  foreign replies ignored %lu%s%s\n", i, x.ok, x.bad,
+               x.timeouts, x.ctl->uses_request_ids() ? "yes" : "no (legacy firmware)", x.ctl->foreign_replies(),
+               x.bad ? "  first wrong: " : "", x.first_bad.c_str());
+        if (x.bad || x.timeouts || !x.ok)
+            rc = 4;
+    }
+    printf("%s\n", rc ? "FAIL" : "PASS");
+    return rc;
 }
 
 static int cmd_reboot(Args &a)
@@ -1515,7 +1651,10 @@ static void usage()
         "  stats     [--reset] [--cv] [--raw]                board counters (SysEx S)\n"
         "  audio     get | set k=v...                        mix= ch34= source= prefill= in_target=\n"
         "  cv        show | set \"<text>\" [--save] | save | stats | ref <ch> <volts> |\n"
-        "            calibrate <ch> [<m_lo> <m_hi>] [--save] | read [--seconds N]\n"
+        "            calibrate <ch> [<m_lo> <m_hi>] [--save] | cal | cal-clear out|in <ch> [--save] |\n"
+        "            calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] | read [--seconds N]\n"
+        "  midi-route [din_to_synth=0|1] [amy_to_din=0|1]   TRS MIDI routing (SysEx M; not stored)\n"
+        "  ctl-stress [--clients N] [--seconds N]            concurrent control clients (request ids)\n"
         "  reboot    [plain|bootloader|other] [--wait]       other = the stock firmware in the other OTA slot\n"
         "  meter     [--backend rtaudio-alsa|rtaudio-jack|sdl] [--seconds N] [--frames N] [--periods N]\n"
         "            [--out-channels 2|4] [--tone] [--tone-freq HZ] [--tone34 HZ] [--silence34] [--level DB]\n"
@@ -1547,6 +1686,8 @@ int main(int argc, char **argv)
         if (cmd == "audio") return cmd_audio(a);
         if (cmd == "cv") return cmd_cv(a);
         if (cmd == "reboot") return cmd_reboot(a);
+        if (cmd == "midi-route") return cmd_midi_route(a);
+        if (cmd == "ctl-stress") return cmd_ctl_stress(a);
         if (cmd == "meter") return cmd_meter(a);
         if (cmd == "loopback") return cmd_loopback(a);
         if (cmd == "monitor") return cmd_monitor(a);

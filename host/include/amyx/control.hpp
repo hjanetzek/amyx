@@ -2,16 +2,20 @@
 //
 // Wire format (tulip/amyboard/usb_midi.c): request F0 00 03 45 'z' 'X' <cmd> [ascii args] F7,
 // reply F0 00 03 45 'z' 'X' <cmd> <ascii text> F7 on the same cable ('?' for an unknown
-// command). Replies carry no request id, so Control serializes requests (one in flight per
-// Control object; concurrent calls from several threads queue up) and matches the reply by its
-// command byte. Several Control objects on one board (e.g. two processes through the shareable
-// sequencer) can mismatch each other's replies of the same command: use one per board.
+// command). Optional request id: '@' id_hi id_lo (7 bits each) before <cmd>; the reply then
+// carries the same three bytes. Control always sends an id (random start per object) and matches
+// replies by it, so several threads, Control objects or processes (through the shareable
+// sequencer) can use one board concurrently. With older firmware (no "rid" in info caps) the
+// first request gets a plain '?' reply: Control then falls back to the legacy mode (requests
+// serialized per object, replies matched by command byte; one client per board).
 //
 // Commands wrapped here:
 //   I                    info()            firmware, date, partition, AMY block/DMA, cables
 //   S / S R              stats(reset)      audio rings, under/overruns, clock correction, MIDI counters
 //   A [k=v;...]          audio() / audio_set()   mix, ch34, source, prefill, in_target
+//   M [din_to_synth=0|1;amy_to_din=0|1]   midi_routing() / midi_routing_set()
 //   C G | C S <text> | C W | C K ch,lo,hi | C R ch,volts | C T    CV engine
+//   C L | C A mask | C P ch,point,volts | C X o<ch>|i<ch>          calibrations, CV-in calibration
 //   R / B0 / B1          reboot(): plain / ROM bootloader / other OTA slot (stock firmware)
 // After a reboot the board re-enumerates (new card index / sequencer client possible): close the
 // MidiPort/Audio objects, then amyx::wait_for_board(serial, ...) and open them again.
@@ -20,6 +24,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace amyx {
@@ -69,6 +74,22 @@ struct CvConfig {
     std::string in_mode(int i) const;  // e.g. "cc"
 };
 
+struct MidiRouting {
+    bool din_to_synth = false;   // TRS MIDI in also goes to AMY (it always goes to cable 1)
+    bool amy_to_din = false;     // AMY's own MIDI out goes to the TRS out (cable 1 always does)
+    KeyValues raw;
+};
+
+// actual = gain * nominal + offset, per CV out (DAC) and CV in (ADC). valid = false: nominal.
+struct CvCalibration {
+    struct Entry {
+        double gain = 1, offset = 0;
+        bool valid = false;
+    };
+    Entry out[2], in[2];
+    std::string text;
+};
+
 enum class Reboot { Plain, Bootloader, OtherSlot };
 
 class Control {
@@ -98,6 +119,26 @@ class Control {
     std::string cv_calibrate(int ch, double measured_at_minus5, double measured_at_plus5); // "ok gain=.. offset=.."
     void cv_ref(int ch, double nominal_volts);  // uncalibrated output for metering
     CvStats cv_stats();
+
+    // CV calibrations (RAM; cv_save() stores them in NVS, refused while USB audio streams).
+    CvCalibration cv_calibration();
+    // Automatic CV-in calibration: patch CV out N -> CV in N. The (calibrated, if saved) outputs
+    // go to -4 V and +5 V and the inputs are fitted. mask: 1 = in 1, 2 = in 2, 3 = both. ~0.3 s.
+    CvCalibration cv_calibrate_in_auto(int mask = 3);
+    // Manual: a known voltage (meter) at CV in <ch>: point 0 low, then point 1 high (>= 1 V apart,
+    // <= +6.3 V, the ADC window). Point 1 computes the calibration.
+    std::string cv_calibrate_in_point(int ch, int point, double volts);
+    CvCalibration cv_calibration_clear(bool output, int ch);
+
+    // TRS MIDI routing flags (not stored in NVS: defaults off after every boot).
+    MidiRouting midi_routing();
+    MidiRouting midi_routing_set(const std::string &kv);   // "din_to_synth=1;amy_to_din=0"
+    MidiRouting midi_routing_set(std::optional<bool> din_to_synth, std::optional<bool> amy_to_din);
+
+    // true once the board answered with request ids (expander firmware with caps "rid").
+    bool uses_request_ids() const;
+    // Replies with request ids of other clients on the same port (seen and ignored).
+    unsigned long foreign_replies() const;
 
     // Sends the command and returns the board's acknowledgement text (it restarts ~100 ms
     // later). OtherSlot throws if the other OTA slot holds no valid app.

@@ -458,10 +458,20 @@ static uint32_t c0_hold[4];
 static uint32_t c0_hold_n;
 static const uint8_t ctrl_prefix[6] = { 0xF0, 0x00, 0x03, 0x45, 'z', 'X' };
 
+// Optional request id (Phase 5): a request may start with '@' id_hi id_lo
+// (two 7-bit bytes, 14-bit id) before the command byte; the reply then starts
+// with the same three bytes. Requests without '@' get the old reply format.
+static uint8_t ctrl_rid[3];
+static bool ctrl_rid_on;
+
 static void ctrl_reply(uint8_t cmd, const char *text) {
-    static uint8_t msg[8 + 600];   // only the usb_midi task replies
+    static uint8_t msg[8 + 3 + 600];   // only the usb_midi task replies
     uint32_t n = 0;
     memcpy(msg, ctrl_prefix, 6); n = 6;
+    if (ctrl_rid_on) {
+        memcpy(msg + n, ctrl_rid, 3);
+        n += 3;
+    }
     msg[n++] = cmd;
     for (const char *p = text; *p && n < sizeof(msg) - 1; p++) {
         msg[n++] = (uint8_t)(*p & 0x7F);
@@ -504,6 +514,17 @@ static void reboot_to_rom_bootloader(void) {
 static void ctrl_handle(const uint8_t *p, uint32_t n) {
     // p: bytes after the 6-byte prefix, up to (excluding) F7
     static char txt[600];
+    ctrl_rid_on = false;
+    if (n >= 1 && p[0] == '@') {
+        if (n < 4) {
+            mstats.ctrl_bad++;
+            return;
+        }
+        memcpy(ctrl_rid, p, 3);
+        ctrl_rid_on = true;
+        p += 3;
+        n -= 3;
+    }
     if (n < 1) {
         mstats.ctrl_bad++;
         return;
@@ -513,7 +534,7 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
         case 'I': {
             const esp_app_desc_t *d = esp_app_get_description();
             const esp_partition_t *run = esp_ota_get_running_partition();
-            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d",
+            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;caps=rid,midi_route,cv_in_cal",
                 "amyboard-expander", d->idf_ver, d->date, d->time, run ? run->label : "?", (int)AMY_BLOCK_SIZE,
 #ifdef AMY_I2S_DMA_BLOCKS
                 (int)AMY_I2S_DMA_BLOCKS,
@@ -577,6 +598,15 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
             cv_midi_ctrl(p + 1, n - 1, txt, sizeof(txt));
             ctrl_reply('C', txt);
             break;
+        case 'M': {  // MIDI routing: 'M' [din_to_synth=0|1;amy_to_din=0|1]
+            char t[96];
+            uint32_t k = n - 1 < sizeof(t) - 1 ? n - 1 : sizeof(t) - 1;
+            memcpy(t, p + 1, k);
+            t[k] = 0;
+            usb_midi_ctrl(t, txt, sizeof(txt));
+            ctrl_reply('M', txt);
+            break;
+        }
         case 'R':
             ctrl_reply('R', "reboot");
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -721,6 +751,39 @@ void usb_midi_get_config(usb_midi_config_t *c) {
 
 void usb_midi_set_config(const usb_midi_config_t *c) {
     mcfg = *c;
+}
+
+// "din_to_synth=0|1;amy_to_din=0|1" (either may be omitted; empty = query).
+// Writes the current settings to out; returns -1 (and an "error: ..." text) on a bad key.
+int usb_midi_ctrl(const char *text, char *out, size_t outlen) {
+    usb_midi_config_t c = mcfg;
+    char buf[96];
+    strncpy(buf, text, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    char *save = NULL;
+    for (char *kv = strtok_r(buf, ";,", &save); kv; kv = strtok_r(NULL, ";,", &save)) {
+        char *e = strchr(kv, '=');
+        bool ok = e && (e[1] == '0' || e[1] == '1') && e[2] == 0;
+        if (ok) {
+            *e = 0;
+            bool v = e[1] == '1';
+            if (!strcmp(kv, "din_to_synth")) {
+                c.din_to_synth = v;
+            } else if (!strcmp(kv, "amy_to_din")) {
+                c.amy_to_din = v;
+            } else {
+                ok = false;
+                *e = '=';
+            }
+        }
+        if (!ok) {
+            snprintf(out, outlen, "error: bad '%s' (din_to_synth=0|1;amy_to_din=0|1)", kv);
+            return -1;
+        }
+    }
+    mcfg = c;
+    snprintf(out, outlen, "din_to_synth=%d;amy_to_din=%d", mcfg.din_to_synth, mcfg.amy_to_din);
+    return 0;
 }
 
 #endif // MICROPY_HW_ENABLE_USBDEV && AMYBOARD_USB_EXPANDER

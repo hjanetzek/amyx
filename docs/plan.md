@@ -699,11 +699,20 @@ without a display (no video subsystem).
 - `amyx-test` is now a thin client: info/stats/audio/cv/reboot/meter (independent ch 3/4)/loopback/monitor. `examples/amyx_play.cpp` is the C++ app template. `docs/amyboard/usb_interface.md`. nura-builds APKBUILD with -dev/-doc, armv7 VM build + ctest passing.
 - Results: 10-min 4-ch meter clean; app round trip 23.3 ms (128×2) / 20.3 ms (64×2); reboot + reconnect 2.8 s.
 - **Open:**
-  - The firmware's USB serial changes between builds (…eccb3f / …eccc3f / …eccd3f), which breaks find-by-serial and probably WirePlumber's per-device settings. Derive it from the MAC only.
-  - SysEx replies have no request id (one Control client per board).
-  - din_to_synth/amy_to_din aren't settable via SysEx.
+  - ~~USB serial changes between builds~~ (fixed in 5a).
+  - ~~SysEx replies have no request id~~ (fixed in 5a).
+  - ~~din_to_synth/amy_to_din aren't settable via SysEx~~ (fixed in 5a: `M`).
   - IN alt stays 1 while OUT is alt 2 (harmless).
   - The APKBUILD `_commit` is a placeholder until a push. |
+| **5a. Small expander fixes** ✅ (2026-11-28) | USB serial, request ids, MIDI routing over SysEx, CV writer pair write, CV-in calibration, `cv_out()` through the writer, ZLP guard check, 256-sample assumptions | Restart 6/6 (4 ch), 10-min 4-ch soak, MIDI TRS/CV gate loops, `ctl-stress`, default build descriptor byte-identical **Done:**
+- USB serial: `mp_usbd_port_get_serial_number` hex-encoded an 8-byte buffer filled with the 6-byte factory MAC, so 2 bytes were uninitialized stack (…`cb3f`/`cc3f`/`cd3f`). The expander uses the 6 bytes only (`14c19f5d77ec`, same on two different builds). **The default firmware (and upstream MicroPython's esp32 port) has the same bug**; left unchanged there.
+- SysEx request ids: optional `'@' id_hi id_lo` before `<cmd>`, echoed in the reply; `I` advertises `caps=rid,midi_route,cv_in_cal`. libamyx `Control` (0.5.0) uses ids, falls back to legacy on old firmware; `amyx-test ctl-stress` (2 and 4 clients, ~4700–7000 requests each, 0 wrong).
+- SysEx `M` (`din_to_synth`/`amy_to_din`); libamyx `midi_routing_set()`, `amyx-test midi-route`.
+- CV writer: one 4-byte write (reg 0x02, auto-increment) when both channels are pending: 216 µs vs 2 × 165 µs (−114 µs, 35 %) per note-on.
+- CV-in 2-point calibration per input (NVS `amyx_cv/cal_in`, saved only by `C W`, refused while streaming): automatic via the loop cables (−4/+5 V, `C A`, `amyboard.cv_calibrate_in()`), manual (`C P`). Fit on the test board: gain 1.006/1.008, offset −6/+9 mV.
+- `amyboard.cv_out()` goes through the writer in expander builds (calibrated; a cable-2 mapping wins, counted as `user_conflicts`).
+- TinyUSB #3293 (dwc2 ZLP OUT reported as a full packet) does not apply: the bug came with the 0.18+ RX refactor (`if (byte_count != 0)` around the short-packet truncation); 0.17's vendored code truncates for bcnt = 0 too.
+- 256-sample assumptions fixed: `amyboard.draw_waveform()`, `self_test.input_rms()` (unpacked a fixed 512 samples), `tulip.amy_set_external_input_buffer()` (fixed 1024 B, expander only). Left: `amy/amy/constants.py` `AMY_BLOCK_SIZE=256` (amy submodule; no on-device user found). |
 | **4b. Native firmware** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 

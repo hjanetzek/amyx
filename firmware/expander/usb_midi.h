@@ -50,6 +50,7 @@ void usb_midi_get_stats(usb_midi_stats_t *out);
 void usb_midi_reset_stats(void);
 void usb_midi_get_config(usb_midi_config_t *cfg);
 void usb_midi_set_config(const usb_midi_config_t *cfg);
+int usb_midi_ctrl(const char *text, char *out, size_t outlen);   // SysEx 'M' text interface
 
 // Called by amyx_iso_xfer_isr() (usb_audio.c) for the MIDI bulk EPs, in the
 // USB ISR. Returns true if consumed.
