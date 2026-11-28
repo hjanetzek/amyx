@@ -193,6 +193,53 @@ second I2S driver:
   adds on top of an 8-voice AMY load, and make sure the overload failsafe
   (`tulip_amy_overload_hook`) still has headroom.
 
+### 3.2b Multichannel and AMY effects on USB channels (Phase 1b)
+
+Goal: the ESP32 does **effects and mixing** on channels it receives from the host. The
+board's analog I/O stays stereo in/out; the extra USB channels exist for processing.
+
+Naming: USB directions are from the host's point of view. **OUT = host → board**
+(the host's playback), **IN = board → host** (the host's recording).
+
+**DWC2 FIFO budget.** S16 at 44.1 kHz with up to 46 frames per packet costs 92 B per
+channel per 1 ms frame. With TinyUSB 0.17, the FIFO RAM (256 words) needs
+77 + 46·OUT + 23·IN words, because the RX FIFO is sized for **2** of the largest OUT
+packets.
+
+| OUT (board receives) | IN (board sends) | Words | Change needed |
+|---|---|---|---|
+| 2 | 2 | 215 | none (Phase 1) |
+| 3 | 1 | 238 | none |
+| 3 | 2 | 245 | CDC/MIDI bulk EPs 64 → 32 B |
+| **4** | **2** | 222 | **RX FIFO sized for 1 packet** (patch `calc_grxfsiz`) |
+| 4 | 4 | 245 | 1-packet RX + 32 B bulk EPs |
+| 6 | 2 | 245 | 1-packet RX + 32 B bulk EPs |
+
+- At least one IN stream must always run, because with implicit feedback it is
+  playback's clock source. In practice that's the stereo ADC.
+- USB bandwidth is not the limit: Full Speed periodic is about 1350 B/ms, roughly 14
+  channels in both directions combined.
+- **Target: 4 OUT / 2 IN.**
+  - OUT 1/2: the dry mix to the DAC.
+  - OUT 3/4: an FX send into AMY.
+  - IN 1/2: the ADC.
+  - A UAC2 alt setting with fewer channels may be kept for hosts that only need stereo.
+- **USB channels as AMY sources.** Expose USB OUT channels to AMY like its audio-in
+  wave types, so AMY's filters, envelopes, chorus, reverb and echo process them, and
+  AMY's mixer produces the line out. Optionally return AMY's stems or the processed mix
+  on extra IN channels.
+- **Latency/CPU:** AMY's 256-frame block adds 5.8 ms. AMY render load was about 3% idle
+  and about 10% with a note playing, and each ISR stream costs about 1 ms per second, so
+  a few channels of effects should fit. Measure.
+- **Risks:**
+  - A 1-packet RX FIFO for iso OUT relies on the ISR draining each packet within the
+    frame; this needs a soak test.
+  - A third patched TinyUSB file.
+  - Host-side channel mapping: UAC2 channel config `NON_PREDEFINED` vs. named stereo
+    pairs.
+- Prior art and TinyUSB tuning: see the research notes (Pico/RP2040 USB audio devices
+  and similar projects) when they land.
+
 ### 3.3 MIDI cables 0/1
 
 - Cable 0 keeps today's behavior: the TinyUSB MIDI RX that AMY reads
@@ -501,6 +548,7 @@ without a display (no video subsystem).
 | **0. Spike (1 wk)** | Descriptors only, with dummy audio (sine out to USB IN, USB OUT discarded). Check the DWC2 endpoint/FIFO budget (S32 vs S16), the TinyUSB version, and explicit vs implicit feedback on Linux 6.x. Minimal `amyx-test` (SDL open + meters) | On a v1.4 board: enumerates on Linux with CDC + UAC2 + MIDI all working (and smoke-tested on macOS/Windows); SDL3 opens the AMYboard `hw:` device at 44100/S32 or S16 with no conversion and runs for 1 h without xruns |
 | **0b. Phone host (s3ve3g)** | §4.4 checklist: OTG role via SM5502, enumeration through ChipIdea/EHCI-TT, `amyx-test` on armv7, injected-VBUS power | Phone enumerates the AMYboard as host while charging; playback-only and duplex run at 44100 frames/s through RtAudio (split streams) |
 | **1. Audio path** | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented |
+| **1b. Multichannel + AMY FX** | §3.2b: 4 OUT / 2 IN (1-packet RX FIFO patch), USB channels as AMY audio-in sources, FX/mix to the DAC | 4 OUT / 2 IN streams clean for 1 h with RtAudio split streams; AMY effects audibly applied to OUT 3/4 via the loopback cable; FIFO budget read back from the registers |
 | **2. Multi-cable MIDI** | 3 cables, DIN thru, cable-aware gadget parser (amy PR) | Cable echo tests pass; WebMIDI editor still works in default mode |
 | **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
 | **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
