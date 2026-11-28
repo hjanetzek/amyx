@@ -53,6 +53,7 @@
 #include "device/dcd.h"
 #include "amy.h"
 #include "usb_audio.h"
+#include "usb_midi.h"
 
 _Static_assert(AMY_NCHANS == AMYX_N_CHANNELS, "AMY must be stereo");
 _Static_assert(AMY_SAMPLE_RATE == AMYX_SAMPLE_RATE, "AMY must run at 44.1 kHz");
@@ -425,6 +426,9 @@ static uint32_t out_isr_buf[AMYX_EP_SIZE / 4];
 static uint8_t out_task_buf[AMYX_EP_SIZE];
 
 bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uint16_t len) {
+    if (ep_addr == AMYX_EP_MIDI_OUT || ep_addr == AMYX_EP_MIDI_IN) {
+        return usb_midi_xfer_isr(rhport, ep_addr, data, len);
+    }
     if (ep_addr == AMYX_EP_AUDIO_OUT) {
         if (!out_isr_active) {
             return false;
