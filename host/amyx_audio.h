@@ -20,6 +20,10 @@
 
 #include "amyx_card.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define AMYX_RATE 44100
 #define AMYX_CHANNELS 2
 #define AMYX_FORMAT SDL_AUDIO_S16
@@ -79,5 +83,9 @@ bool amyx_audio_start(amyx_audio *a, char *err, size_t errlen);
 bool amyx_audio_alsa_hw_params(const amyx_audio *a, bool playback, char *buf, size_t len);
 
 void amyx_audio_close(amyx_audio *a);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

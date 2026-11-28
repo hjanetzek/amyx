@@ -1,178 +1,150 @@
-# amyboard-usbif: host tools for the AMYboard USB expander
+# amyboard-usbif: host side of the AMYboard USB expander
 
-`amyx-test` is the Phase 0 host test tool from `usb-expander-plan.md` (§4.1, §4.2,
-§4.5). It talks to the AMYboard the same way the target program will. There are
-two audio backends:
+This directory holds the Linux host software for the AMYboard in **expander mode**
+(`caf0:4019`: UAC2 audio with 2 or 4 out / 2 in, three USB-MIDI cables Synth/DIN/CV, and the
+SysEx control channel). The user documentation is
+[`docs/amyboard/usb_interface.md`](../../docs/amyboard/usb_interface.md); the design and the
+measurements are in `usb-expander-plan.md` §4.
 
-- **SDL3**, linked directly (`pkg-config sdl3`, not sdl2-compat), with the ALSA
-  driver. This is the default (`--backend sdl`) because it was there first.
-- **RtAudio 6** (C++), using ALSA `hw:` (`--backend rtaudio-alsa`) or JACK
-  (`--backend rtaudio-jack`).
-
-There are also two MIDI paths: **alsa-lib rawmidi** (default) and **RtMidi** over
-the ALSA sequencer (`--midi rtmidi`). With the ALSA backends there's no sound
-server, dmix or resampling in the path.
-
-| File | Purpose |
-|---|---|
-| `amyx_card.[ch]` | Finds AMYboard ALSA cards from sysfs/procfs only (card id `AMYboard*` or USB VID `caf0`), without opening any device node |
-| `amyx_audio.[ch]` | Opens the AMYboard's PCM through SDL3, asserts the exact format, and checks that the hw device really is ours. Reusable by the target program |
-| `amyx_midi.[ch]` | Non-blocking rawmidi open by card/device/subdevice (or subdevice name), send, and poll-read with a callback. Reusable by the target program |
-| `amyx_rtaudio.{h,cpp}` | C API over RtAudio: device pick by card, duplex or split streams, RT priority, rate check. Reusable by the target program |
-| `amyx_rtmidi.{h,cpp}` | C API over RtMidi (ALSA seq), with the same shape as `amyx_midi.h` |
-| `amyx_test.c` | The CLI (C), linked with g++ |
+- **libamyx**: a C++17 library for C++ programs that drive the board (RtAudio + RtMidi on
+  ALSA, plus discovery and the SysEx control client).
+- **amyx-test**: the test and control tool, a thin client of libamyx.
+- **examples/**: `amyx_play.cpp`, the template for an application; `ch34_fx.py`, which runs on
+  the board (AMY effects on USB channels 3/4).
+- **linux/**: udev rule and WirePlumber rule. **phone/**: the s3ve3g bring-up script and its
+  handoff notes.
 
 ## Build
 
-```
-make            # needs pkg-config sdl3 alsa rtaudio rtmidi (C + C++17, links with g++)
-make clean
-```
-
-## Commands
-
-Global exit codes: 0 = ok, 1 = usage, 2 = no device, open or format failure.
-
-### `amyx-test list [--no-sdl] [--skip-card ID] [--rtaudio] [--rtmidi]`
-
-- **ALSA**: every card with its index, id, USB VID:PID, bcdDevice, product and
-  serial (from sysfs), plus long name, PCM devices (playback/capture) and rawmidi
-  devices with per-subdevice names (from the ctl API). AMYboards are flagged
-  `** AMYboard **`. `--skip-card` doesn't open that card's control device.
-- **SDL3** (driver forced to `alsa` unless the `SDL_AUDIO_DRIVER` env var says
-  otherwise): every playback and recording device with its id, name and preferred
-  format. Devices whose name is `<card name>:...` are tagged with their card, and
-  each card gets a line saying whether route `enum` (below) could select it uniquely.
-- `--rtaudio`: RtAudio's ALSA and JACK device lists. RtAudio opens every PCM to
-  probe it and leaves out busy ones. `--rtmidi`: RtMidi's sequencer ports.
-- Exit status 3 if no AMYboard was found.
-
-### `amyx-test meter [options]`
-
-Headless. Only `SDL_INIT_AUDIO` is initialised. It opens capture and playback
-together (capture is started first, because the device uses implicit feedback),
-sends silence (`--silence`, the default) or a quiet tone (`--tone`, 1 kHz at
--30 dBFS; `--tone-freq`, `--level`, clamped to -12 dBFS at most), and prints one line
-per second:
+CMake. It needs rtaudio ≥ 6.0.1 and rtmidi ≥ 6.0, both with their ALSA API, plus alsa-lib and
+pkg-config. sdl3 is optional, only for amyx-test's comparison backend.
 
 ```
-t=  3s | L pk -6.0 rms -9.0 dBFS f 440.0 Hz disc 0 | R ... | cap 132300 fr (win 44100) exp 132298 d +2 (+15 ppm) | play 132352 fr (win 44100) q 0 B max 1024 B
+cmake -B build [-DAMYX_WITH_SDL=OFF] [-DBUILD_SHARED_LIBS=OFF] [-DCMAKE_INSTALL_PREFIX=/usr]
+cmake --build build
+ctest --test-dir build          # amyx-test selftest (no device)
+cmake --install build
 ```
 
-- `pk`/`rms`: capture peak and RMS per channel for that second, in dBFS.
-- `f`: dominant frequency, from zero up-crossings with hysteresis, with
-  crossing times interpolated linearly; f = (crossings-1)/(t_last-t_first). The
-  Phase 0 firmware sends 440 Hz.
-- `disc`: discontinuities. A sine satisfies x[n] = 2cos(w)·x[n-1] - x[n-2], with w
-  taken from the previous second's `f`. If the residual is larger than
-  `--disc-thresh` percent (default 1%) of the previous second's peak (and at
-  least 8 LSB), that counts as one event, followed by an 8-sample hold-off. A
-  dropped or repeated sample at 440 Hz gives a residual of about 6%. Detection is
-  only armed while the previous second had a valid 20 Hz–15 kHz signal above
-  -40 dBFS, so it's off in the first second and on silence. Because the predictor
-  assumes a pure sine, a distorted test signal needs a higher `--disc-thresh`.
-- `cap ... exp ... d ... ppm`: frames captured since the first capture callback,
-  compared with elapsed host time × 44100. The difference is clock drift plus lost
-  frames. Overruns show up as large negative ppm values.
-- `play ... q ... max`: frames handed to the playback stream, plus the current
-  and maximum `SDL_GetAudioStreamQueued()` for that second. The get-callback only
-  supplies what SDL asks for, so the queue stays at about one device buffer or
-  less.
+`make` is a wrapper around the same steps. It also symlinks `./amyx-test`.
 
-Options:
-- `--backend sdl|rtaudio-alsa|rtaudio-jack` (default `sdl`). The RtAudio
-  backends run one callback per period that gets the input and fills the output.
-- `--periods N`: RtAudio's `numberOfBuffers`, which sets the ALSA period count
-  (default 2). SDL always uses 2.
-- `--split` (RtAudio): use two streams, output-only and input-only, each with its
-  own RtAudio thread, instead of RtAudio's linked duplex stream. **Use this with
-  ALSA.** See "RtAudio findings" below.
-- `--jack-match STR` (rtaudio-jack): JACK device name substring. The default is
-  the card name, for example the PipeWire node "AMYboard Analog Stereo".
-- `--seconds N` (default 10) and `--frames N` (`SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES`,
-  default 256). On SDL 3.4.x, only 384 and up run clean (see Known limitations).
-- `--device-id ID|INDEX`: use this ALSA card. It skips AMYboard autodetection and
-  allows other cards.
-- `--route auto|enum|hint|sysdefault`, explained below. `auto` is the default.
-- `--no-playback` / `--no-capture`, `-v` (shows the route decision and the
-  scheduling policy of every thread, including SDL's `SDLAudioP*`/`SDLAudioC*`).
-- `--dump FILE.wav`: writes the raw captured samples (exactly what the
-  analyzer saw) to a wav after the run, for offline checks.
-- `--rt PRIO`: with RtAudio, sets `RTAUDIO_SCHEDULE_REALTIME` with priority PRIO
-  (RtAudio's thread runs as SCHED_RR). With SDL, it moves SDL's audio device threads to SCHED_FIFO PRIO from inside
-  the first callback. This needs an rtprio rlimit, for example from the `audio`
-  group. SDL 3.4.20 leaves them at SCHED_OTHER (only renicing them), and
-  `SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL=1` did not change that here.
-- `--test-rate HZ`: **testing on other cards only**. Expects this rate instead of
-  44100.
+Installed files:
 
-Before the loop it prints the route used, the SDL device names, the format, the
-device buffer frames SDL reports, and the real ALSA `hw_params` (period and
-buffer size) from `/proc/asound/cardN/pcm0{p,c}/sub0/hw_params`.
+- `lib/libamyx.so.0`
+- `include/amyx/*.hpp`, and the older C headers under `include/amyx/c/`
+- the CMake package `amyx` (`find_package(amyx)`, target `amyx::amyx`)
+- `lib/pkgconfig/amyx.pc`
+- `bin/amyx-test`
+- `share/doc/amyx/examples/`
 
-With the ALSA backends, it also samples `/proc/asound/cardN/pcm0{p,c}/sub0/status`
-every 10 ms. Reading `status` resets the kernel's `avail_max`, so each sample gives
-the maximum since the previous one. Playback `avail_max` above `buffer_size`, or a
-negative `delay`, means the playback ran dry; capture `avail_max` above
-`buffer_size` means it overflowed. Those samples are printed as `kp ... xr N` and
-`kc ... xr N`. This is the only xrun detector that works for RtAudio: it sets
-`stop_threshold` = boundary, so ALSA never enters XRUN and RtAudio's status flags
-(`rt-status in-ovf/out-unf`) always stay 0. `gap` is the longest time between
-two capture blocks in that second.
+## libamyx
 
-Exit codes: 2 = open, format or ownership failure; 3 = no capture data;
-4 = discontinuities; 5 = capture rate off by more than 1000 ppm plus one buffer
-(overruns); 6 = kernel-side xrun samples.
+| header | |
+|---|---|
+| `amyx/amyx.hpp` | umbrella; `discover()`, `find_board(sel)`, `wait_for_board(sel, timeout)`; `Board` (card, id, serial, USB path, PCM channels, MIDI ports by `Role::Synth/Din/Cv` with rawmidi and sequencer addresses); `amyx::Error` / `amyx::Timeout` |
+| `amyx/audio.hpp` | `Audio`: open(board, `AudioOptions`, output fn, input fn) / start / stop / close. Split RtAudio streams on `hw:`; S16, exactly 44100 Hz (otherwise refused); 2 or 4 out ch; SCHED_RR (checked; `require_rt`); `/proc` xrun monitor (`xruns()`); `info()` with hw_params and the RT state |
+| `amyx/midi.hpp` | `MidiPort`: open(board, role, `MidiApi::Auto/Seq/RawMidi`); `send()` takes any byte stream; note/cc/bend helpers; listeners get complete messages; `MidiParser` |
+| `amyx/control.hpp` | `Control(synth_port)`: `info()`, `stats(reset)`, `audio()` / `audio_set()`, `cv_config()` / `cv_set()` / `cv_save()` / `cv_calibrate()` / `cv_ref()` / `cv_stats()`, `reboot(Plain/Bootloader/OtherSlot)`, raw `request()`. Serialized requests, matched by command byte, with timeouts |
 
-#### Device selection (plan §4.1) and the Phase 0 finding
+The thread-safety rules are in the header comment of `amyx.hpp`. In short:
 
-Both routes are implemented in `amyx_audio.c`, and neither ever falls back to the
-system default device:
+- discovery is reentrant;
+- each object can be used from any thread, but open and close it from one owner thread;
+- `send()` and control requests are serialized internally;
+- callbacks run on library threads: the output and input callbacks run concurrently on two
+  realtime threads, and MIDI listeners run on RtMidi's or the rawmidi reader's thread.
 
-- **hint**: sets `SDL_AUDIO_ALSA_DEFAULT_DEVICE`, `SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE`
-  and `SDL_AUDIO_ALSA_DEFAULT_RECORDING_DEVICE` to `hw:CARD=<id>,DEV=0`, then
-  opens `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK` / `_RECORDING`. It needs the alsa
-  driver. If the hw device can't be opened, the open fails; SDL doesn't fall back.
-- **enum**: picks the only SDL device named `<ALSA card name>:<pcm name>`. If more
-  than one matches (several PCMs, or two boards with the same name), it fails.
-- **auto** tries hint first, then enum. The reason: **SDL 3.4.20 opens an
-  enumerated device as `sysdefault:CARD=<id>,DEV=<n>`**. alsa-lib 1.2.16 rejects
-  that name (`Unknown parameter DEV`), so every enumerated card device fails to
-  open. Even where it does open, `sysdefault` is a plug/dmix chain, not `hw:`.
-  Only route hint gives a real hw device.
-- After opening: `SDL_GetAudioDeviceFormat()` must report exactly S16/2ch/44100.
-  The stream is created with that same spec, and a passthrough check is done with
-  `SDL_GetAudioStreamFormat()`. After starting with the alsa driver, the
-  `owner_pid` in `/proc/asound/cardN/pcm0{p,c}/sub0/status` must be a thread of
-  this process. That proves SDL opened the AMYboard's hw substream and not
-  something else.
-- `sysdefault`: **test only**. It opens the system default device without any card
-  checks, for example to exercise the meter with `SDL_AUDIO_DRIVER=dummy`.
+Don't close an object from inside its own callback.
 
-### `amyx-test midi-mon [--midi rawmidi|rtmidi] [--device-id ID] [--dev D] [--sub N] [--port-match STR] [--seconds N]`
+The C APIs from Phase 0 are still in the library, unchanged: `amyx_card.h` (sysfs discovery
+and `/proc` PCM status), `amyx_midi.h` (rawmidi), `amyx_rtaudio.h` and `amyx_rtmidi.h`.
+`amyx_audio.[ch]` (SDL3) is built into amyx-test only.
 
-rawmidi (the default) opens `hw:<card>,D,N` for input, non-blocking. `--midi rtmidi`
-opens RtMidi input port #N among the sequencer ports matching `<card name>:` (or
-`--port-match STR`), with SysEx, clock and active sensing enabled. Either way, it prints a timestamp and the hex
-bytes of each chunk read, for N seconds (default 10; Ctrl-C stops). Subdevice 0
-is Synth; later 1 is DIN and 2 is CV.
+The minimal program is `examples/amyx_play.cpp`:
 
-### `amyx-test midi-send [--midi rawmidi|rtmidi] [--device-id ID] [--dev D] [--sub N] [--port-match STR] HEX...`
+```
+c++ -std=c++17 -O2 amyx_play.cpp $(pkg-config --cflags --libs amyx)
+```
 
-Sends bytes to `hw:<card>,D,N` and drains (rawmidi). With RtMidi, the bytes are
-split into complete messages, without running status. Bytes can be given as `90 3c 64`,
-`903c64` or `0xf07d01f7`.
+## amyx-test
 
-### `amyx-test selftest`
+Common options: `--board SERIAL|ID|INDEX` (default: the first board), `--midi auto|seq|rawmidi`,
+`--timeout MS`. Exit status 0 = ok, 1 = usage, 2 = error (no board, busy device, control
+timeout).
 
-Runs the meter's analyzer offline on a synthetic 440 Hz sine with a 64-frame
-dropout, and checks the frequency and discontinuity results.
+| command | what it does |
+|---|---|
+| `list [--all] [--no-query] [--rtaudio]` | boards with serial, USB path, PCM channels, the three MIDI ports (rawmidi + sequencer), and firmware/audio settings over SysEx. `--all` lists every ALSA card |
+| `info` | SysEx `I`: firmware, build date, partition, AMY block/DMA, cables |
+| `stats [--reset] [--cv] [--raw]` | SysEx `S`: alt settings, ring min-max, under/overruns, clock correction, MIDI counters; `--cv` adds the CV engine counters |
+| `audio get` / `audio set k=v...` | SysEx `A`: `mix=usb+amy\|usb_only\|amy_only ch34=amy\|dry\|off source=adc\|loopback\|sine prefill=N in_target=N` |
+| `cv show [--raw]`, `cv set "<text>"... [--save]`, `cv save`, `cv stats` | the CV mapping (SysEx `C G/S/W/T`); config syntax in usb_interface.md §5 |
+| `cv ref <ch> <volts>`, `cv calibrate <ch> [<m_lo> <m_hi>] [--save]` | meter calibration of CV out (ch 0/1); without the readings it runs interactively |
+| `cv read [--seconds N]` | CV in values, decoded from the CV port's MIDI per the CV-in mapping |
+| `reboot [plain\|bootloader\|other] [--wait]` | SysEx `R` / `B0` / `B1`; `--wait` waits for re-enumeration and reconnects |
+| `meter [opts]` | audio test, below |
+| `loopback [--digital] [--seconds N] [--frames N] [--periods N] [--interval MS]` | round-trip latency: a pulse every 250 ms on OUT 1/2, detected on IN L; analog loop (line out → line in) or `--digital` (board `source=loopback`). Sets `mix=usb_only ch34=off` for the test, then restores the settings |
+| `monitor [--interval MS] [--seconds N] [--plain]` | live text view: alt settings, ring levels, under/overruns, MIDI rates, CV engine counters, CV in values (map a CV in first, e.g. `cv set "i0=pitchbend"`) |
+| `midi-mon [--role synth\|din\|cv\|all] [--seconds N]` | prints incoming messages |
+| `midi-send [--role ...] HEX...` | sends bytes (`90 3c 64`, `903c64`, `0xf07d01f7`) |
+| `selftest` | analyzer, MIDI parser and kv parser, without a device |
 
-## RtAudio findings (6.0.1, AMYboard, Linux 7.3)
+### `meter`
+
+The default backend is `rtaudio-alsa`, through `amyx::Audio`. `rtaudio-jack` uses RtAudio's
+JACK API. `sdl` is the SDL3 comparison backend, stereo only, ≥ 384 frames. `--duplex` uses
+RtAudio's linked duplex stream through the old C API, only to show its hidden playback xruns.
+
+| option | default |
+|---|---|
+| `--seconds N` | 10 |
+| `--frames N` / `--periods N` | 128 / 2 |
+| `--out-channels 2\|4` | 2 |
+| `--rt PRIO` | 70 (0 = off) |
+| `--tone` / `--tone-freq HZ` / `--level DB` | off (silence) / 1000 Hz / −30 dBFS; the level is clamped to ≤ −12 dBFS |
+| `--tone34 HZ` / `--level34 DB` / `--silence34` | ch 3/4 get an **independent** tone: 1500 Hz |
+| `--no-playback` / `--no-capture` | |
+| `--no-control` | no board stats |
+| `--dump F.wav` | the raw capture |
+| `--disc-thresh PCT` | 1 |
+
+One line per second:
+
+- per capture channel: peak / RMS dBFS, the zero-crossing frequency, and `d` =
+  discontinuities. A sine recurrence predictor is armed only for a single sine above −40 dBFS,
+  such as the board's `source=sine`.
+- with `--tone`, `t12` / `t34` = the Goertzel level of the ch 1/2 and ch 3/4 tones in the
+  capture. With a line loop and `ch34=dry` both tones show up; with `ch34=off` only t12 does.
+- capture rate in ppm and the longest gap between capture blocks;
+- `out`: per-channel peak of what was sent;
+- `xrun p/c`: kernel-side playback/capture xruns from `/proc`;
+- `board ring out min-max / in min-max`, plus the board's under/overruns since the first second.
+  At t = 1 s the meter resets the board counters (SysEx `S R`), so start-up transients drop
+  out.
+
+Exit codes:
+
+| code | meaning |
+|---|---|
+| 2 | open failed |
+| 3 | no capture |
+| 4 | discontinuities |
+| 5 | capture rate off by more than 1000 ppm |
+| 6 | host xruns |
+| 7 | board under/overruns |
+
+A test with the board's digital test source:
+
+```
+amyx-test audio set source=sine
+amyx-test meter --out-channels 4 --tone --seconds 600
+```
+
+## Background: RtAudio findings (6.0.1, AMYboard, Linux 7.3)
 
 Read from the RtAudio 6.0.1 source (`RtApiAlsa`) and checked against the running
 stream through `/proc/asound/AMYboard/pcm0{p,c}/sub0/{hw_params,sw_params,status}`,
-which `meter` prints:
+which `meter` prints. These are Phase 0 measurements, taken with the earlier C version of `amyx-test`; `--duplex` still selects the broken mode for comparison:
 
 - **hw device**: RtAudio lists every card PCM as `"<card name> (<pcm id>)"`, for
   example "AMYboard (USB Audio)", and opens it as `hw:<card id>,<dev>`. There is no
@@ -200,7 +172,7 @@ which `meter` prints:
   and `silence_size` = boundary, ALSA never reports an xrun: RtAudio's
   `RTAUDIO_OUTPUT_UNDERFLOW` stays 0, and late output frames are played one ring
   later or replaced by silence. Capture is unaffected.
-- **Fix in `amyx_rtaudio` (`--split`)**: an output-only stream and an input-only
+- **The fix, used by `amyx::Audio`** (and `amyx_rtaudio`'s `split` option): an output-only stream and an input-only
   stream, each with its own RtAudio thread. The output-only thread blocks in
   `writei` on a full buffer, so the buffer stays full (`delay` = buffer). Both
   instances have to enumerate devices before either opens one (see above).
@@ -246,7 +218,7 @@ server rate"). With `--test-rate 48000` it runs, but PipeWire resamples
 1070 frames ≈ 24 ms latency, 0 discontinuities, and one under/overflow flag at
 start-up.
 
-## Known limitations
+## Known limitations and the SDL comparison backend
 
 - Single client: the card's `hw:` PCM is opened exclusively. If PipeWire/Pulse
   holds the card, opening fails with EBUSY (the udev rule in plan §4.3 is the fix).
@@ -275,6 +247,8 @@ start-up.
 - SDL gives no xrun counters. Overruns are inferred from the frame count (exit 5)
   and, with a sine input, from `disc`. alsa-lib also prints `overrun occurred`
   to stderr.
-- Not implemented yet (later phases): interactive window, `mode`, `cv`, `audio`,
-  `loopback`, SysEx device stats, round-trip latency, PCM devices other than 0,
-  and S32.
+- Not implemented: the interactive window from plan §4.2 (`monitor` is the text
+  view), switching USB modes other than `reboot other`, and PCM devices other than 0.
+- `Control` matches replies by command byte only; the firmware's replies carry no
+  request id. Use one `Control` per board; two processes talking to the same board
+  through the sequencer at the same moment can take each other's replies.

@@ -1,0 +1,301 @@
+# AMYboard as a USB audio/MIDI/CV interface (expander mode)
+
+In **expander mode** the AMYboard becomes a class-compliant USB device for a Linux host. A
+phone, an ODROID or a Raspberry Pi can then use it as:
+
+- a **USB sound card**: 2 or 4 channels out, 2 in, 16-bit / 44.1 kHz. Line out plays the host's
+  audio mixed with AMY. Host channels 3/4 can be routed through AMY's filters and effects.
+- a **3-port USB-MIDI interface**: AMY's synth, the TRS MIDI jacks, and a MIDI ↔ CV converter
+  for the two CV outs and two CV ins;
+- a board that's **configured over MIDI SysEx**, with no REPL needed.
+
+The host needs no driver. Linux's `snd-usb-audio` binds the audio and MIDI functions. The
+reference host stack is RtAudio + RtMidi on ALSA, wrapped by **libamyx** and its tool
+**amyx-test** in [`tools/amyboard-usbif/`](../../tools/amyboard-usbif/README.md). Linux is the
+only supported host.
+
+The design notes and measurements behind this page are in `usb-expander-plan.md`.
+
+## 1. Build and flash
+
+Expander mode is a compile-time option of the AMYboard firmware. It uses its own USB product
+ID, so hosts and the web editor can tell it apart from the normal firmware.
+
+```
+cd tulip/amyboard
+idf.py -DMICROPY_BOARD=AMYBOARD -DAMYBOARD_EXPANDER=1 build
+idf.py -DMICROPY_BOARD=AMYBOARD -DAMYBOARD_EXPANDER=1 flash      # USB-CDC or a UART adapter
+```
+
+- Expander builds default to 64-sample AMY blocks with 4 I2S DMA blocks, which gives low
+  latency. To get AMY's stock 256 × 6 back, pass
+  `-DAMYBOARD_AMY_DEFS="BLOCK_SIZE_BITS=8;AMY_I2S_DMA_BLOCKS=6"`.
+- `idf.py flash` writes the app to `ota_0`. **Keep the stock firmware in the other OTA slot
+  (`ota_1`) as a recovery image:** for example, update the stock firmware once with
+  `amyboard.upgrade()` (it installs into the inactive slot) before flashing the expander build.
+  SysEx `B1` (`amyx-test reboot other`) then boots the stock firmware without a cable change.
+- The stock firmware's default USB descriptor is unchanged. Expander-only code is
+  `#ifdef AMYBOARD_USB_EXPANDER`.
+
+## 2. What the host sees
+
+| | |
+|---|---|
+| USB | `caf0:4019` "SPSS AMYboard", Full Speed, composite: CDC ACM (REPL), UAC2 audio, USB-MIDI |
+| ALSA card | id `AMYboard` (from the product string; a second board becomes `AMYboard_1`) |
+| PCM `hw:CARD=AMYboard,DEV=0` | playback alt 1 = 2 ch, alt 2 = 4 ch (quad); capture 2 ch; S16_LE, 44100 Hz only, implicit feedback |
+| MIDI | one rawmidi device with 3 subdevices / sequencer ports: **AMYboard Synth** (0), **AMYboard DIN** (1), **AMYboard CV** (2) |
+| REPL | `/dev/ttyACM*` (`/dev/amyboard-repl` with the udev rule). Development only: the host software never needs it |
+
+Check with `amyx-test list`:
+
+```
+card 4  id AMYboard  serial 14c19f5d77eccd3f  usb caf0:4019 bcd 0100 at 5-4.3  "SPSS" / "AMYboard"  [expander]
+  pcm  hw:CARD=AMYboard,DEV=0  playback yes (max 4 ch)  capture yes (max 2 ch)
+  midi synth hw:4,0,0  seq 32:0     "AMYboard Synth"
+  midi din   hw:4,0,1  seq 32:1     "AMYboard DIN"
+  midi cv    hw:4,0,2  seq 32:2     "AMYboard CV"
+  firmware amyboard-expander v5.4.1 (...), expander, partition ota_0, AMY block 64 x 4 DMA, 3 cables
+```
+
+`/proc/asound/AMYboard/stream0` should say `Implicit Feedback Mode: Yes` for both playback alt
+settings.
+
+### Host setup: udev and WirePlumber
+
+A sound server must not hold the card, because the program opens `hw:` exclusively. Install
+the files from `tools/amyboard-usbif/linux/`:
+
+- `99-amyboard.rules`, as `/etc/udev/rules.d/70-amyboard.rules`: group `audio` plus
+  `uaccess`, ModemManager off, `PULSE_IGNORE`/`ACP_IGNORE` on the card, and the
+  `/dev/amyboard-repl` symlink.
+- `60-amyboard-no-pipewire.conf`, into `/usr/share/wireplumber/wireplumber.conf.d/` or
+  `~/.config/wireplumber/wireplumber.conf.d/`: disables the AMYboard's ALSA device in
+  WirePlumber 0.5.
+
+Without them, desktop PipeWire typically makes the AMYboard a default source or sink, and any
+recording app (a browser, a VM) then holds the PCM. libamyx's open then fails with "RtAudio
+skips devices that are busy". `fuser -v /dev/snd/pcmC<card>D0*` shows who holds it.
+
+Users need to be in the `audio` group, both for device access and for realtime scheduling
+(rtprio).
+
+MIDI through the ALSA sequencer is shareable. Rawmidi is exclusive: it fails with EBUSY while a
+sequencer client (PipeWire's MIDI bridge, a DAW) is subscribed to the board's ports.
+
+## 3. Audio
+
+**Format:** S16_LE, 44100 Hz fixed. Neither the device nor libamyx resamples or converts
+anything. Data paths:
+
+- USB OUT 1/2 go to the line out DAC, mixed with AMY.
+- USB OUT 3/4 (4-channel alt only) are routed according to `ch34` (below).
+- The line in ADC goes to USB IN 1/2.
+
+The ADC is the clock master, so the board's IN packet size (44/45 frames) is steered from its
+ring fill level (±1000 ppm). With implicit feedback the host's OUT stream follows it, so
+playback only runs while the kernel streams capture. The kernel does that by itself.
+
+**Host settings (measured good):** RtAudio `LINUX_ALSA` on `hw:CARD=AMYboard,DEV=0`:
+
+- **one output-only and one input-only stream**, never RtAudio's linked duplex stream, which
+  silently starves playback;
+- 128 frames × 2 periods; 64 × 2 is also clean;
+- `RTAUDIO_SCHEDULE_REALTIME` at priority about 70;
+- the stream refused unless it opened at exactly 44100 Hz.
+
+`amyx::Audio` does all of this. Detect xruns from
+`/proc/asound/<card>/pcm0{p,c}/sub0/status` (`avail_max` above the buffer size, or a negative
+delay). RtAudio's own status flags never report them. On the desktop, split streams were clean
+at 64–384 frames × 2/3 periods; a 1 h soak at 128 × 2 had 0 xruns.
+
+**Latency:** the board's playback path is about **10.4 ms** from USB packet arrival to line out.
+That's AMY at 64 × 4 plus the OUT prefill of 224 frames. Add the host buffer (128 × 2 = 5.8 ms)
+and about 1 ms of USB time. `amyx-test loopback` measures the app-to-app round trip through a
+line-out → line-in cable. `--digital` takes the codecs out of the path.
+
+| AMY block × I2S DMA | board playback | notes |
+|---|---|---|
+| 256 × 6 (stock AMY) | 40.4 ms | |
+| 128 × 3 | 12.9 ms | more synth headroom |
+| **64 × 4** | **≈ 10.4 ms** (8.9 ms before the 4-ch prefill) | expander default |
+
+**Board audio settings** (SysEx `A`, `amyx-test audio set k=v`, `amyx::Control::audio_set`,
+or `tulip.usb_audio(...)` on the REPL):
+
+| key | values | meaning |
+|---|---|---|
+| `mix` | `usb+amy` (default), `usb_only`, `amy_only` | what the DAC plays |
+| `ch34` | `amy` (default), `dry`, `off` | USB OUT 3/4: into AMY as the `AUDIO_EXT0/1` oscillators, or straight to the DAC (summed with 1/2), or dropped |
+| `source` | `adc` (default), `loopback`, `sine` | USB IN: line in, OUT 1/2 digitally (test), or a 440 Hz −12 dBFS test sine |
+| `prefill` | frames (224) | OUT ring prefill at stream start |
+| `in_target` | frames (160) | IN ring fill the clock steering aims for |
+
+The settings are RAM only: they reset at reboot.
+
+### Channels 3/4 through AMY (FX send)
+
+Open the PCM with 4 channels (`AudioOptions::out_channels = 4`). With `ch34=amy`, OUT 3/4
+arrive in AMY as the oscillators `wave=AUDIO_EXT0` / `AUDIO_EXT1`. From there AMY's filters,
+envelopes, chorus, reverb and echo can process them, and the result is mixed into the line
+out. Example (on the board, `tools/amyboard-usbif/examples/ch34_fx.py`):
+
+```python
+import amy, tulip
+tulip.usb_audio(ch34='amy')
+for osc, wave, pan in ((100, amy.AUDIO_EXT0, 0), (101, amy.AUDIO_EXT1, 1)):
+    amy.send(osc=osc, wave=wave, pan=pan, amp=1, filter_type=amy.FILTER_LPF24, filter_freq=1000, resonance=0.7)
+    amy.send(osc=osc, vel=1)
+amy.reverb(level=0.5)
+```
+
+The same AMY messages can also come from the host over the Synth port, as AMY wire messages.
+`amyx-test meter --out-channels 4 --tone --tone34 1500` plays an independent tone on 3/4. With
+a line loop and `ch34=dry`, its level shows up in the `t34` column.
+
+## 4. MIDI ports
+
+| port (cable) | host → board | board → host |
+|---|---|---|
+| **AMYboard Synth** (0) | AMY's MIDI input (all channels, AMY's wire SysEx, the editor's messages) and the **control channel** (§6) | AMY's MIDI out, control replies |
+| **AMYboard DIN** (1) | TRS MIDI out (thru, not to the synth) | TRS MIDI in |
+| **AMYboard CV** (2) | MIDI → CV out 1/2 | CV in 1/2 → MIDI |
+
+The MIDI endpoints are serviced in the USB interrupt, independent of MicroPython. Measured
+round trips: TRS loop 1.7 ms, CV port echo 0.12 ms, AMY 0.8 ms; SysEx of 4000 B arrives
+byte-exact. Two settings exist only on the REPL: `tulip.usb_midi(din_to_synth=False,
+amy_to_din=False)`, i.e. DIN in also plays AMY, and AMY's MIDI out also goes to the TRS jack.
+Both are off in expander mode.
+
+## 5. CV: MIDI ↔ CV
+
+The CV engine maps cable-2 MIDI to the two CV outs (GP8413, ±10 V) and the two CV ins (ADS1015,
+−10 … +6.3 V) to cable-2 MIDI. The config is a text string set over SysEx `C S` (`amyx-test cv
+set`, `amyx::Control::cv_set`) or `amyboard.cv_midi(...)`. Entries are separated by `;`:
+
+```
+oN=<source>[,key=val...]   N = 0 (CV out 1) / 1 (CV out 2)
+   source: off | pitch | gate | velocity | cc | pitchbend | aftertouch | clock
+   ch=0..16 (0 = omni)  prio=last|low|high  ref=<note at 0 V> (60)  bend=<semitones> (2)
+   v=<gate/clock volts> (5)  retrig=0|1  cc=<n>  cc14=0|1  lo= hi= (cc range, 0..10 V)
+   div=<clock ticks per pulse, 24 PPQN> (6)  pw=<pulse ms> (5)
+iN=<mode>[,key=val...]     N = 0 (CV in 1) / 1 (CV in 2)
+   mode: off | cc | pitchbend | note | gate
+   ch=1..16  cc=<n> (74/75)  cc14=0|1  lo= hi= (volts mapped to 0..max, -5..5)
+   ref=<note at 0 V>  gatein=0|1|2  thr=<V> (1)  hyst=<V> (0.2)  note=<gate note> (60)  rate=<msgs/s> (200)
+```
+
+- Defaults: CV out 1 = `pitch` (1 V/oct, note 60 = 0 V, last-note priority, ±2 semitones
+  bend), CV out 2 = `gate` (5 V), MIDI channel 1; CV ins off. Example:
+  `amyx-test cv set "o0=pitch,ch=1" "o1=gate,ch=1" "i0=cc,cc=74" "i1=gate,note=36,thr=1"`.
+- `cv save` (SysEx `C W`) stores the config and the calibration in NVS. It's refused while USB
+  audio streams, because a flash write would stall the USB interrupt.
+- CV in messages are sent on change, with a deadband and a rate limit (`rate`). The ADC is
+  polled every 2 ms.
+- `amyx-test cv read` and `monitor` decode them back to volts.
+
+### Calibrating CV out (1 V/oct)
+
+The GP8413 has a gain and offset error per channel. A 2-point calibration with a meter gives
+**1.000 V ± 2.5 mV per octave (±3 cents)**. The board's own ADC readback is only good for
+about ±10 cents. Calibrate after 10 minutes of warm-up, with nothing connected but the meter:
+
+1. `amyx-test cv ref 0 -5` (REPL: `amyboard.cv_cal_ref(0, -5.0)`): CV out 1 outputs nominal
+   −5 V, uncalibrated. Note the meter reading `m_lo`, for example −4.9871.
+2. `amyx-test cv ref 0 5`: note `m_hi`, for example 5.0213.
+3. `amyx-test cv calibrate 0 -4.9871 5.0213 --save` (REPL: `amyboard.cv_calibrate(0, -4.9871,
+   5.0213, save=True)`). Stop USB audio first, or the save is refused.
+
+   `amyx-test cv calibrate 0 --save` walks through steps 1–3 interactively.
+4. Repeat for channel 1. Check: notes 48, 60, 72 and 84 should read −1.000, 0.000, +1.000 and
+   +2.000 V (±2.5 mV) on the meter.
+
+## 6. SysEx control reference
+
+The control channel is on cable 0 (AMYboard Synth). Requests and replies are 7-bit ASCII
+between a fixed prefix and F7:
+
+```
+request:  F0 00 03 45 7A 58 <cmd> [ascii args] F7        (7A 58 = 'z' 'X')
+reply:    F0 00 03 45 7A 58 <cmd> <ascii text> F7         ('?' + "unknown command" if unknown)
+```
+
+Replies carry no request id. Keep one request in flight per board (libamyx's `Control` does).
+AMY's own SysEx (`zB`, `zI`, the editor) is unaffected.
+
+| cmd | args | reply |
+|---|---|---|
+| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3` |
+| `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx` |
+| `A` | `[k=v;...]` (§3) | current settings: `mix=..;ch34=..;source=..;prefill=..;in_target=..;alt_out=..;alt_in=..` or `error: bad 'k=v'` |
+| `C` `G` | | the CV config text |
+| `C` `S` | `<config text>` | `ok` / `error: ...` |
+| `C` `W` | | `saved` / `refused: USB audio is streaming` |
+| `C` `K` | `<ch>,<m_lo>,<m_hi>` | `ok gain=.. offset=..` (2-point calibration from the meter readings at nominal −5/+5 V; RAM until `C W`) |
+| `C` `R` | `<ch>,<volts>` | `ok` (output a nominal, uncalibrated voltage) |
+| `C` `T` | | `rx=;tx=;dac=;dac_err=;coalesced=;render=;conflicts=;limited=;writer_max_us=` |
+| `R` | | `reboot`, then a plain restart about 100 ms later |
+| `B` `0` | | `rom bootloader`: restart into the ESP32-S3 ROM's USB download mode (for esptool) |
+| `B` `1` | | `booting ota_1 (...)`: boot the other OTA slot (the stock firmware), or `error: no valid app in the other OTA slot` |
+
+Example with alsa-utils: `amidi -p hw:AMYboard,0,0 -S 'F0 00 03 45 7A 58 49 F7' -d -t 1`.
+
+## 7. Host software: libamyx and amyx-test
+
+`tools/amyboard-usbif/` builds with CMake. It needs rtaudio ≥ 6.0.1 (ALSA API), rtmidi ≥ 6.0
+(ALSA API), alsa-lib, and optionally sdl3 for amyx-test's comparison backend. It installs:
+
+- `libamyx` (C++17; CMake package `amyx`, target `amyx::amyx`; pkg-config `amyx`);
+- `amyx-test`;
+- the examples.
+
+```cpp
+#include <amyx/amyx.hpp>
+auto board = amyx::find_board();                  // or find_board("<serial>")
+amyx::MidiPort synth, cv;
+synth.open(*board, amyx::Role::Synth);            // ALSA sequencer, rawmidi fallback
+cv.open(*board, amyx::Role::Cv);
+amyx::Control ctl(synth);                         // SysEx control client
+ctl.audio_set("ch34=amy");
+amyx::Audio audio;
+amyx::AudioOptions opt; opt.out_channels = 4;     // 128 x 2, split streams, SCHED_RR 70
+audio.open(*board, opt, [](int16_t *out, unsigned frames, unsigned ch) { /* fill */ },
+                        [](const int16_t *in, unsigned frames, unsigned ch) { /* read */ });
+audio.start();
+cv.note_on(1, 72, 100);                           // CV out 1 = +1 V, CV out 2 = gate
+```
+
+`examples/amyx_play.cpp` is a complete template. amyx-test commands: `list`, `info`, `stats`,
+`audio`, `cv`, `reboot`, `meter`, `loopback`, `monitor`, `midi-mon`, `midi-send`, `selftest`.
+See its README.
+
+After `reboot`, the board re-enumerates in about 3 s, and the card index or sequencer client
+can change. Close the ports, call `amyx::wait_for_board(serial, timeout)`, then open again.
+
+## 8. Limits
+
+- **Linux only.** Windows' class driver doesn't support implicit feedback; macOS is untested
+  and not a target.
+- **S16 only, 44.1 kHz only.** S32 doesn't fit the USB FIFO RAM next to CDC and MIDI. There's
+  no 48 kHz; a PipeWire graph at 48 kHz resamples the board.
+- **Implicit feedback:** playback runs only while capture streams. The kernel handles that.
+  The input stream can't be disabled on the device side.
+- **One audio client.** `hw:` is exclusive. A JACK/PipeWire route works (RtAudio `UNIX_JACK`
+  through pipewire-jack), but only with the graph at 44.1 kHz, and with about 24 ms latency.
+- Board settings (`A`) and the MIDI switches are not persistent; only the CV config and
+  calibration are (`C W`).
+- The development firmware keeps MicroPython and the REPL. A native firmware without
+  MicroPython is planned (plan §3.6). The SysEx interface is what stays.
+
+## 9. Recovery
+
+- **Back to the stock firmware:** `amyx-test reboot other` (SysEx `B1`) boots the other OTA
+  slot. In the stock firmware, `amyboard.upgrade()` or the web flasher reinstall as usual.
+- **ROM bootloader without buttons:** `amyx-test reboot bootloader` (SysEx `B0`). The board
+  enumerates as the ESP32-S3 USB download device. Flash with
+  `esptool --chip esp32s3 write-flash ...` (or `idf.py flash`), then power-cycle, or use
+  `esptool ... --after hard-reset`.
+- **Wedged board:** use the UART0 debug header with a USB-UART adapter and esptool ≥ 5
+  (`--before default-reset --after hard-reset`). Hold BOOT while resetting if the adapter has
+  no DTR/RTS reset. Opening a DTR/RTS-wired adapter resets the board.
+- Full re-flash of the stock image: see [firmware.md](firmware.md), option 3.

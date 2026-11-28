@@ -1,30 +1,23 @@
-# amyx-test - AMYboard USB expander host test tool
-# backends: SDL3 (C) and RtAudio/RtMidi (C++); MIDI: alsa rawmidi or RtMidi
-CC      ?= cc
-CXX     ?= c++
-PKGS    := sdl3 alsa rtaudio rtmidi
-CFLAGS  ?= -O2
-CXXFLAGS ?= -O2
-CFLAGS  += -Wall -Wextra -std=gnu11 $(shell pkg-config --cflags $(PKGS))
-CXXFLAGS += -Wall -Wextra -std=c++17 $(shell pkg-config --cflags $(PKGS))
-LDLIBS  += $(shell pkg-config --libs $(PKGS)) -lm -lpthread
+# Convenience wrapper: the build is CMake (CMakeLists.txt). `make` configures build/ and builds
+# libamyx, amyx-test and the examples; `make install PREFIX=...`; `make clean`.
+PREFIX ?= /usr/local
+BUILD  ?= build
+CMAKE_FLAGS ?=
 
-OBJS := amyx_test.o amyx_audio.o amyx_midi.o amyx_card.o amyx_rtaudio.o amyx_rtmidi.o
-HDRS := amyx_audio.h amyx_midi.h amyx_card.h amyx_rtaudio.h amyx_rtmidi.h
+all: $(BUILD)/CMakeCache.txt
+	cmake --build $(BUILD) -j
+	ln -sf $(BUILD)/amyx-test amyx-test
 
-all: amyx-test
+$(BUILD)/CMakeCache.txt:
+	cmake -B $(BUILD) -DCMAKE_INSTALL_PREFIX=$(PREFIX) $(CMAKE_FLAGS)
 
-# link with the C++ driver (libstdc++ for RtAudio/RtMidi)
-amyx-test: $(OBJS)
-	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+install: all
+	cmake --install $(BUILD)
 
-%.o: %.c $(HDRS)
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-%.o: %.cpp $(HDRS)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+test: all
+	cd $(BUILD) && ctest --output-on-failure
 
 clean:
-	rm -f amyx-test $(OBJS)
+	rm -rf $(BUILD) amyx-test
 
-.PHONY: all clean
+.PHONY: all install test clean

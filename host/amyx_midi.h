@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 enum { AMYX_MIDI_IN = 1, AMYX_MIDI_OUT = 2 };
 
 typedef struct {
@@ -40,5 +44,9 @@ long amyx_midi_send(amyx_midi *m, const uint8_t *data, size_t len, int timeout_m
 long amyx_midi_poll(amyx_midi *m, int timeout_ms, amyx_midi_rx_cb cb, void *user);
 
 void amyx_midi_close(amyx_midi *m);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

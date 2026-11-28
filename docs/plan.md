@@ -694,7 +694,16 @@ without a display (no video subsystem).
 - `cv_read_task` runs every 2 ms in expander mode. 2-point calibration in NVS, saved only on explicit request (refused while streaming). Config via a text string, from Python or SysEx `zX C`. `amy_to_din` defaults off in expander mode.
 - Results: 5-octave linearity 4.3 mV rms (ADS1015 readback only verifies about ±10 cents); gate RTT 2.1 ms avg, 0/400 lost; 10-min all-at-once soak with 0 errors.
 - **User to do:** the meter procedure for ±3 cents (`cv_cal_ref`/`cv_calibrate`). |
-| **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
+| **4. Host tooling** ✅ (2026-11-28) | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup **Done:**
+- `libamyx` (C++17, CMake package + pkg-config): discovery by role/serial; `Audio` (RtAudio split, hw:, exactly 44.1k S16, 2/4 ch, checked RT, /proc xruns); `MidiPort` (seq, rawmidi fallback); `Control` (typed SysEx client).
+- `amyx-test` is now a thin client: info/stats/audio/cv/reboot/meter (independent ch 3/4)/loopback/monitor. `examples/amyx_play.cpp` is the C++ app template. `docs/amyboard/usb_interface.md`. nura-builds APKBUILD with -dev/-doc, armv7 VM build + ctest passing.
+- Results: 10-min 4-ch meter clean; app round trip 23.3 ms (128×2) / 20.3 ms (64×2); reboot + reconnect 2.8 s.
+- **Open:**
+  - The firmware's USB serial changes between builds (…eccb3f / …eccc3f / …eccd3f), which breaks find-by-serial and probably WirePlumber's per-device settings. Derive it from the MAC only.
+  - SysEx replies have no request id (one Control client per board).
+  - din_to_synth/amy_to_din aren't settable via SysEx.
+  - IN alt stays 1 while OUT is alt 2 (harmless).
+  - The APKBUILD `_commit` is a placeholder until a push. |
 | **4b. Native firmware** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
