@@ -4,9 +4,10 @@
 // Shared between the descriptor (mp_usbd_descriptor.c), the class callbacks
 // (usb_audio.c) and the Python binding (tulip.usb_audio_stats() in modtulip.c).
 //
-// Phase 0 (see usb-expander-plan.md): S16_LE, 2 channels, 44100 Hz fixed,
-// implicit feedback. Audio is dummy: a 440 Hz sine goes to the host on the
-// capture (IN) stream, and whatever the host plays (OUT) is discarded.
+// S16_LE, 2 channels, 44100 Hz fixed, implicit feedback (see usb-expander-plan.md).
+// Phase 1 audio path: USB OUT -> ring -> mixed into AMY's I2S output (PCM5101A);
+// PCM9211 I2S input -> ring -> USB IN. The I2S clock is the master; the IN
+// packet size is steered from the IN ring level, and the host mirrors it on OUT.
 
 #ifndef AMYBOARD_USB_AUDIO_H
 #define AMYBOARD_USB_AUDIO_H
@@ -53,7 +54,7 @@ typedef struct {
     uint32_t set_itf_count;     // SET_INTERFACE requests on the AS interfaces
     uint32_t req_rejected;      // class requests we stalled
     uint32_t last_set_freq;     // last SET CUR sampling frequency (0 = never)
-    // OUT (host -> device, playback)
+    // OUT (host -> device, playback) USB side
     uint32_t out_packets;       // packets received
     uint32_t out_bytes;
     uint32_t out_frames;        // out_bytes / 4
@@ -61,9 +62,20 @@ typedef struct {
     uint16_t out_pkt_min;       // smallest / largest packet since last reset (bytes)
     uint16_t out_pkt_max;
     uint32_t out_usb_frames_missed; // USB frames without a received packet, while streaming
-    uint32_t out_incomplete;    // OUT packets after which GINTSTS.incompISOOUT was latched
-                                // (>= 1 incomplete iso OUT frame since the previous one), while streaming
+    uint32_t out_incomplete;    // OUT packets after which GINTSTS.incompISOOUT was latched, while streaming
     uint32_t out_task_packets;  // packets that went through tud_task (before ISR hand-over)
+    // OUT ring (ISR producer -> I2S write consumer), frames
+    uint32_t out_ring_fill;     // fill at the last consumer pop (before popping)
+    uint32_t out_ring_min;      // min / max of that while playing since reset
+    uint32_t out_ring_max;
+    uint32_t out_underruns;     // pops that found less than a block (silence inserted, re-prefill)
+    uint32_t out_silence_frames;// frames of silence inserted by underruns
+    uint32_t out_overruns;      // packets dropped because the ring was full
+    uint32_t out_dropped_frames;
+    uint32_t out_trim_frames;
+    uint32_t out_rearm_late;    // OUT completions handled after the next SOF (EP retargeted to the current frame)   // frames dropped at playout start to land exactly on the prefill
+    uint32_t out_played_frames; // frames taken from the ring by the consumer
+    uint32_t out_starts;        // prefill -> playing transitions
     // IN (device -> host, capture; implicit feedback for OUT)
     uint32_t in_packets;        // packets queued
     uint32_t in_frames;         // audio frames queued
@@ -71,6 +83,24 @@ typedef struct {
     uint32_t in_fifo_leftover;  // FIFO wasn't empty when a new packet was queued
     uint32_t in_usb_frames_missed;  // USB frames without a packet sent, while streaming
     uint32_t in_incomplete;     // IN packets after which GINTSTS.IISOIXFR was latched, while streaming
+    // IN ring (I2S read producer -> ISR consumer), frames
+    uint32_t in_ring_fill;      // fill after the last IN packet
+    uint32_t in_ring_min;       // min / max of that while running since reset
+    uint32_t in_ring_max;
+    uint32_t in_ring_avg;       // smoothed fill (IIR, ~1 s), what the steering uses
+    uint32_t in_underruns;      // IN packets that found less than n frames (zero-padded, re-prefill)
+    uint32_t in_overruns;       // producer blocks dropped (ring full) while streaming
+    uint32_t in_silence_frames; // frames sent as silence (prefill + underrun padding)
+    uint32_t in_starts;
+    uint32_t in_trim_frames;    // frames dropped at IN start to land exactly on in_target
+    uint32_t in_rearm_late;     // IN completions handled after the next SOF (EP retargeted)
+    int32_t in_corr_ppm;        // current IN packet-rate correction, ppm (+ = more frames)
+    int32_t in_corr_min;        // min / max while running since reset
+    int32_t in_corr_max;
+    uint32_t in_n44, in_n45;    // packets of 44 / 45 frames (other sizes counted in neither)
+    // I2S side
+    uint32_t i2s_blocks_out;    // blocks written to the DAC by AMY's fill task
+    uint32_t i2s_blocks_in;     // blocks read from the ADC
 } usb_audio_stats_t;
 
 typedef struct {
@@ -83,6 +113,22 @@ typedef struct {
 } usb_audio_trace_t;
 
 void usb_audio_get_stats(usb_audio_stats_t *out);
+
+// Runtime configuration (tulip.usb_audio()).
+#define AMYX_MIX_USB_AMY  0     // DAC = sat(AMY + USB)  (default)
+#define AMYX_MIX_USB_ONLY 1     // DAC = USB
+#define AMYX_MIX_AMY_ONLY 2     // DAC = AMY (USB OUT still consumed, discarded)
+#define AMYX_SRC_ADC      0     // USB IN = PCM9211 input, raw (default)
+#define AMYX_SRC_LOOPBACK 1     // USB IN = USB OUT, via the rings, clocked by I2S (no codecs)
+#define AMYX_SRC_SINE     2     // USB IN = 440 Hz -12 dBFS test sine, clocked by I2S
+typedef struct {
+    uint8_t mix;
+    uint8_t in_source;
+    uint16_t out_prefill;       // frames in the OUT ring before playout starts
+    uint16_t in_target;         // IN ring average fill the steering aims for (frames)
+} usb_audio_config_t;
+void usb_audio_get_config(usb_audio_config_t *cfg);
+void usb_audio_set_config(const usb_audio_config_t *cfg);  // values are clamped
 // Copies up to max trace entries (oldest first); returns the number copied.
 uint32_t usb_audio_get_trace(usb_audio_trace_t *out, uint32_t max);
 void usb_audio_reset_stats(void);

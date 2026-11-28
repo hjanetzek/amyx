@@ -1,31 +1,44 @@
-// usb_audio.c -- AMYboard USB expander mode: UAC2 class callbacks + ISR-level
-// iso streaming (Phase 0).
+// usb_audio.c -- AMYboard USB expander mode: UAC2 class callbacks, ISR-level
+// iso streaming and the audio path to/from AMY's I2S (Phase 1).
 //
-// Built only with -DAMYBOARD_EXPANDER=1. Dummy audio:
-//   - capture (IN, EP 0x83): a phase-continuous 440 Hz sine at about -12 dBFS
-//     on both channels, S16_LE stereo, 44 or 45 frames per 1 ms USB frame
-//     from a 44.1 frames/ms accumulator;
-//   - playback (OUT, EP 0x03): received and discarded, with counters.
-// The IN endpoint doubles as implicit feedback for the OUT stream, so the
-// host paces playback from the number of frames we send per packet.
+// Built only with -DAMYBOARD_EXPANDER=1.
 //
-// Timing. DWC2 (slave mode) holds one armed transfer per iso EP, and the dcd
-// arms it for the frame after the one it is armed in. TinyUSB's audio class
-// re-arms from tud_task(), which MicroPython runs from its scheduler (the
-// lowest-priority task on core 1), and every time that latency crossed a SOF
-// a frame was lost (13-24% of IN frames, ~25% of OUT packets; the host also
-// mirrors missing IN packets as missing OUT packets). So once a stream is
-// running, its EP completions are taken in the USB ISR instead
-// (amyx_iso_xfer_isr(), called by the patched usb_dcd_dwc2.c) and the next
-// packet is armed right there, in the same frame. TinyUSB's audio class still
-// owns everything else: descriptors, SET_INTERFACE, EP activation, the first
-// packet of each stream, and the stream stop (after which the hook declines
-// and completions go back to the class, which then stops re-arming).
+// Data flow (S16_LE stereo, 44.1 kHz):
 //
-// Context: the tud_audio_*_cb callbacks run from tud_task (MicroPython task);
-// amyx_iso_xfer_isr() runs in the USB interrupt on core 1 -- integer only, no
-// FPU. Shared counters are 32-bit (atomic loads/stores); the stats reset and
-// snapshot mask interrupts briefly.
+//   USB OUT (EP 0x03) --ISR--> out_ring --AMY fill task, I2S write--> mix --> PCM5101A
+//   PCM9211 --AMY fill task, I2S read--> in_ring --ISR--> USB IN (EP 0x83)
+//
+// Hook points (no amy change): the expander build links with
+// -Wl,--wrap=i2s_channel_read/-Wl,--wrap=i2s_channel_write. On AMYboard the only
+// I2S user is AMY's fill task (amy/src/i2s.c, esp_fill_audio_buffer_task):
+// every AMY block it reads one block of raw ADC samples (32-bit slots) and,
+// after rendering, writes one block of 32-bit DAC samples (AMY's int16 << 16).
+// The wrappers see exactly those blocks:
+//   - read: after the real read, the raw ADC block (before any AMY
+//     processing) is converted to S16 and pushed into in_ring;
+//   - write: AMY_BLOCK_SIZE frames are popped from out_ring and mixed into a
+//     copy of AMY's block (saturating, gain 1.0) before the real write.
+// So the PCM9211 I2S clock (the ESP32 is I2S slave on AMYboard) is the master
+// for both rings.
+//
+// Clock: the USB side can't be slaved to I2S directly, so the IN packet size
+// (44 or 45 frames) is steered from in_ring's smoothed fill level: a bounded
+// (+-1000 ppm) proportional correction on the nominal 44.1 frames/ms. Only
+// packet sizes change, never the sample stream, so there's nothing audible.
+// Under implicit feedback the host sends OUT packets with the sizes of the IN
+// packets it received, so out_ring receives what I2S consumes and stays level.
+//
+// USB timing: DWC2 holds one armed transfer per iso EP and arms it for the next
+// frame, so iso completions are taken in the USB ISR (amyx_iso_xfer_isr(),
+// called by the patched usb_dcd_dwc2.c) and re-armed there, in the same frame.
+// TinyUSB's audio class owns control, SET_INTERFACE, EP activation, the first
+// packet of each stream and the stream stop.
+//
+// Contexts: tud_audio_*_cb run from tud_task (MicroPython task, core 1);
+// amyx_iso_xfer_isr() in the USB interrupt (core 1, integer only, no FPU);
+// the I2S wrappers in AMY's fill task (core 1, AMY_FILL_BUFFER_TASK_COREID).
+// Each ring has exactly one producer and one consumer; indices are free-running
+// 32-bit counters published with release/acquire atomics.
 
 #include "py/mpconfig.h"
 
@@ -34,9 +47,17 @@
 #include <math.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
+#include "driver/i2s_std.h"
 #include "tusb.h"
 #include "device/dcd.h"
+#include "amy.h"
 #include "usb_audio.h"
+
+_Static_assert(AMY_NCHANS == AMYX_N_CHANNELS, "AMY must be stereo");
+_Static_assert(AMY_SAMPLE_RATE == AMYX_SAMPLE_RATE, "AMY must run at 44.1 kHz");
+
+#define BLOCK_FRAMES      AMY_BLOCK_SIZE
+#define I2S_BLOCK_BYTES   (BLOCK_FRAMES * AMY_NCHANS * sizeof(int32_t))
 
 //--------------------------------------------------------------------+
 // DWC2 registers we read directly. Base as in tinyusb
@@ -58,18 +79,79 @@ static inline uint32_t usb_frame_number(void) {
     return (DWC2_DSTS >> 8) & 0x7FF;
 }
 
-// Frames from b to a.
 static inline uint32_t frame_delta(uint32_t a, uint32_t b) {
     return (a - b) & 0x7FF;
 }
 
-static usb_audio_stats_t stats = { .out_pkt_min = 0xFFFF };
+static usb_audio_stats_t stats = { .out_pkt_min = 0xFFFF, .out_ring_min = 0xFFFFFFFF, .in_ring_min = 0xFFFFFFFF };
+
+static usb_audio_config_t cfg = {
+    .mix = AMYX_MIX_USB_AMY,
+    .in_source = AMYX_SRC_ADC,
+    .out_prefill = BLOCK_FRAMES + BLOCK_FRAMES / 2,
+    .in_target = BLOCK_FRAMES + BLOCK_FRAMES / 4,
+};
+
+//--------------------------------------------------------------------+
+// SPSC frame rings (one frame = L | R << 16, i.e. the S16_LE byte order)
+//--------------------------------------------------------------------+
+#define OUT_RING_N 2048u   // 46 ms
+#define IN_RING_N  2048u
+
+typedef struct {
+    uint32_t head;   // written by the producer only
+    uint32_t tail;   // written by the consumer only
+} ring_idx_t;
+
+static uint32_t out_ring[OUT_RING_N];
+static uint32_t in_ring[IN_RING_N];
+static ring_idx_t out_ri, in_ri;
+
+static inline uint32_t ring_fill(ring_idx_t *r) {
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    return h - t;
+}
+
+// Producer side.
+static inline void ring_write(uint32_t *buf, uint32_t size, ring_idx_t *r, const void *src, uint32_t n) {
+    uint32_t h = r->head;
+    uint32_t i = h & (size - 1);
+    uint32_t first = size - i < n ? size - i : n;
+    memcpy(&buf[i], src, first * 4);
+    if (n > first) {
+        memcpy(&buf[0], (const uint8_t *)src + first * 4, (n - first) * 4);
+    }
+    __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+}
+
+// Consumer side.
+static inline void ring_read(uint32_t *buf, uint32_t size, ring_idx_t *r, void *dst, uint32_t n) {
+    uint32_t t = r->tail;
+    uint32_t i = t & (size - 1);
+    uint32_t first = size - i < n ? size - i : n;
+    memcpy(dst, &buf[i], first * 4);
+    if (n > first) {
+        memcpy((uint8_t *)dst + first * 4, &buf[0], (n - first) * 4);
+    }
+    __atomic_store_n(&r->tail, t + n, __ATOMIC_RELEASE);
+}
+
+static inline void ring_drop_all(ring_idx_t *r) {   // consumer side
+    __atomic_store_n(&r->tail, __atomic_load_n(&r->head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+//--------------------------------------------------------------------+
+// Stream state shared between the contexts
+//--------------------------------------------------------------------+
 
 // Streams handed over to the ISR. Set from the task callbacks once TinyUSB has
 // activated the EP, cleared when the host closes the stream.
 static volatile bool in_isr_active;
 static volatile bool out_isr_active;
-static int32_t in_last_fn = -1;   // USB frame of the previous IN/OUT completion (ISR)
+static volatile uint32_t out_gen;   // bumped on every OUT stream start (consumer resyncs)
+static volatile uint32_t in_gen;    // bumped on every IN stream start (ISR resyncs)
+static int32_t in_last_fn = -1;     // USB frame of the previous IN/OUT completion (ISR)
 static int32_t out_last_fn = -1;
 
 //--------------------------------------------------------------------+
@@ -107,62 +189,24 @@ uint32_t usb_audio_get_trace(usb_audio_trace_t *out, uint32_t max) {
 }
 
 //--------------------------------------------------------------------+
-// Sine generator, integer only (runs in the ISR).
-//--------------------------------------------------------------------+
-#define SINE_TAB_BITS  10
-#define SINE_TAB_N     (1u << SINE_TAB_BITS)
-#define SINE_AMPLITUDE 8231.0f            // 32767 * 10^(-12/20)
-// 440 Hz: round(440 * 2^32 / 44100); frequency error < 1e-5 Hz.
-#define SINE_PHASE_INC 42852282u
-
-static int16_t sine_tab[SINE_TAB_N + 1];
-static bool sine_tab_ready;
-static uint32_t in_phase;          // 32-bit phase accumulator
-static uint32_t in_accum;          // frame accumulator, in 1/1000 frames
-
-static void sine_tab_init(void) {  // task context (uses the FPU)
-    if (sine_tab_ready) {
-        return;
-    }
-    for (uint32_t i = 0; i <= SINE_TAB_N; i++) {
-        sine_tab[i] = (int16_t)lrintf(SINE_AMPLITUDE * sinf(2.0f * (float)M_PI * (float)i / (float)SINE_TAB_N));
-    }
-    sine_tab_ready = true;
-}
-
-// Fills buf with the next 44 or 45 stereo frames; returns the frame count.
-static uint32_t gen_packet(int16_t *buf) {
-    in_accum += AMYX_SAMPLE_RATE;        // frames * 1000 per ms
-    uint32_t n = in_accum / 1000;        // 44 or 45
-    in_accum -= n * 1000;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = in_phase >> (32 - SINE_TAB_BITS);
-        int32_t frac = (int32_t)((in_phase >> (32 - SINE_TAB_BITS - 15)) & 0x7FFF);
-        int32_t a = sine_tab[idx], b = sine_tab[idx + 1];
-        int16_t s = (int16_t)(a + (((b - a) * frac) >> 15));
-        buf[2 * i] = s;
-        buf[2 * i + 1] = s;
-        in_phase += SINE_PHASE_INC;
-    }
-    return n;
-}
-
-static int16_t in_isr_buf[2][AMYX_EP_SIZE / 2];
-static uint8_t in_isr_buf_idx;
-static uint8_t out_isr_buf[AMYX_EP_SIZE];
-static uint8_t out_task_buf[AMYX_EP_SIZE];
-
-//--------------------------------------------------------------------+
-// Stats
+// Stats / config
 //--------------------------------------------------------------------+
 
 void usb_audio_reset_stats(void) {
     uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();
-    uint8_t alt_out = stats.alt_out, alt_in = stats.alt_in;
+    usb_audio_stats_t keep = stats;
     memset(&stats, 0, sizeof(stats));
-    stats.alt_out = alt_out;
-    stats.alt_in = alt_in;
+    stats.alt_out = keep.alt_out;
+    stats.alt_in = keep.alt_in;
+    stats.out_ring_fill = keep.out_ring_fill;
+    stats.in_ring_fill = keep.in_ring_fill;
+    stats.in_ring_avg = keep.in_ring_avg;
+    stats.in_corr_ppm = keep.in_corr_ppm;
+    stats.in_corr_min = keep.in_corr_ppm;
+    stats.in_corr_max = keep.in_corr_ppm;
     stats.out_pkt_min = 0xFFFF;
+    stats.out_ring_min = 0xFFFFFFFF;
+    stats.in_ring_min = 0xFFFFFFFF;
     in_last_fn = -1;
     out_last_fn = -1;
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
@@ -174,6 +218,47 @@ void usb_audio_get_stats(usb_audio_stats_t *out) {
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
     if (out->out_pkt_min == 0xFFFF) {
         out->out_pkt_min = 0;
+    }
+    if (out->out_ring_min == 0xFFFFFFFF) {
+        out->out_ring_min = 0;
+    }
+    if (out->in_ring_min == 0xFFFFFFFF) {
+        out->in_ring_min = 0;
+    }
+}
+
+void usb_audio_get_config(usb_audio_config_t *c) {
+    *c = cfg;
+}
+
+void usb_audio_set_config(const usb_audio_config_t *c) {
+    usb_audio_config_t n = *c;
+    if (n.mix > AMYX_MIX_AMY_ONLY) {
+        n.mix = AMYX_MIX_USB_AMY;
+    }
+    if (n.in_source > AMYX_SRC_SINE) {
+        n.in_source = AMYX_SRC_ADC;
+    }
+    // A pop takes a whole block, so playout needs at least a block buffered;
+    // leave room for a block of jitter on top of the prefill.
+    if (n.out_prefill < BLOCK_FRAMES) {
+        n.out_prefill = BLOCK_FRAMES;
+    }
+    if (n.out_prefill > OUT_RING_N - 2 * BLOCK_FRAMES) {
+        n.out_prefill = OUT_RING_N - 2 * BLOCK_FRAMES;
+    }
+    // The IN ring gets a block at a time and gives ~44 frames/ms, so its average
+    // sits half a block above its minimum.
+    if (n.in_target < BLOCK_FRAMES / 2 + 64) {
+        n.in_target = BLOCK_FRAMES / 2 + 64;
+    }
+    if (n.in_target > IN_RING_N - 2 * BLOCK_FRAMES) {
+        n.in_target = IN_RING_N - 2 * BLOCK_FRAMES;
+    }
+    bool src_changed = n.in_source != cfg.in_source;
+    cfg = n;
+    if (src_changed) {
+        out_gen++;   // loopback moves the OUT consumer; restart its prefill
     }
 }
 
@@ -193,8 +278,146 @@ static void count_out_packet(uint16_t len) {
 }
 
 //--------------------------------------------------------------------+
+// IN packet size steering (ISR)
+//--------------------------------------------------------------------+
+#define STEER_MAX_PPM   1000      // bound of the correction
+#define STEER_KP_Q8     (4 << 8)  // ppm per frame of average-fill error
+#define STEER_AVG_SHIFT 10        // IIR time constant ~1024 packets = ~1 s
+
+static uint32_t in_accum;         // micro-frames
+static int32_t in_avg_q8 = -1;    // smoothed in_ring fill, frames << 8; -1 = not running
+static uint32_t in_seen_gen;
+
+static uint32_t steer_next_frames(void) {
+    in_accum += 44100000u + (uint32_t)((stats.in_corr_ppm * 441) / 10);
+    uint32_t n = in_accum / 1000000u;
+    in_accum -= n * 1000000u;
+    // UAC2 at 44.1 kHz Full Speed: every packet is 44 or 45 frames (one slot
+    // around the nominal), never anything else -- the correction only moves the
+    // 45-frame ratio. With |ppm| <= 1000 the accumulator can't leave that range;
+    // this is a guard.
+    if (n < 44) {
+        n = 44;
+        in_accum = 0;
+    } else if (n > 45) {
+        n = 45;
+        in_accum = 0;
+    }
+    return n;
+}
+
+static void steer_update(uint32_t fill_after) {
+    int32_t f_q8 = (int32_t)(fill_after << 8);
+    if (in_avg_q8 < 0) {
+        in_avg_q8 = f_q8;
+    } else {
+        in_avg_q8 += (f_q8 - in_avg_q8) >> STEER_AVG_SHIFT;
+    }
+    int32_t err_q8 = in_avg_q8 - (int32_t)(cfg.in_target << 8);
+    int32_t ppm = (int32_t)(((int64_t)err_q8 * STEER_KP_Q8) >> 16);
+    if (ppm > STEER_MAX_PPM) {
+        ppm = STEER_MAX_PPM;
+    } else if (ppm < -STEER_MAX_PPM) {
+        ppm = -STEER_MAX_PPM;
+    }
+    stats.in_corr_ppm = ppm;
+    stats.in_ring_avg = (uint32_t)(in_avg_q8 >> 8);
+    if (ppm < stats.in_corr_min) {
+        stats.in_corr_min = ppm;
+    }
+    if (ppm > stats.in_corr_max) {
+        stats.in_corr_max = ppm;
+    }
+}
+
+// Fills buf with the next IN packet from in_ring; returns its frame count.
+static uint32_t in_next_packet(uint32_t *buf) {
+    if (in_seen_gen != in_gen) {
+        // New stream: start from fresh data and prefill.
+        in_seen_gen = in_gen;
+        ring_drop_all(&in_ri);
+        in_avg_q8 = -1;
+        in_accum = 0;
+        stats.in_corr_ppm = 0;   // no state carried over from the previous stream
+    }
+    uint32_t n = steer_next_frames();
+    uint32_t fill = ring_fill(&in_ri);
+    if (in_avg_q8 < 0) {
+        // Prefilling: silence of nominal size until the ring reaches the target.
+        // The ring is filled a block at a time, so this test fires right after
+        // a block was pushed, i.e. at the top of the fill sawtooth, whose
+        // average is half a block lower: start at in_target + BLOCK/2 so the
+        // average starts on target.
+        uint32_t start = cfg.in_target + BLOCK_FRAMES / 2;
+        if (fill < start) {
+            memset(buf, 0, n * 4);
+            stats.in_silence_frames += n;
+            return n;
+        }
+        // The ring grows a block at a time, so it crosses the target anywhere
+        // up to a block above it. Re-centre once, before the first real packet,
+        // by dropping whole frames: the steering then starts at zero error
+        // instead of slewing a start offset out at its rate limit.
+        if (fill > start) {
+            __atomic_store_n(&in_ri.tail, in_ri.tail + (fill - start), __ATOMIC_RELEASE);
+            stats.in_trim_frames += fill - start;
+            fill = start;
+        }
+        stats.in_starts++;
+    }
+    uint32_t got = fill < n ? fill : n;
+    ring_read(in_ring, IN_RING_N, &in_ri, buf, got);
+    if (got < n) {
+        memset(&buf[got], 0, (n - got) * 4);
+        stats.in_underruns++;
+        stats.in_silence_frames += n - got;
+        in_avg_q8 = -1;   // re-prefill
+        stats.in_ring_fill = 0;
+        return n;
+    }
+    uint32_t after = fill - n;
+    stats.in_ring_fill = after;
+    if (after < stats.in_ring_min) {
+        stats.in_ring_min = after;
+    }
+    if (after > stats.in_ring_max) {
+        stats.in_ring_max = after;
+    }
+    steer_update(after);
+    return n;
+}
+
+//--------------------------------------------------------------------+
 // ISR path (called from usb_dcd_dwc2.c on every non-EP0 XFRC)
 //--------------------------------------------------------------------+
+
+// dcd_edpt_xfer() arms an iso EP for the frame after the current one. That
+// is right when the completion is handled in the frame the packet went in.
+// But the host may put the transaction late in the frame (seen with plain
+// alsa-utils, big URBs, behind a TT hub), and then the completion interrupt
+// can land just after the next SOF: "next frame" is then one too late, that
+// frame is lost on both IN and OUT, the IN ring grows (the host also mirrors
+// the missing IN packet as a missing OUT packet) and the steering saturates.
+// Fix: the EP's EONUM after completion is the parity of the frame it just went
+// in; if we're no longer in that frame, retarget to the current one -- its
+// transaction is still to come, since we're right after its SOF.
+// Only SEVNFRM/SODDFRM are written (EPENA/EPDIS/xNAK as 0: no effect).
+#define EPCTL_SEVNFRM (1u << 28)
+#define EPCTL_SODDFRM (1u << 29)
+#define EPCTL_WRITE_MASK ~((1u << 31) | (1u << 30) | (1u << 27) | (1u << 26) | EPCTL_SEVNFRM | EPCTL_SODDFRM)
+static inline bool iso_retarget_if_late(volatile uint32_t *ctl, uint32_t sent_parity) {
+    uint32_t now = usb_frame_number() & 1;
+    if (now == sent_parity) {
+        return false;
+    }
+    *ctl = (*ctl & EPCTL_WRITE_MASK) | (now ? EPCTL_SODDFRM : EPCTL_SEVNFRM);
+    return true;
+}
+
+static uint32_t in_isr_buf[2][AMYX_EP_SIZE / 4];
+static uint8_t in_isr_buf_idx;
+static uint32_t out_isr_buf[AMYX_EP_SIZE / 4];
+static uint8_t out_task_buf[AMYX_EP_SIZE];
 
 bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uint16_t len) {
     if (ep_addr == AMYX_EP_AUDIO_OUT) {
@@ -216,11 +439,21 @@ bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uin
         out_last_fn = (int32_t)fn;
         usb_audio_trace_t *t = trace_pre(0, fn, &DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F), inc);
 
-        // Phase 0: data is discarded. Phase 1 pushes it into the DAC ring here.
-        (void)data;
         count_out_packet(len);
+        uint32_t frames = len / AMYX_BYTES_PER_FRAME;
+        if (frames) {
+            if (OUT_RING_N - ring_fill(&out_ri) < frames) {
+                stats.out_overruns++;
+                stats.out_dropped_frames += frames;
+            } else {
+                ring_write(out_ring, OUT_RING_N, &out_ri, data, frames);
+            }
+        }
 
-        dcd_edpt_xfer(rhport, AMYX_EP_AUDIO_OUT, out_isr_buf, AMYX_EP_SIZE);
+        dcd_edpt_xfer(rhport, AMYX_EP_AUDIO_OUT, (uint8_t *)out_isr_buf, AMYX_EP_SIZE);
+        if (iso_retarget_if_late(&DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F), t->eo_pre)) {
+            stats.out_rearm_late++;
+        }
         trace_post(t, &DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F));
         return true;
     }
@@ -246,17 +479,200 @@ bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uin
 
         // Alternate buffers: the TX FIFO is filled from xfer->buffer later in
         // this same interrupt (TXFE), but don't rely on it.
-        int16_t *buf = in_isr_buf[in_isr_buf_idx ^= 1];
-        uint32_t n = gen_packet(buf);
+        uint32_t *buf = in_isr_buf[in_isr_buf_idx ^= 1];
+        uint32_t n = in_next_packet(buf);
         stats.in_packets++;
         stats.in_frames += n;
+        if (n == 44) {
+            stats.in_n44++;
+        } else if (n == 45) {
+            stats.in_n45++;
+        }
 
         dcd_edpt_xfer(rhport, AMYX_EP_AUDIO_IN, (uint8_t *)buf, (uint16_t)(n * AMYX_BYTES_PER_FRAME));
+        if (iso_retarget_if_late(&DWC2_DIEPCTL(AMYX_EP_AUDIO_IN & 0x0F), t->eo_pre)) {
+            stats.in_rearm_late++;
+        }
         trace_post(t, &DWC2_DIEPCTL(AMYX_EP_AUDIO_IN & 0x0F));
         return true;
     }
 
     return false;
+}
+
+//--------------------------------------------------------------------+
+// AMY fill task side: I2S wrappers (linked with -Wl,--wrap=...)
+//--------------------------------------------------------------------+
+
+esp_err_t __real_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t size, size_t *bytes_read, uint32_t timeout_ms);
+esp_err_t __real_i2s_channel_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms);
+
+static uint32_t out_seen_gen;
+static bool out_playing;
+static uint32_t frame_buf[BLOCK_FRAMES];      // fill task scratch (one block of S16 frames)
+static int32_t mix_buf[BLOCK_FRAMES * AMY_NCHANS];
+
+// Takes up to BLOCK_FRAMES frames from out_ring into frame_buf, handling
+// prefill and underruns. Returns the frames taken; the rest is silence.
+static uint32_t out_consume_block(void) {
+    if (!out_isr_active) {
+        out_playing = false;
+        if (ring_fill(&out_ri)) {
+            ring_drop_all(&out_ri);
+        }
+        stats.out_ring_fill = 0;
+        return 0;
+    }
+    if (out_seen_gen != out_gen) {
+        out_seen_gen = out_gen;
+        ring_drop_all(&out_ri);
+        out_playing = false;
+    }
+    uint32_t fill = ring_fill(&out_ri);
+    stats.out_ring_fill = fill;
+    if (!out_playing) {
+        if (fill < cfg.out_prefill) {
+            return 0;
+        }
+        // The fill grows by about a block between two pops, so it crosses the
+        // prefill level anywhere up to a block above it. Drop the excess (from
+        // the very start of the stream / after an underrun, before anything is
+        // played) so playout always starts exactly at the prefill: that fixes
+        // the playback latency at prefill + I2S DMA, independent of the start phase.
+        uint32_t excess = fill - cfg.out_prefill;
+        if (excess) {
+            __atomic_store_n(&out_ri.tail, out_ri.tail + excess, __ATOMIC_RELEASE);
+            stats.out_trim_frames += excess;
+            fill = cfg.out_prefill;
+        }
+        out_playing = true;
+        stats.out_starts++;
+    }
+    if (fill < stats.out_ring_min) {
+        stats.out_ring_min = fill;
+    }
+    if (fill > stats.out_ring_max) {
+        stats.out_ring_max = fill;
+    }
+    uint32_t got = fill < BLOCK_FRAMES ? fill : BLOCK_FRAMES;
+    ring_read(out_ring, OUT_RING_N, &out_ri, frame_buf, got);
+    stats.out_played_frames += got;
+    if (got < BLOCK_FRAMES) {
+        stats.out_underruns++;
+        stats.out_silence_frames += BLOCK_FRAMES - got;
+        out_playing = false;   // re-prefill
+    }
+    return got;
+}
+
+static inline int16_t s32_to_s16(int32_t x) {
+    // Round to nearest, saturating (the top 16 bits of a 32-bit slot are the S16 sample).
+    int64_t r = ((int64_t)x + 0x8000) >> 16;
+    return r > 32767 ? 32767 : (int16_t)r;
+}
+
+static void in_push_block(const uint32_t *frames) {
+    if (!in_isr_active) {
+        return;   // no IN stream; the ISR drops whatever is left when one starts
+    }
+    if (IN_RING_N - ring_fill(&in_ri) < BLOCK_FRAMES) {
+        if (in_avg_q8 >= 0) {
+            stats.in_overruns++;   // only count once the ISR is draining (not during its resync)
+        }
+        return;
+    }
+    ring_write(in_ring, IN_RING_N, &in_ri, frames, BLOCK_FRAMES);
+}
+
+// Test sine for AMYX_SRC_SINE (task context): 440 Hz, -12 dBFS, phase continuous.
+#define SINE_TAB_BITS  10
+#define SINE_TAB_N     (1u << SINE_TAB_BITS)
+#define SINE_PHASE_INC 42852282u      // round(440 * 2^32 / 44100)
+static int16_t sine_tab[SINE_TAB_N + 1];
+static bool sine_tab_ready;
+static uint32_t sine_phase;
+
+static void sine_block(uint32_t *frames) {
+    if (!sine_tab_ready) {
+        for (uint32_t i = 0; i <= SINE_TAB_N; i++) {
+            sine_tab[i] = (int16_t)lrintf(8231.0f * sinf(2.0f * (float)M_PI * (float)i / (float)SINE_TAB_N));
+        }
+        sine_tab_ready = true;
+    }
+    for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+        uint32_t idx = sine_phase >> (32 - SINE_TAB_BITS);
+        int32_t frac = (int32_t)((sine_phase >> (32 - SINE_TAB_BITS - 15)) & 0x7FFF);
+        int32_t a = sine_tab[idx], b = sine_tab[idx + 1];
+        uint16_t s = (uint16_t)(int16_t)(a + (((b - a) * frac) >> 15));
+        frames[i] = (uint32_t)s | ((uint32_t)s << 16);
+        sine_phase += SINE_PHASE_INC;
+    }
+}
+
+esp_err_t __wrap_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t size, size_t *bytes_read, uint32_t timeout_ms) {
+    esp_err_t r = __real_i2s_channel_read(handle, dest, size, bytes_read, timeout_ms);
+    if (size != I2S_BLOCK_BYTES) {
+        return r;
+    }
+    stats.i2s_blocks_in++;
+    switch (cfg.in_source) {
+        case AMYX_SRC_LOOPBACK: {
+            uint32_t got = out_consume_block();
+            if (got < BLOCK_FRAMES) {
+                memset(&frame_buf[got], 0, (BLOCK_FRAMES - got) * 4);
+            }
+            break;
+        }
+        case AMYX_SRC_SINE:
+            sine_block(frame_buf);
+            break;
+        default: {
+            // Raw ADC (32-bit slots, MSB-aligned), before any AMY processing.
+            const int32_t *adc = (const int32_t *)dest;
+            for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+                uint16_t l = (uint16_t)s32_to_s16(adc[2 * i]);
+                uint16_t rr = (uint16_t)s32_to_s16(adc[2 * i + 1]);
+                frame_buf[i] = (uint32_t)l | ((uint32_t)rr << 16);
+            }
+            break;
+        }
+    }
+    in_push_block(frame_buf);
+    return r;
+}
+
+esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms) {
+    if (size != I2S_BLOCK_BYTES) {
+        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+    }
+    stats.i2s_blocks_out++;
+    if (cfg.in_source == AMYX_SRC_LOOPBACK) {
+        // OUT goes to USB IN instead (consumed in the read wrapper).
+        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+    }
+    uint32_t got = out_consume_block();
+    if (got == 0 || cfg.mix == AMYX_MIX_AMY_ONLY) {
+        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
+    }
+    // AMY's block: int16 << 16 per 32-bit slot. USB: S16 -> << 16, gain 1.0.
+    const int32_t *amy = (const int32_t *)src;
+    bool usb_only = cfg.mix == AMYX_MIX_USB_ONLY;
+    for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+        uint32_t f = i < got ? frame_buf[i] : 0;
+        int32_t u[2] = { (int32_t)(int16_t)(f & 0xFFFF) << 16, (int32_t)(int16_t)(f >> 16) << 16 };
+        for (int c = 0; c < 2; c++) {
+            int32_t v;
+            if (usb_only) {
+                // Like AMY: never send exact zero, the PCM510x mutes after ~1024 zeros.
+                v = u[c] ? u[c] : (1 << 16);
+            } else {
+                int64_t sum = (int64_t)amy[2 * i + c] + u[c];
+                v = sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t)sum;
+            }
+            mix_buf[2 * i + c] = v;
+        }
+    }
+    return __real_i2s_channel_write(handle, mix_buf, size, bytes_written, timeout_ms);
 }
 
 //--------------------------------------------------------------------+
@@ -326,6 +742,7 @@ static void set_stream(uint8_t itf, uint8_t alt) {
             uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();
             out_last_fn = -1;
             DWC2_GINTSTS = GINTSTS_INCOMPISOOUT;
+            out_gen++;
             out_isr_active = true;
             portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
         } else {
@@ -333,6 +750,10 @@ static void set_stream(uint8_t itf, uint8_t alt) {
         }
     } else if (itf == AMYX_ITF_AUDIO_IN) {
         stats.alt_in = alt;
+        if (!alt) {
+            stats.in_ring_fill = 0;
+            in_avg_q8 = -1;   // stopped: don't count the producer's overruns until the next start
+        }
         if (!alt) {
             in_isr_active = false;
         }
@@ -356,9 +777,10 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
 
 //--------------------------------------------------------------------+
 // Task path: the first packet of each IN stream (queued by TinyUSB from
-// SET_INTERFACE), and any OUT packets that complete before the stream is
-// handed to the ISR. With CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL = 0,
-// audiod_tx_done_cb() sends min(FIFO count, ep size), i.e. what we write.
+// SET_INTERFACE; silence of nominal size), and any OUT packets that complete
+// before the stream is handed to the ISR (discarded). With
+// CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL = 0, audiod_tx_done_cb() sends
+// min(FIFO count, ep size), i.e. what we write.
 //--------------------------------------------------------------------+
 
 bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t func_id, uint8_t ep_in, uint8_t cur_alt_setting) {
@@ -368,7 +790,6 @@ bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t func_id, uint8_t ep_i
     if (cur_alt_setting == 0) {
         return true;
     }
-    sine_tab_init();
 
     tu_fifo_t *ff = tud_audio_get_ep_in_ff();
     if (ff && tu_fifo_count(ff)) {
@@ -376,16 +797,16 @@ bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t func_id, uint8_t ep_i
         tu_fifo_clear(ff);
     }
 
-    int16_t buf[AMYX_EP_SIZE / 2];
+    static const uint32_t silence[44] = { 0 };
     uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();
-    uint32_t n = gen_packet(buf);
     in_last_fn = -1;
     DWC2_GINTSTS = GINTSTS_IISOIXFR;
+    in_gen++;
     in_isr_active = true;   // completions of this packet onward: ISR
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
 
-    uint16_t want = (uint16_t)(n * AMYX_BYTES_PER_FRAME);
-    uint16_t wrote = tud_audio_write(buf, want);
+    uint16_t want = (uint16_t)sizeof(silence);
+    uint16_t wrote = tud_audio_write(silence, want);
     if (wrote < want) {
         stats.in_short_writes++;
     }
