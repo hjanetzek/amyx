@@ -53,11 +53,15 @@
 #include "amy.h"
 #include "usb_audio.h"
 #include "usb_midi.h"
+#include "cv_midi.h"
 
 #define DIN_UART UART_NUM_1        // AMY's MIDI UART on AMYboard (esp_get_uart(1))
 
 static usb_midi_stats_t mstats;
-static usb_midi_config_t mcfg = { .din_to_synth = false, .amy_to_din = true };
+// amy_to_din defaults off in expander mode (user decision 2026-11-28): with the
+// TRS jack used as cable 1 (DIN thru), AMY's own MIDI output would otherwise be
+// mixed into it. tulip.usb_midi(amy_to_din=True) turns it back on.
+static usb_midi_config_t mcfg = { .din_to_synth = false, .amy_to_din = false };
 
 //--------------------------------------------------------------------+
 // Rings of 4-byte USB-MIDI events. rx: ISR -> task. syn: task -> AMY task.
@@ -445,7 +449,7 @@ static void syn_put(uint32_t v) {
 //   'R'           plain reboot
 // Commands are only parsed here; long work (reboot) happens after the reply.
 //--------------------------------------------------------------------+
-#define CTRL_MAX 128
+#define CTRL_MAX 512
 static uint8_t c0_sx[CTRL_MAX];
 static uint32_t c0_sx_len;
 static bool c0_sx_on;           // inside a cable-0 SysEx
@@ -455,7 +459,7 @@ static uint32_t c0_hold_n;
 static const uint8_t ctrl_prefix[6] = { 0xF0, 0x00, 0x03, 0x45, 'z', 'X' };
 
 static void ctrl_reply(uint8_t cmd, const char *text) {
-    uint8_t msg[8 + 200];
+    static uint8_t msg[8 + 600];   // only the usb_midi task replies
     uint32_t n = 0;
     memcpy(msg, ctrl_prefix, 6); n = 6;
     msg[n++] = cmd;
@@ -477,8 +481,11 @@ extern void usb_usj_mode(void);   // tulip/esp32s3/usb.c
 #define BOOT_TO_ROM_MAGIC 0xB007D1F0u
 static RTC_NOINIT_ATTR uint32_t boot_to_rom_flag;
 
+extern void cv_midi_start(void);
+
 void usb_midi_boot_check(void) {
     if (boot_to_rom_flag != BOOT_TO_ROM_MAGIC) {
+        cv_midi_start();   // CV writer + CV-in tasks (cv_midi.c)
         return;
     }
     boot_to_rom_flag = 0;
@@ -496,7 +503,7 @@ static void reboot_to_rom_bootloader(void) {
 
 static void ctrl_handle(const uint8_t *p, uint32_t n) {
     // p: bytes after the 6-byte prefix, up to (excluding) F7
-    char txt[200];
+    static char txt[600];
     if (n < 1) {
         mstats.ctrl_bad++;
         return;
@@ -556,6 +563,10 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 reboot_to_rom_bootloader();
             }
+            break;
+        case 'C':   // CV engine (cv_midi.c): 'C' <sub> [text]
+            cv_midi_ctrl(p + 1, n - 1, txt, sizeof(txt));
+            ctrl_reply('C', txt);
             break;
         case 'R':
             ctrl_reply('R', "reboot");

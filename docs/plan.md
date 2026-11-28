@@ -359,6 +359,45 @@ Defaults: CV1 = pitch, CV2 = gate, MIDI channel 1 (omni optional).
   uses), with commands for get/set config, store to NVS, calibrate, and get stats.
   `amyx-test` uses these.
 
+### 3.4b Option: audio-rate CV out over USB (brainstorm 2026-11-28, not scheduled)
+
+Idea: stream CV as samples at about **8–11 kHz** from the host, like Expert Sleepers ES-8
+style DC-coupled channels, instead of event-based MIDI→CV.
+
+- **CV out (GP8413 on I2C0) is I2C-bound.**
+  - About 100 µs per 3-byte write at 400 kHz, so about 10 kHz on one channel, and about
+    5 kHz for both channels as two transactions (about 7 kHz if a combined 2-register
+    write works).
+  - **8–11 kHz on both channels needs 1 MHz I2C (Fm+)** (about 15 kHz then). Check the
+    GP8413 datasheet for Fm+ support.
+  - The writes must be paced by a timer ISR driving the I2C peripheral directly (the
+    IDF driver adds tens of µs per transaction). The GP8413 updates on the I2C ACK, so
+    jitter equals ISR latency.
+  - I2C0 is shared with the ADS1015, the OLED/Grove accessories and Python I2C. While
+    streaming, pause the OLED and Python I2C and schedule ADS1015 reads in gaps.
+- **CV in can't do audio rate.** The ADS1015 has 3300 SPS *total* through one mux
+  (about 1.6 kHz per channel with two). Audio-rate input would have to use line in,
+  and only for AC modulation; check in the schematic whether it's DC-coupled.
+- **Transport, preferred: extra UAC2 OUT channels at 44.1 kHz** (OUT 3/4 = CV 1/2).
+  The firmware low-pass-filters and decimates to the DAC update rate. Same clock,
+  latency and sample-accurate sync as audio; no custom driver; RtAudio opens it as a
+  4-channel device. It needs the Phase 1b 4 OUT / 2 IN layout (#3984 RX FIFO formula),
+  and competes with the "OUT 3/4 = FX send" use, so pick one, or use 6 OUT / 2 IN with
+  32 B bulk EPs.
+- **Alternatives:**
+  - A vendor-specific libusb interface on the free **EP5 OUT**. No free IN EP, so no
+    CV-in return. It needs its own clock sync to the audio stream (timestamps or a
+    fill servo). Only if the UAC2 option doesn't fit.
+  - 14-bit pitch bend/CC at kHz rates over USB-MIDI (about 16 k packets/s; feasible
+    over the ISR-serviced bulk EP, but no clock or sync). Fine for a quick experiment.
+- **Side benefit:** today `external_cv_render` (AMY osc → CV) writes **one sample per
+  AMY block** (about 690 Hz at 64-frame blocks). A timer-paced CV writer would lift
+  that to kHz rates as well.
+- **Next step when picked up (after Phase 3):** measure the real GP8413 update rate
+  (timer-ISR-paced, combined 2-channel writes) at 400 kHz and, if allowed, 1 MHz, with
+  the bus otherwise idle. That decides between about 5 kHz and about 15 kHz for two
+  channels. If it's good, fold "CV as UAC2 channels" into Phase 1b.
+
 ### 3.5 Python/API surface
 
 - `amyboard.usb_mode()`, `amyboard.usb_audio(mix='usb+amy', in_tap='pre')`,
@@ -644,7 +683,11 @@ without a display (no video subsystem).
 - SysEx control `F0 00 03 45 'z' 'X' …`: I/S/R, B0 = ROM bootloader (via an RTC flag and an early `usb_init` check), B1 = boot the other OTA slot (the stock firmware kept in ota_1 as recovery).
 - Results: TRS loop RTT 1.7 ms (p99 2.2), cable 2 echo 0.12 ms, AMY ping 0.8 ms, 1000/4000 B SysEx byte-exact; 120 s flood with audio duplex: 0 errors. The default descriptor is byte-identical.
 - **Default-firmware bug for Phase 5:** with no host reader, a SysEx flood makes AMY's blocking `midi_out` hang the stock firmware (repro: about 300× `F0 00 03 45 7A 49 F7`). |
-| **3. MIDI↔CV** | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms |
+| **3. MIDI↔CV** ✅ (2026-11-28) | `cv_midi.c`, CV writer task, calibration, SysEx config | 1 V/oct accurate to ±3 cents over 5 octaves after calibration; gate latency < 2 ms **Done:**
+- `cv_midi.c`: a single CV writer task (AMY `set_cv_out` routed through it too). Cable 2 → CV out maps pitch/gate/velocity/CC(14-bit)/pitch bend/aftertouch/clock; CV in → CC/pitch bend/note/gate; defaults CV1 = pitch, CV2 = gate, ch 1.
+- `cv_read_task` runs every 2 ms in expander mode. 2-point calibration in NVS, saved only on explicit request (refused while streaming). Config via a text string, from Python or SysEx `zX C`. `amy_to_din` defaults off in expander mode.
+- Results: 5-octave linearity 4.3 mV rms (ADS1015 readback only verifies about ±10 cents); gate RTT 2.1 ms avg, 0/400 lost; 10-min all-at-once soak with 0 errors.
+- **User to do:** the meter procedure for ±3 cents (`cv_cal_ref`/`cv_calibrate`). |
 | **4. Host tooling** | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup |
 | **4b. Native firmware** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |

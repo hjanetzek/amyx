@@ -42,7 +42,7 @@ typedef struct {
 
 typedef struct {
     bool din_to_synth;          // TRS MIDI in also goes to AMY (default off: thru only)
-    bool amy_to_din;            // AMY's own MIDI out goes to the TRS out (default on, as stock)
+    bool amy_to_din;            // AMY's own MIDI out goes to the TRS out (default off in expander mode)
 } usb_midi_config_t;
 
 void usb_midi_start(void);   // creates the MIDI tasks (idempotent; called on mount)
