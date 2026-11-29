@@ -786,6 +786,21 @@ without a display (no video subsystem).
 - **Big caches (32 KB I + 64 KB D) are now the native default** ("until we run out of heap"; heap about 104 → 52 KB free), and each build dir gets its own sdkconfig.
 - The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
 - Host estimates are about 2× low for MI (flash/PSRAM effects). |
+| **4g. Per-plugin cost profiles and defaults** (started 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate.
+- **Profile table** per build configuration: `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin:
+  `<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy]`
+  It's compiled into the firmware registry.
+- **Runner** (`amyx-test dsp profile <plugin>|--all [--write|--check]`): plays a 4-ch USB stream and a category stimulus script while it measures:
+  - fx: sweep + noise + program material;
+  - osc/synth: chords, fast triggers, velocity, CV modulation;
+  - all categories: preset and param changes.
+  The board reports per-slot mean/p99/max.
+- **Defaults:**
+  - max ≤ 50% → inline;
+  - else worker with wdelay=1 if max ≤ 70%, otherwise wdelay=2;
+  - over ~90% even on the worker → `heavy`.
+- **Admission** uses max(profile max, noise estimate). `D A` without `--core` follows the profile; the effective worker `wdelay` = max over loaded worker slots; manual overrides stay.
+- **`--check`** warns at >15% regression. | A profile for all 11 plugins at 48k/32x4, written by the runner; loads without `--core` pick the profile defaults; admission and auto-wdelay verified; a soak with profile defaults clean |
 | **4b (overall)** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
