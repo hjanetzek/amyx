@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 3u   // 2: categories, events, param_str, presets (logue-style); 3: flags
+#define AMYX_DSP_API_VERSION 4u   // 2: categories, events, param_str, presets (logue-style); 3: flags; 4: background
 
 // ---- Audio busses -----------------------------------------------------------
 // All audio is float, nominally -1..+1, non-interleaved, io->n frames.
@@ -150,6 +150,35 @@ typedef struct amyx_dsp_plugin {
     uint32_t num_presets;
     const char *(*preset_name)(uint32_t index);
     void (*load_preset)(void *mem, uint32_t index);
+
+    // ---- Background preparation (API v4, optional) ----
+    // Expensive reconfiguration (e.g. an engine Reset(), re-initialising a resonator
+    // bank) must not run in process(): it would overrun the audio block. Instead the
+    // plugin prepares the new state here and process() swaps to it at a block boundary.
+    //
+    // Contract:
+    //  - The host calls background() from ONE low-priority thread/task, never the audio
+    //    thread and never concurrently with itself. It MAY run concurrently with
+    //    process(), set_param(), midi() and the event callbacks, so the plugin must hand
+    //    work over with lock-free single-producer/single-consumer flags or atomics
+    //    (C11 <stdatomic.h> / std::atomic), and must not touch state that process() is
+    //    using.
+    //  - The host calls it after any control call (set_param, events, load_preset,
+    //    reset) and then again for as long as it returns nonzero ("more work pending").
+    //    It returns 0 when idle. Each call should do a bounded chunk of work.
+    //  - The host stops calling it before reset/unload of the slot.
+    //  - Determinism (host/board parity): apply a prepared change exactly
+    //    swap_blocks blocks after the request, not "as soon as ready". If
+    //    preparation is not finished by then, process() keeps the old state and
+    //    swaps at the first block after it is (hosts count this as a late swap). The
+    //    host harness runs background() synchronously in offline/compare modes, so
+    //    a board that finishes within swap_blocks renders identically.
+    int (*background)(void *mem);
+    uint32_t swap_blocks;   // blocks between a request and its swap (0 = plugin has no background work)
+    // Optional swap statistics: returns the number of swaps done so far and stores the
+    // number of late ones in *late (both cumulative since init). Read-only; may be called
+    // from any thread (the plugin keeps the counters in atomics). NULL = not reported.
+    uint32_t (*swap_stats)(void *mem, uint32_t *late);
 } amyx_dsp_plugin_t;
 
 // A logue SDK v2 unit (BSD-3-Clause SDK, https://github.com/korginc/logue-sdk) is

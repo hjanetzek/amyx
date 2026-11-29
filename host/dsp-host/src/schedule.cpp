@@ -2,6 +2,7 @@
 #include "schedule.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +121,27 @@ void Schedule::add_script_line(const std::string &raw, int ln)
         x.e.type = Event::Preset;
         x.e.index = (uint16_t)idx;
         x.slot_param = sl + ".";
+    } else if (cmd == "sweep") {
+        std::string sp;
+        if (!(s >> sp >> x.from >> x.to >> x.dur))
+            throw std::runtime_error("line " + std::to_string(ln) + ": sweep <slot>.<param|*> <from 0..1> <to 0..1> <seconds>");
+        x.gen = Timed::Sweep;
+        x.e.type = Event::SetParam;
+        x.slot_param = sp;
+    } else if (cmd == "steps") {
+        std::string sp;
+        if (!(s >> sp >> x.interval) || x.interval <= 0)
+            throw std::runtime_error("line " + std::to_string(ln) + ": steps <slot>.<param|*stepped> <interval>");
+        x.gen = Timed::Steps;
+        x.e.type = Event::SetParam;
+        x.slot_param = sp;
+    } else if (cmd == "presets") {
+        std::string sl;
+        if (!(s >> sl >> x.interval) || x.interval <= 0)
+            throw std::runtime_error("line " + std::to_string(ln) + ": presets <slot> <interval>");
+        x.gen = Timed::Presets;
+        x.e.type = Event::Preset;
+        x.slot_param = sl + ".";
     } else if (cmd == "reset") {
         x.e.type = Event::Reset;
         x.e.slot = -1;
@@ -237,26 +259,82 @@ void Schedule::add_midi_file(const std::string &path)
 
 void Schedule::resolve(SlotHost &h)
 {
+    std::vector<Timed> out;
     for (auto &x : ev_) {
-        if (x.slot_param.empty())
+        if (x.slot_param.empty()) {
+            out.push_back(x);
             continue;
+        }
         std::string sl, pa;
         split_slot_param(x.slot_param, &sl, &pa);
         int s = h.find_slot(sl);
         if (s < 0)
             throw std::runtime_error("no slot '" + sl + "'");
-        x.e.slot = (int16_t)s;
-        if (x.e.type == Event::SetParam) {
-            int p = h.find_param(s, pa);
-            if (p < 0)
-                throw std::runtime_error("slot '" + sl + "' has no parameter '" + pa + "'");
-            x.e.index = (uint16_t)p;
+        const amyx_dsp_plugin_t *p = h.slot((size_t)s).p;
+        Timed b = x;
+        b.e.slot = (int16_t)s;
+        b.slot_param.clear();
+        b.gen = Timed::None;
+        if (x.gen == Timed::Presets) {   // every preset, one per interval (none: nothing)
+            for (uint32_t k = 0; k < p->num_presets; k++) {
+                Timed y = b;
+                y.t = x.t + k * x.interval;
+                y.e.index = (uint16_t)k;
+                out.push_back(y);
+            }
+            continue;
         }
-        x.slot_param.clear();
+        if (x.e.type != Event::SetParam) {
+            out.push_back(b);
+            continue;
+        }
+        std::vector<uint32_t> idx;
+        if (pa == "*" || pa == "*stepped") {
+            for (uint32_t k = 0; k < p->num_params; k++)
+                if (pa == "*" || (p->params[k].flags & AMYX_DSP_PARAM_STEPPED))
+                    idx.push_back(k);
+        } else {
+            int k = h.find_param(s, pa);
+            if (k < 0)
+                throw std::runtime_error("slot '" + sl + "' has no parameter '" + pa + "'");
+            idx.push_back((uint32_t)k);
+        }
+        double t = x.t;
+        for (uint32_t k : idx) {
+            const amyx_dsp_param_t &q = p->params[k];
+            Timed y = b;
+            y.e.index = (uint16_t)k;
+            if (x.gen == Timed::Sweep) {
+                y.ramp = true;
+                y.from = q.min + (q.max - q.min) * x.from;
+                y.to = q.min + (q.max - q.min) * x.to;
+                out.push_back(y);
+            } else if (x.gen == Timed::Steps) {
+                int lo = (int)ceilf(q.min), hi = (int)floorf(q.max);
+                for (int v = lo; v <= hi && v - lo < 256; v++) {
+                    y.t = t;
+                    y.e.value = (float)v;
+                    out.push_back(y);
+                    t += x.interval;
+                }
+                y.t = t;
+                y.e.value = q.def;   // back to the default
+                out.push_back(y);
+            } else {
+                out.push_back(y);
+            }
+        }
     }
+    ev_ = out;
+    sorted_ = false;
 }
 
 void Schedule::run_until(SlotHost &h, uint64_t frame)
+{
+    run_until(h, frame, nullptr);
+}
+
+void Schedule::run_until(SlotHost &h, uint64_t frame, const std::function<void(const Event &)> &sink)
 {
     if (!sorted_) {
         std::stable_sort(ev_.begin(), ev_.end(), [](const Timed &a, const Timed &b) { return a.t < b.t; });
@@ -268,6 +346,8 @@ void Schedule::run_until(SlotHost &h, uint64_t frame)
         const Timed &x = ev_[next_++];
         if (x.ramp)
             active_ramps_.push_back(x);
+        else if (sink)
+            sink(x.e);
         else
             h.apply(x.e);
     }
@@ -276,12 +356,29 @@ void Schedule::run_until(SlotHost &h, uint64_t frame)
         double u = r.dur > 0 ? (now - r.t) / r.dur : 1.0;
         if (u > 1.0)
             u = 1.0;
-        h.set_param_now(r.e.slot, r.e.index, r.from + (r.to - r.from) * (float)u);
+        float v = r.from + (r.to - r.from) * (float)u;
+        if (sink) {
+            Event e = r.e;
+            e.value = v;
+            sink(e);
+        } else {
+            h.set_param_now(r.e.slot, r.e.index, v);
+        }
         if (u >= 1.0)
             active_ramps_.erase(active_ramps_.begin() + (long)i);
         else
             i++;
     }
+}
+
+void Schedule::scale_time(double f)
+{
+    for (auto &x : ev_) {
+        x.t *= f;
+        x.dur *= f;
+        x.interval *= f;
+    }
+    sorted_ = false;
 }
 
 double Schedule::end_time() const

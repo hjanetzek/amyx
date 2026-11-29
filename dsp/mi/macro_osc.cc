@@ -13,6 +13,7 @@
 // size. Parameters/events take effect
 // at the next chunk. Memory: the Voice object in mem, the engines' shared RAM (16 KiB) in
 // fast_mem. Runs at 48 kHz natively; at 44.1 kHz retuned (forced_48k: 8.8 % slow otherwise).
+#include <atomic>
 #include <new>
 
 #include "amyx_dsp.h"
@@ -28,7 +29,16 @@ using namespace amyx_mi;
 // 12 would alternate 2 and 3 chunks per block, +12 % on the worst block). <= kMaxBlockSize (24).
 const size_t kChunk = 16;
 static_assert(kChunk <= plaits::kMaxBlockSize, "chunk");
-const size_t kSharedRam = 16384;            // the module's shared_buffer
+const size_t kSharedRam = 16384;            // the module's shared_buffer; two of them (see below)
+// API v4 background preparation: a model change is prepared off the audio thread (the new
+// engine's Init + LoadUserData + Reset, ~230k cycles on the ESP) into the shared-RAM half the
+// playing engine doesn't use, and swapped in exactly kSwapBlocks blocks after the request.
+// 8 blocks (5.3 ms at 48k/32): ~230k cycles fit in ~4 blocks of the background task's share of
+// core 0 (~40 % of 160k cycles left beside a 60 % worker), so 8 leaves 2x margin; a model
+// change 5 ms later is inaudible. Engines 2..4 (the three six-op banks) are ONE engine object:
+// switching among them can't be prepared while it plays, so it resets at the swap (the
+// module's own behaviour, a spike as before).
+const uint32_t kSwapBlocks = 8;
 
 enum { P_MODEL, P_COARSE, P_HARMONICS, P_TIMBRE, P_MORPH, P_FM_AMT, P_TIMBRE_AMT, P_MORPH_AMT, P_DECAY, P_COLOUR,
        P_LEVEL, P_ENV, P_CV1, P_CV2, P_ROUTE, P_N };
@@ -62,6 +72,15 @@ const char *const kRoute[3] = {"dac_main_aux", "dac_main", "usb_in"};
 
 struct St {
     plaits::Voice voice;
+    // background preparation (API v4): process thread <-> background thread, SPSC
+    int active_model;          // the model Render() uses (process thread)
+    int target_model;          // last requested (process thread)
+    uint32_t blk, req_blk;     // process() calls; the block of the last request
+    bool pending;
+    std::atomic<uint32_t> want, ready;   // (gen << 8) | model: requested / prepared
+    std::atomic<uint32_t> swaps, late;
+    uint8_t buf_of[24];        // which shared-RAM half each engine was last initialized in (background)
+    void *ram[2];
     float p[P_N];
     float retune;
     float cv[2];
@@ -78,7 +97,7 @@ St *st(void *mem) { return static_cast<St *>(mem); }
 
 amyx_dsp_mem_req_t mem_req(float, uint32_t)
 {
-    amyx_dsp_mem_req_t r = {sizeof(St), kSharedRam};
+    amyx_dsp_mem_req_t r = {sizeof(St), 2 * kSharedRam};   // fast_mem: both shared-RAM halves
     return r;
 }
 
@@ -86,10 +105,25 @@ int init(void *mem, void *fast_mem, float sr, uint32_t)
 {
     state_restore();
     St *s = new (mem) St;
-    stmlib::BufferAllocator alloc(fast_mem, kSharedRam);
+    s->ram[0] = fast_mem;
+    s->ram[1] = static_cast<char *>(fast_mem) + kSharedRam;
+    stmlib::BufferAllocator alloc(s->ram[0], kSharedRam);
     s->voice.Init(&alloc);
     for (int i = 0; i < P_N; i++)
         s->p[i] = kParams[i].def;
+    s->active_model = s->target_model = (int)kParams[P_MODEL].def;
+    for (int i = 0; i < 24; i++)
+        s->buf_of[i] = 0;
+    {
+        stmlib::BufferAllocator a0(s->ram[0], kSharedRam);   // the first engine: no reset in process()
+        s->voice.PrepareEngine(s->active_model, &a0);
+    }
+    s->blk = s->req_blk = 0;
+    s->pending = false;
+    s->want.store((uint32_t)s->active_model);
+    s->ready.store((uint32_t)s->active_model);
+    s->swaps.store(0);
+    s->late.store(0);
     s->retune = retune_semitones(sr);
     s->cv[0] = s->cv[1] = 0.0f;
     s->nnotes = 0;
@@ -123,7 +157,7 @@ void render_chunk(St *s)
     pa.frequency_modulation_amount = s->p[P_FM_AMT];
     pa.timbre_modulation_amount = s->p[P_TIMBRE_AMT];
     pa.morph_modulation_amount = s->p[P_MORPH_AMT];
-    pa.engine = (int)s->p[P_MODEL];
+    pa.engine = s->active_model;
     pa.decay = s->p[P_DECAY];
     pa.lpg_colour = s->p[P_COLOUR];
     // CV: volts; +-5 V -> +-1 (timbre/morph/harmonics/level), 1 V/oct for FM (semitones)
@@ -157,6 +191,16 @@ void render_chunk(St *s)
 void process(void *mem, amyx_dsp_io_t *io)
 {
     St *s = st(mem);
+    // a prepared model change: exactly kSwapBlocks blocks after the request (late if not ready)
+    if (s->pending && s->blk >= s->req_blk + kSwapBlocks &&
+        s->ready.load(std::memory_order_acquire) == s->want.load(std::memory_order_relaxed)) {
+        s->active_model = s->target_model;
+        s->pending = false;
+        s->swaps.fetch_add(1, std::memory_order_relaxed);
+        if (s->blk > s->req_blk + kSwapBlocks)
+            s->late.fetch_add(1, std::memory_order_relaxed);
+    }
+    s->blk++;
     s->cv[0] = io->cv_in[0];
     s->cv[1] = io->cv_in[1];
     int route = (int)s->p[P_ROUTE];
@@ -190,8 +234,49 @@ void reset(void *mem)
 
 void set_param(void *mem, uint32_t i, float v)
 {
-    if (i < P_N)
-        st(mem)->p[i] = clampf(v, kParams[i].min, kParams[i].max);
+    St *s = st(mem);
+    if (i >= P_N)
+        return;
+    s->p[i] = clampf(v, kParams[i].min, kParams[i].max);
+    if (i == P_MODEL) {
+        int m = (int)s->p[i];
+        if (m == s->target_model)
+            return;
+        s->target_model = m;
+        s->req_blk = s->blk;
+        s->pending = true;
+        uint32_t gen = (s->want.load(std::memory_order_relaxed) >> 8) + 1;
+        uint32_t w = (gen << 8) | (uint32_t)m;
+        if (m == s->active_model || s->voice.SameEngine(m, s->active_model))
+            s->ready.store(w, std::memory_order_relaxed);   // nothing to prepare (or can't: same object)
+        s->want.store(w, std::memory_order_release);
+    }
+}
+
+// background thread: prepare the requested engine in the shared-RAM half the playing one
+// doesn't use. Only runs while want != ready; process() only swaps when they are equal, so the
+// two never touch the same engine or RAM half.
+int background(void *mem)
+{
+    St *s = st(mem);
+    uint32_t w = s->want.load(std::memory_order_acquire);
+    if (w == s->ready.load(std::memory_order_acquire))
+        return 0;
+    int m = (int)(w & 0xFF);
+    int half = 1 - s->buf_of[s->active_model];
+    stmlib::BufferAllocator a(s->ram[half], kSharedRam);
+    s->voice.PrepareEngine(m, &a);
+    s->buf_of[m] = (uint8_t)half;
+    s->ready.store(w, std::memory_order_release);
+    return s->want.load(std::memory_order_acquire) != w;   // a newer request arrived meanwhile
+}
+
+uint32_t swap_stats(void *mem, uint32_t *late)
+{
+    St *s = st(mem);
+    if (late)
+        *late = s->late.load(std::memory_order_relaxed);
+    return s->swaps.load(std::memory_order_relaxed);
 }
 
 void param_str(void *, uint32_t i, float v, char *buf, uint32_t len)
@@ -283,4 +368,7 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_macro_osc = {
     0,
     nullptr,
     nullptr,
+    background,
+    kSwapBlocks,
+    swap_stats,
 };

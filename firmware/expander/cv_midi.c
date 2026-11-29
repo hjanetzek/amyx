@@ -239,7 +239,7 @@ static void cv_writer_task(void *arg) {
             uint8_t b[5] = { 0x02, (uint8_t)(code[0] & 0xFF), (uint8_t)((code[0] >> 8) & 0xFF),
                              (uint8_t)(code[1] & 0xFF), (uint8_t)((code[1] >> 8) & 0xFF) };
             int64_t w0 = esp_timer_get_time();
-            if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 5, pdMS_TO_TICKS(10)) == ESP_OK) {
+            if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 5, pdMS_TO_TICKS(50)) == ESP_OK) {
                 wch[0].written = code[0];
                 wch[1].written = code[1];
                 cstats.dac_writes += 2;
@@ -255,7 +255,7 @@ static void cv_writer_task(void *arg) {
                 }
                 uint8_t b[3] = { (uint8_t)(ch == 0 ? 0x02 : 0x04), (uint8_t)(code[ch] & 0xFF), (uint8_t)((code[ch] >> 8) & 0xFF) };
                 int64_t w0 = esp_timer_get_time();
-                if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 3, pdMS_TO_TICKS(10)) == ESP_OK) {
+                if (i2c_master_write_to_device(I2C_NUM_0, GP8413_ADDR, b, 3, pdMS_TO_TICKS(50)) == ESP_OK) {
                     wch[ch].written = code[ch];
                     cstats.dac_writes++;
                     cstats.dac_single_writes++;

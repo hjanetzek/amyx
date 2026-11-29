@@ -148,6 +148,15 @@ static size_t arena_used(const size_t *len) {
 //--------------------------------------------------------------------+
 // Slot management
 //--------------------------------------------------------------------+
+static void update_wdelay(void);
+
+// swap_stats() (API v4, optional): cumulative swaps and late ones; 0/0 if not reported
+static uint32_t swap_counts(dsp_slot_t *s, uint32_t *late) {
+    *late = 0;
+    if (!s->pl || !s->pl->swap_stats || s->state == SL_EMPTY || s->state == SL_LOADING) return 0;
+    return s->pl->swap_stats(s->mem, late);
+}
+
 static float pct(uint32_t cyc) {
     return 100.0f * (float)cyc / (float)DSP_BLOCK_CYCLES;
 }
@@ -155,6 +164,11 @@ static float pct(uint32_t cyc) {
 static void unload(int i) {
     dsp_slot_t *s = &dsp_slot[i];
     if (s->state == SL_EMPTY) return;
+    // stop background() for this slot before it goes away (handshake with dsp_bg)
+    __atomic_store_n(&s->bg_hold, 1, __ATOMIC_SEQ_CST);
+    for (int t = 0; t < 2000 && __atomic_load_n(&s->bg_busy, __ATOMIC_SEQ_CST); t++) {
+        vTaskDelay(1);
+    }
     if (s->state == SL_ACTIVE) {
         s->state = SL_RETIRING;
         for (int t = 0; t < 200 && s->state != SL_RETIRED; t++) {
@@ -164,6 +178,7 @@ static void unload(int i) {
     s->state = SL_EMPTY;
     s->pl = NULL;
     slot_mem_len[i] = slot_fast_len[i] = 0;   // free its arena blocks
+    update_wdelay();
 }
 
 // Initial parameter values from the 'A' command ("<param>=<value>" tokens),
@@ -221,9 +236,15 @@ static uint32_t measure(dsp_slot_t *s) {
         for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) memcpy(out[k], in[k < 2 ? k + 2 : k - 2], sizeof(out[k]));
         io.cv_out[0] = io.cv_out[1] = NAN;
         io.frame = (uint64_t)blk * DSP_B;
+        // Scheduler suspended during the call: this runs on core 0, where the
+        // (higher-priority) worker would otherwise preempt it and inflate the
+        // measurement. The worker waits at most one call; 1 tick between calls.
+        vTaskSuspendAll();
         uint32_t c0 = esp_cpu_get_cycle_count();
         s->pl->process(s->mem, &io);
         uint32_t dc = esp_cpu_get_cycle_count() - c0;
+        xTaskResumeAll();
+        vTaskDelay(1);
         if (dc > worst) { second = worst; worst = dc; }
         else if (dc > second) second = dc;
     }
@@ -281,6 +302,9 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     s->pl = p;
     s->mem = arena_mem + mo;
     s->fast = want_fast ? arena_fast + fo : NULL;
+    const amyx_dsp_profile_t *pr = dsp_find_profile(name);
+    s->core_src = core >= 0 ? 2 : pr ? 1 : 0;   // manual / profile / default
+    if (core < 0) core = pr ? pr->core : 1;
     s->core = core ? 1 : 0;
     s->par = par && core;
     s->fwd = fwd;
@@ -288,6 +312,8 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     s->bypass = s->autob = 0;
     s->qh = s->qt = s->qdrop = 0;
     s->last = s->max = s->overs = s->consec = s->misses = s->autocount = 0;
+    s->h_reset = 1;
+    s->h_miss = 0;
     s->mean = 0;
     s->fade = 0;
     if (instance_init(s) != 0) {
@@ -298,7 +324,13 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
         return -1;
     }
     s->est = measure(s);
-    uint32_t limit = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * (s->core ? DSP_INLINE_PCT : DSP_WORKER_PCT) / 100);
+    s->est_noise = s->est;
+    if (pr && pr->p99 > s->est) s->est = pr->p99;   // admission: max(profile p99, noise estimate)
+    // worker limit: 85 % with a one-block deadline; with two blocks (wdelay=2, from the
+    // profile or manual) the bound is throughput, 100 % of a block on average
+    uint32_t wpct = DSP_WORKER_PCT;
+    if (!s->core && ((pr && pr->wdelay >= 2 && !dsp_wdelay_manual) || dsp_wdelay_manual >= 2)) wpct = 100;
+    uint32_t limit = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * (s->core ? DSP_INLINE_PCT : wpct) / 100);
     uint32_t sum = admitted(s->core, i) + s->est;
     if (sum > limit) {
         s->state = SL_EMPTY;
@@ -306,7 +338,7 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
         slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: over budget: %s needs %.1f %%, core %d would be at %.1f %% (limit %d %%)",
                  name, (double)pct(s->est), s->core ? 1 : 0, (double)pct(sum),
-                 s->core ? DSP_INLINE_PCT : DSP_WORKER_PCT);
+                 s->core ? DSP_INLINE_PCT : (int)wpct);
         return -1;
     }
     if (instance_init(s) != 0) {   // fresh state after the measurement
@@ -316,10 +348,57 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
         snprintf(out, outlen, "error: '%s' init failed", name);
         return -1;
     }
+    s->bg_calls = 0;
+    s->bg_cycles = 0;
+    s->bg_max = 0;
+    s->h_swaps0 = s->h_late0 = 0;
+    __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s->state, SL_ACTIVE, __ATOMIC_RELEASE);
-    snprintf(out, outlen, "ok slot=%d plugin=%s core=%d mode=%s est=%.2f%%%s", i, name, s->core ? 1 : 0,
-             s->par ? "par" : "ser", (double)pct(s->est), s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block");
+    update_wdelay();
+    if (p->background) dsp_bg_kick();
+    static const char *const csrc[] = { "default", "profile", "manual" };
+    snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s", i, name, s->core ? 1 : 0,
+             csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est),
+             pr && pr->p99 >= s->est_noise ? " (profile p99)" : " (noise measurement)",
+             s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block",
+             pr && pr->heavy ? " warning: heavy plugin (see its profile)" : "");
+    if (pr && pr->spike) {
+        size_t l = strlen(out);
+        if (pr->spike_cyc)
+            snprintf(out + l, outlen - l, " warning: reconfiguration (model/engine changes) may glitch (spike %.1f blocks)",
+                     (double)pr->spike_cyc / DSP_BLOCK_CYCLES);
+        else
+            snprintf(out + l, outlen - l, " warning: reconfiguration (model/engine changes) may glitch");
+    }
     return 0;
+}
+
+//--------------------------------------------------------------------+
+// Profiles (4g): defaults per plugin from the compiled-in profile table
+//--------------------------------------------------------------------+
+volatile uint8_t dsp_wdelay_manual;   // 0 = from the loaded worker slots' profiles
+
+const amyx_dsp_profile_t *dsp_find_profile(const char *name) {
+    for (uint32_t i = 0; i < amyx_dsp_profiles_n; i++)
+        if (!strcmp(amyx_dsp_profiles[i].name, name)) return &amyx_dsp_profiles[i];
+    return NULL;
+}
+
+// Effective worker deadline: the manual D O wdelay=, else the max of the profile
+// wdelay of the loaded worker slots (1 without any). Re-evaluated on load/unload.
+static void update_wdelay(void) {
+    uint8_t d = 1;
+    if (dsp_wdelay_manual) {
+        d = dsp_wdelay_manual;
+    } else {
+        for (int i = 0; i < DSP_SLOTS; i++) {
+            dsp_slot_t *s = &dsp_slot[i];
+            if (s->state == SL_EMPTY || !s->pl || s->core != 0) continue;
+            const amyx_dsp_profile_t *pr = dsp_find_profile(s->pl->name);
+            if (pr && pr->wdelay > d) d = pr->wdelay;
+        }
+    }
+    dsp_worker_depth = d;
 }
 
 static int find_param(const amyx_dsp_plugin_t *p, const char *t) {
@@ -482,18 +561,23 @@ static int slot_arg(const char **t, char *out, size_t outlen) {
 
 static void slot_text(int i, char *out, size_t outlen) {
     dsp_slot_t *s = &dsp_slot[i];
+    uint32_t late = 0, sw = swap_counts(s, &late);
     size_t n = 0;
     if (s->state == SL_EMPTY || !s->pl) {
         APPEND("s%d=-", i);
         return;
     }
     static const char *const stn[] = { "empty", "loading", "on", "retiring", "retired" };
-    APPEND("s%d=%s,cat=%s,core=%d,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u",
-           i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0, s->par ? "par" : "ser",
+    APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu",
+           i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0,
+           s->core_src == 2 ? "manual" : s->core_src == 1 ? "profile" : "default", s->par ? "par" : "ser",
            stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch, (double)pct(s->est),
            (double)pct((uint32_t)s->mean), (double)pct(s->max), (unsigned long)s->overs, (unsigned long)s->misses,
            (unsigned long)s->autocount, (unsigned long)s->qdrop, (double)s->fade,
-           (unsigned)slot_mem_len[i], (unsigned)slot_fast_len[i]);
+           (unsigned)slot_mem_len[i], (unsigned)slot_fast_len[i], s->pl->background ? "yes" : "no",
+           (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
+           (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
+           (unsigned long)sw, (unsigned long)late);
 }
 
 void amyx_dsp_stats_text(char *out, size_t outlen) {
@@ -540,7 +624,17 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 APPEND("%s%s:%s:%lu.%lu.%lu", i ? "," : "", p->name, cat_name(p->category),
                        (unsigned long)(p->version >> 16), (unsigned long)((p->version >> 8) & 0xFF),
                        (unsigned long)(p->version & 0xFF));
+                const amyx_dsp_profile_t *pr = dsp_find_profile(p->name);
+                if (p->background) APPEND(":bg=%lu", (unsigned long)p->swap_blocks);   // background prep, swap after N blocks
+                if (pr)   // :prof=<mean>/<p99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block)
+                {
+                    APPEND(":prof=%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
+                           (unsigned long)pr->max, pr->core, pr->wdelay, pr->heavy ? "/heavy" : "");
+                    if (pr->spike) APPEND("/spike=%lu", (unsigned long)pr->spike_cyc);
+                }
             }
+            APPEND(";profiles=%s;wdelay=%d(%s)", amyx_dsp_profile_file[0] ? amyx_dsp_profile_file : "none",
+                   dsp_worker_depth, dsp_wdelay_manual ? "manual" : "profile");
             APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;mem_free=%u;fast=%u;fast_free=%u;psram=%d", DSP_SLOTS, DSP_B,
                    (unsigned long)DSP_BLOCK_CYCLES, (unsigned)mem_total,
                    (unsigned)arena_free_largest(slot_mem_off, slot_mem_len, mem_total), (unsigned)fast_total,
@@ -555,8 +649,9 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             APPEND("name=%s;cat=%s;ver=%lu.%lu.%lu;license=%s;desc=%s;api=%lu", p->name, cat_name(p->category),
                    (unsigned long)(p->version >> 16), (unsigned long)((p->version >> 8) & 0xFF),
                    (unsigned long)(p->version & 0xFF), p->license ? p->license : "", d, (unsigned long)p->api_version);
-            APPEND(";events=%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
-                   p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "");
+            APPEND(";events=%s%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
+                   p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "", p->background ? "g" : "");
+            if (p->background) APPEND(";swap_blocks=%lu", (unsigned long)p->swap_blocks);
             APPEND(";presets=%lu", (unsigned long)p->num_presets);
             for (uint32_t k = 0; k < p->num_presets && p->preset_name; k++) {
                 char pn[40];
@@ -590,7 +685,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             int k = 0;
             while (t[k] && t[k] != ' ' && k < 31) { name[k] = t[k]; k++; }
             name[k] = 0;
-            int core = opt_int(t, "core=", 1), fwd = opt_int(t, "fwd=", 0);
+            int core = opt_int(t, "core=", -1), fwd = opt_int(t, "fwd=", 0);   // no core= -> the profile's
             int par = strstr(t, "mode=par") != NULL;
             load_opts = t + k;
             int r = load(i, name, core, par, fwd, out, outlen);
@@ -729,10 +824,14 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 else { snprintf(out, outlen, "error: cap=src|dac"); return -1; }
             }
             if ((p = strstr(t, "bend="))) dsp_bend_range = strtof(p + 5, NULL);
-            if ((p = strstr(t, "wdelay="))) {   // worker deadline: 1 or 2 blocks (latency +1 / +2 blocks)
-                int d = atoi(p + 7);
-                if (d < 1 || d > 2) { snprintf(out, outlen, "error: wdelay=1|2"); return -1; }
-                dsp_worker_depth = (uint8_t)d;
+            if ((p = strstr(t, "wdelay="))) {   // worker deadline: 1 | 2 blocks (manual), auto = from profiles
+                if (!strncmp(p + 7, "auto", 4)) dsp_wdelay_manual = 0;
+                else {
+                    int d = atoi(p + 7);
+                    if (d < 1 || d > 2) { snprintf(out, outlen, "error: wdelay=1|2|auto"); return -1; }
+                    dsp_wdelay_manual = (uint8_t)d;
+                }
+                update_wdelay();
             }
             // "delay=" not as part of "wdelay="
             p = NULL;
@@ -749,8 +848,9 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 for (int i = 0; i < DSP_SLOTS; i++)
                     if (dsp_slot[i].state == SL_ACTIVE) dsp_push_ev(&dsp_slot[i], &e);
             }
-            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s;wdelay=%d", dsp_cap_dac ? "dac" : "src", (double)dsp_bend_range,
-                   (double)host_tempo, dsp_force_delay ? "on" : "auto", dsp_worker_depth);
+            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s;wdelay=%d;wdelay_src=%s", dsp_cap_dac ? "dac" : "src",
+                   (double)dsp_bend_range, (double)host_tempo, dsp_force_delay ? "on" : "auto", dsp_worker_depth,
+                   dsp_wdelay_manual ? "manual" : "profile");
             return 0;
         }
         case 'Q': {   // Q [n] [calls]: calibration kernel cycles (kernels.c), IRAM and flash copies
@@ -768,6 +868,44 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 memcpy(&f, &w[k], 4);
                 APPEND("%s%08lx:%g", k ? ";" : "", (unsigned long)w[k], (double)f);
             }
+            return 0;
+        }
+        case 'H': {   // H [slot] | H R <slot|*>: per-slot cycle stats since the slot's last reset (4g)
+            if (t[0] == 'R') {
+                const char *a = t + 1;
+                while (*a == ' ') a++;
+                for (int i = 0; i < DSP_SLOTS; i++) {
+                    if (*a != '*' && atoi(a) != i) continue;
+                    dsp_slot[i].h_reset = 1;   // the executing thread clears at its next block
+                    dsp_slot[i].h_miss = 0;
+                    dsp_slot[i].h_swaps0 = swap_counts(&dsp_slot[i], &dsp_slot[i].h_late0);
+                }
+                snprintf(out, outlen, "ok");
+                return 0;
+            }
+            int only = *t ? atoi(t) : -1;
+            for (int i = 0; i < DSP_SLOTS; i++) {
+                dsp_slot_t *s = &dsp_slot[i];
+                if (s->state == SL_EMPTY || !s->pl || (only >= 0 && i != only)) continue;
+                uint32_t hn = s->h_n, p99 = 0;
+                if (hn) {   // the bucket where the cumulative count reaches 99 %
+                    uint32_t tot = 0, acc = 0;
+                    for (int k = 0; k < DSP_HIST_N; k++) tot += s->hist[k];
+                    for (int k = 0; k < DSP_HIST_N; k++) {
+                        acc += s->hist[k];
+                        if (acc * 100ull >= tot * 99ull) { p99 = dsp_hist_edge(k); break; }
+                    }
+                    if (p99 > s->h_max) p99 = s->h_max;
+                }
+                uint32_t late = 0, sw = swap_counts(s, &late);
+                APPEND("%sh%d=%s,core=%d,n=%lu,mean=%lu,p99=%lu,max=%lu,miss=%lu,swaps=%lu,late=%lu,bg_max=%lu",
+                       n ? ";" : "", i, s->pl->name,
+                       s->core ? 1 : 0, (unsigned long)hn, (unsigned long)(hn ? s->h_sum / hn : 0), (unsigned long)p99,
+                       (unsigned long)s->h_max, (unsigned long)s->h_miss, (unsigned long)(sw - s->h_swaps0),
+                       (unsigned long)(late - s->h_late0), (unsigned long)s->bg_max);
+            }
+            APPEND("%sbudget=%lu;rate=%d;block=%d;wdelay=%d", n ? ";" : "", (unsigned long)DSP_BLOCK_CYCLES,
+                   (int)AMYX_SAMPLE_RATE, DSP_B, dsp_worker_depth);
             return 0;
         }
         case 'R':

@@ -10,11 +10,20 @@
 //   0.0  tempo 120
 //   0.0  preset <slot> <index>
 //   3.0  reset [<slot>]
+// Generic forms (expanded by resolve() against the plugin's parameter table / presets; for
+// category stimulus scripts that work with any plugin, tulip/amyboard/dsp/profiles/stimulus):
+//   1.0  sweep <slot>.<param|*> <from> <to> <duration>   ramp in normalized units (0 = min,
+//                                                         1 = max); * = every parameter
+//   1.0  steps <slot>.<param|*stepped> <interval>        every integer value min..max in turn
+//                                                         (*stepped: all stepped params, one
+//                                                         after another), then back to the default
+//   1.0  presets <slot> <interval>                       every preset in turn
 // <slot> is a slot label (the plugin name unless renamed with -p name@label) or its index.
 #pragma once
 
 #include "slot_host.hpp"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,6 +37,9 @@ struct Timed {
     bool ramp = false;
     float from = 0, to = 0;
     double dur = 0;
+    // generic forms (expanded by resolve())
+    enum Gen : uint8_t { None, Sweep, Steps, Presets } gen = None;
+    double interval = 0;
 };
 
 class Schedule {
@@ -39,7 +51,11 @@ class Schedule {
     void resolve(SlotHost &h);                                       // slot/param names -> indices
     // apply everything due before frame `frame` (call before each block, processing thread)
     void run_until(SlotHost &h, uint64_t frame);
+    // instead of applying to h: hand each due event (ramps: their current value) to `sink`
+    // (the board runner sends them as SysEx/MIDI); `frame` in h's sample rate
+    void run_until(SlotHost &h, uint64_t frame, const std::function<void(const Event &)> &sink);
     double end_time() const;
+    void scale_time(double f);   // all times and durations x f (compress a stimulus script)
     size_t size() const { return ev_.size(); }
 
   private:

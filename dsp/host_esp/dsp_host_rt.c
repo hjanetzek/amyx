@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_cpu.h"
+#include "esp_timer.h"
 #include "esp_task.h"
 #include "usb_audio.h"
 #include "cv_midi.h"
@@ -53,11 +54,26 @@ typedef struct {
 static dsp_job_t jobs[DSP_JOBS];
 static float bhist[DSP_JOBS][AMYX_DSP_NUM_OUT][DSP_B];   // chain output of the last blocks (delayed dry)
 static float wslot[AMYX_DSP_NUM_OUT][DSP_B];
-static uint32_t blk;                  // host block counter
+static volatile uint32_t blk;         // host block counter (read by the worker)
 static uint32_t worker_posts;         // posts since the worker path engaged
 static uint32_t worker_consec_miss;
 static TaskHandle_t worker_task;
 volatile uint8_t dsp_worker_depth = 1;
+
+// 1/8-octave bucket: 8 * log2(c), from the top bits (no FPU, no log)
+static inline int dsp_hist_bucket(uint32_t c) {
+    if (c < 2) return 0;
+    int e = 31 - __builtin_clz(c);                       // floor(log2 c)
+    uint32_t m = e >= 3 ? (c >> (e - 3)) & 7 : (c << (3 - e)) & 7;   // next 3 bits
+    int b = e * 8 + (int)m;
+    return b < DSP_HIST_N ? b : DSP_HIST_N - 1;
+}
+
+uint32_t dsp_hist_edge(int b) {   // upper edge: 2^e * (1 + (m+1)/8)
+    int e = b / 8, m = b % 8;
+    uint64_t v = ((uint64_t)(8 + m + 1) << e) >> 3;
+    return v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v;
+}
 
 bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e) {
     bool ok;
@@ -73,13 +89,28 @@ bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e) {
     return ok;
 }
 
-// Executing thread: apply queued control events between blocks.
+static TaskHandle_t bg_task;
+
+void dsp_bg_kick(void) {
+    if (bg_task) xTaskNotifyGive(bg_task);
+}
+
+// Executing thread: apply queued control events between blocks. A reset waits
+// (stays queued) while the background task is inside this slot's background().
 static void drain(dsp_slot_t *s) {
     const amyx_dsp_plugin_t *p = s->pl;
     uint32_t h = __atomic_load_n(&s->qh, __ATOMIC_ACQUIRE);
+    bool applied = false;
     while (s->qt != h) {
         dsp_ev_t e = s->q[s->qt & (DSP_QN - 1)];
+        if (e.kind == EV_RESET && p->background) {
+            __atomic_store_n(&s->bg_hold, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&s->bg_busy, __ATOMIC_SEQ_CST)) {
+                break;   // retry next block
+            }
+        }
         __atomic_store_n(&s->qt, s->qt + 1, __ATOMIC_RELEASE);
+        applied = true;
         switch (e.kind) {
             case EV_PARAM: if (p->set_param) p->set_param(s->mem, e.idx, e.v); break;
             case EV_MIDI: if (p->midi) p->midi(s->mem, e.b, e.len); break;
@@ -89,8 +120,47 @@ static void drain(dsp_slot_t *s) {
             case EV_BEND: if (p->pitch_bend) p->pitch_bend(s->mem, e.v); break;
             case EV_TEMPO: if (p->tempo) p->tempo(s->mem, e.v); break;
             case EV_PRESET: if (p->load_preset) p->load_preset(s->mem, e.idx); break;
-            case EV_RESET: if (p->reset) p->reset(s->mem); break;
+            case EV_RESET:
+                if (p->reset) p->reset(s->mem);
+                __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
+                break;
             default: break;
+        }
+    }
+    if (applied && p->background) {
+        dsp_bg_kick();   // "called after any control call"
+    }
+}
+
+// Background task (API v4): core 0, lowest priority -- it only gets what the
+// worker, the MIDI/CV tasks and the console leave. Serves every active slot
+// with a background(); keeps calling while any returns nonzero.
+static void bg_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        bool more = true;
+        while (more) {
+            more = false;
+            for (int i = 0; i < DSP_SLOTS; i++) {
+                dsp_slot_t *s = &dsp_slot[i];
+                const amyx_dsp_plugin_t *p = s->pl;
+                if (s->state != SL_ACTIVE || !p || !p->background) continue;
+                __atomic_store_n(&s->bg_busy, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&s->bg_hold, __ATOMIC_SEQ_CST) || s->state != SL_ACTIVE) {
+                    __atomic_store_n(&s->bg_busy, 0, __ATOMIC_SEQ_CST);
+                    continue;
+                }
+                uint32_t c0 = esp_cpu_get_cycle_count();
+                int r = p->background(s->mem);
+                uint32_t dc = esp_cpu_get_cycle_count() - c0;
+                __atomic_store_n(&s->bg_busy, 0, __ATOMIC_SEQ_CST);
+                s->bg_calls++;
+                s->bg_cycles += dc;
+                if (dc > s->bg_max) s->bg_max = dc;
+                if (r) more = true;
+            }
+            if (more) taskYIELD();
         }
     }
 }
@@ -136,6 +206,21 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
     s->last = dc;
     if (dc > s->max) s->max = dc;
     s->mean += ((float)dc - s->mean) * (1.0f / 64.0f);
+    if (s->h_reset) {
+        s->h_reset = 0;
+        s->h_sum = 0;
+        s->h_n = s->h_max = 0;
+        memset(s->hist, 0, sizeof(s->hist));
+    }
+    s->h_sum += dc;
+    s->h_n++;
+    if (dc > s->h_max) s->h_max = dc;
+    int b = dsp_hist_bucket(dc);
+    if (s->hist[b] < 0xFFFF) s->hist[b]++;
+    else {   // saturating: halve all (keeps the shape)
+        for (int k = 0; k < DSP_HIST_N; k++) s->hist[k] >>= 1;
+        s->hist[b]++;
+    }
     return dc;
 }
 
@@ -323,7 +408,7 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
             (void)pending;
             dsp_worker_misses++;
             for (int i = 0; i < DSP_SLOTS; i++)
-                if (dsp_slot[i].core == 0 && dsp_slot[i].state == SL_ACTIVE) dsp_slot[i].misses++;
+                if (dsp_slot[i].core == 0 && dsp_slot[i].state == SL_ACTIVE) { dsp_slot[i].misses++; dsp_slot[i].h_miss++; }
             // a miss adds two: sustained misses (also alternating with late
             // results, i.e. a worker load just above 100 %) trip it after ~8-16 blocks
             worker_consec_miss += 2;
@@ -382,11 +467,26 @@ static void worker_fn(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        int64_t busy_since = esp_timer_get_time();
         for (;;) {   // posted jobs, oldest first
             dsp_job_t *jb = NULL;
             for (int j = 0; j < DSP_JOBS; j++)
                 if (jobs[j].state == 1 && (!jb || (int32_t)(jobs[j].seq - jb->seq) < 0)) jb = &jobs[j];
             if (!jb) break;
+            // A job the audio task can no longer use (older than blk - depth): drop it
+            // instead of burning core 0 on it.
+            if ((int32_t)(jb->seq - (blk - dsp_worker_depth)) < 0) {
+                __atomic_store_n(&jb->state, 0, __ATOMIC_RELEASE);
+                continue;
+            }
+            // An overloaded worker (jobs back to back) must not starve core 0's lower
+            // tasks (CV I2C, MIDI, console): after ~4 ms of continuous work, give up one
+            // tick. The legacy I2C driver times out mid-transaction when starved, and its
+            // FSM reset then storms its ISR into the interrupt watchdog (reset bug, 4g).
+            if (esp_timer_get_time() - busy_since > 4000) {
+                vTaskDelay(1);
+                busy_since = esp_timer_get_time();
+            }
             amyx_dsp_io_t io = { .n = DSP_B, .frame = jb->frame };
             for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = jb->in[k];
             for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = jb->out[k];
@@ -413,4 +513,7 @@ void dsp_rt_init(void) {
     // Core 0, above the MIDI/CV tasks (usb_midi MAX-3, cv_writer MAX-4): a heavy
     // worker slot delays those by up to its block budget.
     xTaskCreatePinnedToCore(worker_fn, "dsp_worker", 4096, NULL, ESP_TASK_PRIO_MAX - 2, &worker_task, 0);
+    // background preparation (API v4): lowest priority on core 0; a big stack for
+    // engine Reset()s (e.g. the MI engines' allocators/initialisers)
+    xTaskCreatePinnedToCore(bg_fn, "dsp_bg", 16384, NULL, ESP_TASK_PRIO_MIN + 1, &bg_task, 0);
 }

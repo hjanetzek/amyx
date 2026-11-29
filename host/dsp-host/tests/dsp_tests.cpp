@@ -149,8 +149,18 @@ static bool inst_init(Inst &x, const amyx_dsp_plugin_t *p)
     x.fmem.assign(r.fast_mem / sizeof(float) + 16, 0.0f);
     return p->init(x.mem.data(), x.fmem.data(), (float)g_sr, 32) == 0;
 }
+// API v4: these tests drive plugins directly (no SlotHost), so run background() themselves,
+// synchronously, after control calls (as the harness does in offline mode)
+static void inst_bg(Inst &x)
+{
+    if (x.p->background)
+        while (x.p->background(x.mem.data())) {
+        }
+}
+
 static void inst_block(Inst &x, uint64_t frame, float seed, std::vector<float> &l, std::vector<float> &r)
 {
+    inst_bg(x);
     static float in[AMYX_DSP_NUM_IN][32];
     for (int b = 0; b < AMYX_DSP_NUM_IN; b++)
         for (int i = 0; i < 32; i++)
@@ -412,6 +422,11 @@ static void test_mi(const std::vector<const amyx_dsp_plugin_t *> &list)
                 p->set_param(x.mem.data(), (uint32_t)ipo, pi ? 2.0f : 0.0f);
                 const int nn[4] = {48, 55, 62, 69};
                 int step = (int)(g_sr / 4 / 32);
+                // the polyphony change takes effect swap_blocks (+ the fade) after the request (API v4)
+                for (uint32_t k = 0; k < p->swap_blocks + 4; k++)
+                    inst_block(x, 0, 0.0f, l, r);
+                l.clear();
+                r.clear();
                 for (int k = 0; k < step * 5; k++) {
                     if (k % step == 0 && k / step < 4)
                         p->note_on(x.mem.data(), (uint8_t)nn[k / step], 1.0f);

@@ -1,6 +1,7 @@
 // libamyx: SysEx control client (F0 00 03 45 'z' 'X' <cmd> ... F7 on cable 0)
 #include "amyx/amyx.hpp"
 
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -579,7 +580,9 @@ DspStatus Control::dsp_status()
 std::string Control::dsp_load(int slot, const std::string &plugin, int core, bool parallel, bool forward,
                               const std::string &init)
 {
-    std::string a = "A" + std::to_string(slot) + " " + plugin + " core=" + std::to_string(core ? 1 : 0);
+    std::string a = "A" + std::to_string(slot) + " " + plugin;
+    if (core >= 0)
+        a += " core=" + std::to_string(core ? 1 : 0);
     if (parallel)
         a += " mode=par";
     if (forward)
@@ -618,6 +621,42 @@ std::string Control::dsp_maps() { return dsp_req(*this, "M"); }
 void Control::dsp_unmap(int index) { dsp_req(*this, index < 0 ? std::string("X*") : "X" + std::to_string(index)); }
 KeyValues Control::dsp_options(const std::string &kv) { return parse_kv(dsp_req(*this, "O " + kv)); }
 void Control::dsp_reset_stats() { dsp_req(*this, "R"); }
+
+DspCycles Control::dsp_cycles(int slot)
+{
+    DspCycles c;
+    c.raw = parse_kv(dsp_req(*this, slot < 0 ? std::string("H") : "H" + std::to_string(slot)));
+    for (auto &e : c.raw) {
+        if (e.first.size() < 2 || e.first[0] != 'h' || !isdigit((unsigned char)e.first[1]))
+            continue;
+        DspSlotCycles s;
+        s.slot = atoi(e.first.c_str() + 1);
+        size_t comma = e.second.find(',');
+        s.plugin = e.second.substr(0, comma);
+        KeyValues kv = parse_kv(comma == std::string::npos ? "" : e.second.substr(comma + 1), ",");
+        s.core = (int)ul(kv, "core");
+        s.blocks = ul(kv, "n");
+        s.mean = ul(kv, "mean");
+        s.p99 = ul(kv, "p99");
+        s.max = ul(kv, "max");
+        s.misses = ul(kv, "miss");
+        s.swaps = ul(kv, "swaps");
+        s.late_swaps = ul(kv, "late");
+        s.bg_max = ul(kv, "bg_max");
+        c.slots.push_back(s);
+    }
+    c.budget = ul(c.raw, "budget");
+    c.rate = (unsigned)ul(c.raw, "rate");
+    c.block = (unsigned)ul(c.raw, "block");
+    c.wdelay = (unsigned)ul(c.raw, "wdelay");
+    return c;
+}
+
+void Control::dsp_cycles_reset(int slot)
+{
+    std::string r = dsp_req(*this, slot < 0 ? std::string("H R *") : "H R " + std::to_string(slot));
+    (void)r;
+}
 
 std::string Control::reboot(Reboot kind)
 {

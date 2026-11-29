@@ -23,6 +23,7 @@
 #define DSP_WORKER_PCT   85          // admission: worker slots <= 85 % (core 0)
 #define DSP_OVER_PCT     85          // runtime overrun threshold (inline total)
 #define DSP_OVER_N       8           // consecutive overruns/misses -> auto-bypass
+#define DSP_HIST_N       200         // 1/8-octave buckets: 2^(i/8) cycles, up to 2^25
 
 enum { SL_EMPTY = 0, SL_LOADING, SL_ACTIVE, SL_RETIRING, SL_RETIRED };
 enum { EV_PARAM = 0, EV_MIDI, EV_NOTE_ON, EV_NOTE_OFF, EV_ALL_OFF, EV_BEND, EV_TEMPO, EV_PRESET, EV_RESET };
@@ -53,6 +54,21 @@ typedef struct {
     // stats (executing thread writes)
     uint32_t est;             // admitted cycles per block (measured at load)
     volatile uint32_t last, max;
+    // profile stats (D H): exact sum/max + a 1/8-octave log histogram of cycles per block
+    uint64_t h_sum;
+    uint32_t h_n, h_max;
+    uint16_t hist[DSP_HIST_N];
+    volatile uint8_t h_reset;   // set by control, applied by the executing thread
+    volatile uint32_t h_miss;   // worker misses since the last D H R
+    uint8_t core_src;           // 0 default, 1 profile, 2 manual (D A core=)
+    uint32_t est_noise;         // the load-time noise measurement (est = max(this, profile max))
+    // background preparation (API v4): served by the dsp_bg task (core 0, lowest priority)
+    volatile uint32_t bg_busy;  // the bg task is inside background() for this slot
+    volatile uint32_t bg_hold;  // control/audio: don't start background() (reset/unload pending)
+    volatile uint32_t bg_calls;
+    volatile uint64_t bg_cycles;
+    volatile uint32_t bg_max;
+    uint32_t h_swaps0, h_late0;  // swap_stats() at the last D H R (counts since then)
     float mean;
     volatile uint32_t overs, consec, misses, autocount;
 } dsp_slot_t;
@@ -83,7 +99,22 @@ extern const uint32_t amyx_dsp_registry_n;
 const amyx_dsp_plugin_t *dsp_find_plugin(const char *name);
 
 bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e);   // any task
+uint32_t dsp_hist_edge(int bucket);                     // upper edge (cycles) of a bucket
+// Profile table (generated from dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt)
+typedef struct {
+    const char *name;
+    uint32_t mean, p99, max;
+    uint8_t core, wdelay, heavy;
+    uint8_t spike;          // reconfiguration (model/engine change) spikes above max
+    uint32_t spike_cyc;     // their size, cycles (0 = unknown)
+} amyx_dsp_profile_t;
+extern const amyx_dsp_profile_t amyx_dsp_profiles[];
+extern const uint32_t amyx_dsp_profiles_n;
+extern const char *const amyx_dsp_profile_file;   // "" if none
+const amyx_dsp_profile_t *dsp_find_profile(const char *name);
+extern volatile uint8_t dsp_wdelay_manual;   // 0 = from the loaded worker slots' profiles
 float dsp_map_value(const dsp_map_t *m, float x01);
 void dsp_rt_init(void);
+void dsp_bg_kick(void);                 // any task: run background() of the slots that have it
 
 #endif

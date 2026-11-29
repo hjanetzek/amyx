@@ -1,0 +1,16 @@
+# AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): 48000 Hz, block 32 x 4 DMA, budget 160000 cycles/block (240 MHz)
+# measured 2026-11-29 by amyx-dsp profile, fw amyboard-native v5.4.1 (Nov 29 2026 17:55:45), part ota_0
+# <plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   (cycles per block; placement on p99: <= 50 % inline, <= 70 % worker wdelay=1, else wdelay=2; heavy: > 90 % or misses at wdelay=2; spike: max > 100 % of the block, i.e. a reconfiguration spike)
+# finding: macro_osc_0 reconfiguration spike 165940 cycles (103 % of the block) -- see spike notes
+# finding: modal_res_0 reconfiguration spike 186262 cycles (116 % of the block) -- see spike notes
+biquad_eq        mean=42207 p99=81086 max=81086 core=0 wdelay=1
+delfx_filter_0   mean=12460 p99=18432 max=21408 core=1 wdelay=1
+delfx_simple_0   mean=4771 p99=10240 max=12644 core=1 wdelay=1
+gain             mean=1139 p99=1536 max=7225 core=1 wdelay=1
+macro_osc_0      mean=41161 p99=65536 max=165940 core=0 wdelay=2 spike=165940 spike
+mi_reverb        mean=37932 p99=73728 max=77751 core=1 wdelay=1
+modal_res_0      mean=81145 p99=163840 max=186262 core=0 wdelay=2 heavy spike=186262 spike
+pluck_0          mean=20916 p99=26624 max=27679 core=1 wdelay=1
+revfx_tmpl_0     mean=1385 p99=4608 max=7331 core=1 wdelay=1
+waves_0          mean=15099 p99=20480 max=26397 core=1 wdelay=1
+waves_1          mean=15119 p99=20480 max=21886 core=1 wdelay=1

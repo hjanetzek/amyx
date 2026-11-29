@@ -786,7 +786,15 @@ without a display (no video subsystem).
 - **Big caches (32 KB I + 64 KB D) are now the native default** ("until we run out of heap"; heap about 104 → 52 KB free), and each build dir gets its own sdkconfig.
 - The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
 - Host estimates are about 2× low for MI (flash/PSRAM effects). |
-| **4g. Per-plugin cost profiles and defaults** (started 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate.
+| **4g. Per-plugin cost profiles and defaults** (first profile written 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate. **Status:**
+- Runner, stimulus scripts, D H stats, compiled-in profile, p99-based placement and `spike` fields work; first `esp32s3_48000_32x4.txt` written.
+- **API v4 background preparation:** model swaps are clean (macro_osc spike 177k → 166k, modal_res 693k → 186k), but preset loads/note-on resets still spike, and late swaps occur when core 0 is busy.
+- **Board reset bug fixed:** an overloaded worker starved cv_read_task → I2C timeout → FSM reset ISR storm → interrupt WDT. The worker now yields after 4 ms busy; I2C timeouts are 50 ms.
+- **Open:**
+  - route preset loads/resets through background;
+  - robust swap_blocks;
+  - runner `--write` merge, wdelay restore, bg stats;
+  - placement on full-sweep vs typical-use p99 (biquad_eq lands on the worker). |
 - **Profile table** per build configuration: `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin:
   `<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy]`
   It's compiled into the firmware registry.

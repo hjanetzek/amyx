@@ -372,6 +372,76 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                     settled_at >= 0 ? fmt("settled at %.1f s", settled_at).c_str() : "NOT settled"));
         (void)best_after;
     }
+    // ---- reconfiguration spikes: every stepped param through its values (models, modes); the
+    //      worst process() block in the swap window after each change vs the steady median.
+    //      With background() (API v4) the preparation runs outside process() (synchronously,
+    //      between blocks), so process() must not spike: FAIL; without it: WARN (the spike is
+    //      real on the board: a glitch at every mode change)
+    {
+        // three repetitions, the smallest worst block counts: a reconfiguration spike is in all
+        // three, a host preemption is not
+        double worst_min = 1e300, steady = 0;
+        std::string at;
+        int changes = 0;
+        uint32_t late = 0, sw = 0;
+        uint64_t bgc = 0, bgin = 0;
+        for (int rep = 0; rep < 3; rep++) {
+            Driver d(p);
+            d.run(0.3);
+            double st = d.median(500), worst = 0;
+            std::string at1;
+            uint32_t window = (p->swap_blocks ? p->swap_blocks : 0) + 8;
+            changes = 0;
+            for (uint32_t i = 0; i < p->num_params; i++) {
+                const amyx_dsp_param_t &q = p->params[i];
+                if (!(q.flags & AMYX_DSP_PARAM_STEPPED))
+                    continue;
+                for (int v = (int)ceilf(q.min); v <= (int)floorf(q.max) && changes < 200; v++) {
+                    d.h.set_param_now(0, i, (float)v);
+                    changes++;
+                    for (uint32_t b = 0; b < window; b++) {
+                        double t = d.block();
+                        if (t > worst) {
+                            worst = t;
+                            at1 = fmt("%s=%d (+%u blocks)", q.name, v, b);
+                        }
+                    }
+                }
+                d.h.set_param_now(0, i, q.def);
+                d.run(0.05);
+            }
+            uint32_t l = 0;
+            sw = d.h.swaps(0, &l);
+            late += l;
+            bgc += d.h.bg_calls.load();
+            bgin += d.h.bg_in_process.load();
+            if (worst < worst_min) {
+                worst_min = worst;
+                steady = st;
+                at = at1;
+            }
+        }
+        double worst = worst_min;
+        if (changes) {
+            bool spike = worst > 5.0 * steady + 20000.0;
+            std::string det = fmt("%d changes (x3), steady %.0f ns, worst %.0f ns (%.1fx) at %s; swaps %u, late %u", changes,
+                                  steady, worst, worst / steady, at.c_str(), sw, late);
+#ifdef AMYX_DSP_SANITIZED
+            r.info(nm, "reconfiguration: no spike in process() after mode changes", det);
+#else
+            if (p->background)
+                r.check(!spike && late == 0, nm, "reconfiguration: no spike in process() after mode changes "
+                                                 "(background preparation)", det);
+            else if (spike)
+                r.warning(nm, "reconfiguration spike in process() after a mode change (no background preparation)", det);
+            else
+                r.check(true, nm, "reconfiguration: no spike in process() after mode changes", det);
+#endif
+        }
+        if (p->background)
+            r.check(bgin == 0, nm, "background() never runs inside process()",
+                    fmt("%llu background calls, %llu inside process()", (unsigned long long)bgc, (unsigned long long)bgin));
+    }
     // ---- (b) exact settle
     r.info(nm, "settle (b): exact cur == target", "not observable through the ABI; see the whitebox tests (amyx-dsp-test) "
                                                  "and the steady-state call counts below");

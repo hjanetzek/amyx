@@ -27,6 +27,7 @@
 #include <thread>
 #include <time.h>
 #include <vector>
+#include <unistd.h>
 
 using namespace std::chrono_literals;
 
@@ -576,8 +577,8 @@ static void print_dsp_status(const amyx::DspStatus &st)
 static int cmd_dsp(Args &a)
 {
     Common c(a);
-    int core = a.geti("core", 1);
-    bool par = a.has("parallel"), fwd = a.has("fwd");
+    int core = a.geti("core", -1);   // -1: the plugin's profile
+    bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset");
     if (!a.check("dsp") || !c.ok)
         return 1;
     std::string sub = a.pos.size() > 1 ? a.pos[1] : "status";
@@ -667,6 +668,20 @@ static int cmd_dsp(Args &a)
         print_kv(ctl.dsp_options(kv));
         return 0;
     }
+    if (sub == "cycles") {   // dsp cycles [slot] [--reset]: per-slot mean/p99/max since the last reset
+        int slot = a.pos.size() > 2 ? atoi(arg(2).c_str()) : -1;
+        amyx::DspCycles c = ctl.dsp_cycles(slot);
+        for (auto &e : c.slots)
+            printf("  slot %d  %-14s core %d  blocks %-8lu mean %7lu (%5.1f%%)  p99 %7lu (%5.1f%%)  max %7lu (%5.1f%%)  misses %lu"
+                   "  swaps %lu late %lu\n",
+                   e.slot, e.plugin.c_str(), e.core, e.blocks, e.mean, c.budget ? 100.0 * e.mean / c.budget : 0, e.p99,
+                   c.budget ? 100.0 * e.p99 / c.budget : 0, e.max, c.budget ? 100.0 * e.max / c.budget : 0, e.misses,
+                   e.swaps, e.late_swaps);
+        printf("  budget %lu cycles/block (%u Hz, %u frames), worker wdelay %u\n", c.budget, c.rate, c.block, c.wdelay);
+        if (reset)
+            ctl.dsp_cycles_reset(slot);
+        return 0;
+    }
     if (sub == "stats-reset") {
         ctl.dsp_reset_stats();
         printf("  ok\n");
@@ -675,7 +690,8 @@ static int cmd_dsp(Args &a)
     fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] |\n"
                     "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
                     "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain_db[,lo=,hi=,curve=]\" |\n"
-                    "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] | stats-reset\n");
+                    "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] | stats-reset |\n"
+                    "    cycles [slot] [--reset]\n");
     return 1;
 }
 
@@ -1788,6 +1804,7 @@ static void usage()
         "            calibrate <ch> [<m_lo> <m_hi>] [--save] | cal | cal-clear out|in <ch> [--save] |\n"
         "            calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] | read [--seconds N]\n"
         "  midi-route [din_to_synth=0|1] [amy_to_din=0|1]   TRS MIDI routing (SysEx M; not stored)\n"
+        "  dsp       profile <plugin>|--all [--write|--check] [--seconds N]   (runs amyx-dsp profile: 4g)\n"
         "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] |\n"
         "            unload | set <slot> <param> <v> | get | bypass|forward <slot> on|off | preset | reset |\n"
         "            map \"<kv>\" | maps | unmap <i|all> | opt [cap=src|dac bend= tempo=] | stats-reset   (native firmware)\n"
@@ -1805,8 +1822,37 @@ static void usage()
         amyx::version());
 }
 
+// `amyx-test dsp profile ...` (Phase 4g) is amyx-dsp's runner (it needs the stimulus scripts and
+// the plugin descriptors): exec amyx-dsp from next to this binary (build tree: dsp-host/), else PATH
+static int forward_dsp_profile(int argc, char **argv)
+{
+    std::vector<std::string> cand;
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        std::string dir(exe);
+        dir = dir.substr(0, dir.rfind('/'));
+        cand.push_back(dir + "/dsp-host/amyx-dsp");
+        cand.push_back(dir + "/amyx-dsp");
+    }
+    cand.push_back("amyx-dsp");
+    std::vector<char *> av;
+    av.push_back(const_cast<char *>("amyx-dsp"));
+    for (int i = 2; i < argc; i++)   // "profile" and its arguments
+        av.push_back(argv[i]);
+    av.push_back(nullptr);
+    for (auto &c : cand)
+        if (c.find('/') == std::string::npos ? true : access(c.c_str(), X_OK) == 0)
+            execvp(c.c_str(), av.data());
+    fprintf(stderr, "amyx-test dsp profile: amyx-dsp not found (build tools/amyboard-usbif with dsp-host)\n");
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 3 && !strcmp(argv[1], "dsp") && !strcmp(argv[2], "profile"))
+        return forward_dsp_profile(argc, argv);
     if (argc < 2) {
         usage();
         return 1;

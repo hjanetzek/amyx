@@ -157,6 +157,47 @@ too (`host_esp/kernels_iram.c`, SysEx `D Q`). Its cycles per call at n=32 go int
 with the median ESP/host ratio, and also print the min..max range. They are estimates: the
 cache, PSRAM and IRAM placement of the plugin differ from the kernels.
 
+## Cost profiles (Phase 4g): `amyx-dsp profile`
+
+`amyx-dsp profile <plugin>... | --all [--write | --check] [--seconds N]` (also
+`amyx-test dsp profile ...`, which runs this) measures plugins on the board under realistic
+conditions, then derives their defaults.
+
+**What a run does, per plugin**
+- **Configurations:** each plugin is measured in 3 configurations: inline, then the core-0
+  worker with `wdelay=1` and with `wdelay=2`. The core is passed explicitly, so an existing
+  profile doesn't decide the placement. A configuration the board's admission refuses is
+  recorded as refused.
+- **Audio:** the runner loads the plugin in slot 0 and streams 4-ch USB audio at the board's
+  rate: program material on OUT 1/2, and the category stimulus on OUT 3/4.
+- **Stimulus script:** `tulip/amyboard/dsp/profiles/stimulus/<fx|osc|util>.txt` plays in real
+  time:
+  - params are sent as SysEx, coalesced, at most 80/s;
+  - notes, CC and bend are sent as MIDI on the Synth cable, forwarded to the slot.
+- **Stats:** the runner reads the slot's cycle stats (`D H`: mean/p99/max cycles per block,
+  misses) and the D S overruns.
+- **Script length:** `--seconds` shorter than the script time-compresses the whole script.
+- **Defaults:** max ≤ 50 % → inline; worker with wdelay=1 if max ≤ 70 % and no misses; otherwise
+  wdelay=2. `heavy` means over 90 % or misses even with wdelay=2.
+- **Output:**
+  - `--write` merges the lines into `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`
+    (taken from the board's `I` reply), which is compiled into the firmware registry.
+  - `--check` warns at > 15 % on mean/max and > 25 % on p99 (~9 % bucket resolution), and when
+    the defaults change.
+
+**Stimulus scripts** use the script format plus three generic forms, so one script fits every
+plugin of a category: `sweep <slot>.<param|*> <from> <to> <s>` (normalized 0..1),
+`steps <slot>.<param|*stepped> <interval>` (every integer value, e.g. all macro_osc models), and
+`presets <slot> <interval>`.
+- fx: param sweeps, presets, stepped modes, chords for note-aware fx.
+- osc: chords, fast 16ths with changing velocities, every model, sweeps with bend and CC 1.
+- CV inputs can't be driven from the host. To modulate a param with CV, patch a CV out to a CV
+  in, or use a CC map.
+
+**Host side:** `amyx-dsp bench --stimulus [-p P...] --calib calib/esp32s3_32x4.txt` runs the
+same stimulus on the host. It prints the host mean/p99/max, the ESP estimate, the board profile
+line, and the board/host ratio: the number the calibration should converge to.
+
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
 `tulip/amyboard/dsp/mi/` builds two native plugins on Emilie Gillet's MIT eurorack code:

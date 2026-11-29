@@ -1,6 +1,8 @@
 // slot_host.cpp -- see slot_host.hpp
 #include "slot_host.hpp"
 
+#include <chrono>
+
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +138,7 @@ SlotHost::SlotHost(float sr, uint32_t block) : sr_(sr), block_(block), q_(1024)
 
 SlotHost::~SlotHost()
 {
+    stop_background();
     for (auto &s : slots_) {
         aligned_free(s.mem);
         aligned_free(s.fast);
@@ -213,6 +216,7 @@ void SlotHost::set_param_now(int slot, uint32_t idx, float v)
     s.values[idx] = v;
     if (s.p->set_param)
         s.p->set_param(s.mem, idx, v);
+    after_control();
 }
 
 void SlotHost::apply(const Event &e)
@@ -239,11 +243,103 @@ void SlotHost::apply(const Event &e)
         }
         break;
     case Event::Reset:
+        bg_pause();   // the contract: no background() around reset()
         for (size_t i = 0; i < slots_.size(); i++)
             if ((e.slot < 0 || (int)i == e.slot) && slots_[i].p->reset)
                 slots_[i].p->reset(slots_[i].mem);
+        bg_resume();
         break;
     }
+    if (e.type != Event::SetParam)   // (set_param_now already did)
+        after_control();
+}
+
+// ---- background preparation (API v4)
+
+void SlotHost::run_background_sync()
+{
+    for (auto &s : slots_)
+        if (s.p->background) {
+            if (in_process_.load() && std::this_thread::get_id() == proc_thread_)
+                bg_in_process++;
+            int guard = 0;
+            while (s.p->background(s.mem) && ++guard < 100000)
+                bg_calls++;
+            bg_calls++;
+        }
+}
+
+void SlotHost::after_control()
+{
+    bool any = false;
+    for (auto &s : slots_)
+        any |= s.p->background != nullptr;
+    if (!any)
+        return;
+    if (bg_async_.load())
+        bg_wake_.store(true, std::memory_order_release);
+    else
+        run_background_sync();
+}
+
+void SlotHost::start_background()
+{
+    if (bg_async_.load())
+        return;
+    bg_stop_ = false;
+    bg_async_ = true;
+    bg_thread_ = std::thread([this] {
+        while (!bg_stop_.load()) {
+            if (bg_paused_.load() || !bg_wake_.exchange(false)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
+            bg_busy_ = true;
+            bool more = false;
+            if (!bg_paused_.load())
+                for (auto &s : slots_)
+                    if (s.p->background) {
+                        bg_calls++;
+                        more |= s.p->background(s.mem) != 0;
+                    }
+            bg_busy_ = false;
+            if (more)
+                bg_wake_ = true;
+        }
+    });
+}
+
+void SlotHost::stop_background()
+{
+    if (!bg_async_.load())
+        return;
+    bg_stop_ = true;
+    if (bg_thread_.joinable())
+        bg_thread_.join();
+    bg_async_ = false;
+}
+
+void SlotHost::bg_pause()
+{
+    if (!bg_async_.load())
+        return;
+    bg_paused_ = true;
+    while (bg_busy_.load())
+        std::this_thread::yield();
+}
+
+void SlotHost::bg_resume()
+{
+    bg_paused_ = false;
+    bg_wake_ = true;
+}
+
+uint32_t SlotHost::swaps(size_t i, uint32_t *late) const
+{
+    *late = 0;
+    if (i >= slots_.size() || !slots_[i].p->swap_stats)
+        return 0;
+    return slots_[i].p->swap_stats(slots_[i].mem, late);
 }
 
 bool SlotHost::post(const Event &e)
@@ -396,9 +492,12 @@ void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *cons
     io.cv_in[1] = cv_in[1];
     io.n = n;
     io.frame = frame_;
+    proc_thread_ = std::this_thread::get_id();
     for (auto &s : slots_) {
         io.cv_out[0] = io.cv_out[1] = NAN;
+        in_process_.store(true, std::memory_order_relaxed);
         s.p->process(s.mem, &io);
+        in_process_.store(false, std::memory_order_relaxed);
         for (int c = 0; c < 2; c++)
             if (!std::isnan(io.cv_out[c]))
                 cv_out[c] = io.cv_out[c];

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace amyx_dsp {
@@ -110,8 +111,27 @@ class SlotHost {
     float tempo() const { return tempo_; }
     bool check_outputs = true;     // count subnormal/non-finite/over-range samples per slot
 
+    // ---- background preparation (API v4) ----
+    // Synchronous by default (offline/compare/check/bench: deterministic): after every control
+    // call, each slot's background() runs until it returns 0, before the next process().
+    // start_background(): a std::thread instead (realtime mode), concurrent with process().
+    // It is paused around reset() and stopped before slots go away.
+    void start_background();
+    void stop_background();
+    void run_background_sync();   // all slots, until idle (synchronous mode)
+    std::atomic<uint64_t> bg_calls{0};   // background() calls
+    std::atomic<uint64_t> bg_in_process{0};   // background() invoked while process() runs on the same thread (must stay 0)
+    uint32_t swaps(size_t slot, uint32_t *late) const;   // the plugin's swap_stats (0 if not reported)
+
   private:
     void dispatch_midi(const uint8_t *m, size_t n, int only_slot);
+    void after_control();         // background(): synchronously, or wake the thread
+    void bg_pause();
+    void bg_resume();
+    std::thread bg_thread_;
+    std::atomic<bool> bg_async_{false}, bg_stop_{false}, bg_wake_{false}, bg_paused_{false}, bg_busy_{false};
+    std::atomic<bool> in_process_{false};
+    std::thread::id proc_thread_;
     float sr_;
     uint32_t block_;
     uint64_t frame_ = 0;

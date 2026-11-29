@@ -25,12 +25,12 @@ extern void cv_midi_pair_published(void);
 
 static esp_err_t wr(uint8_t reg, uint16_t v) {
     uint8_t b[3] = { reg, (uint8_t)(v >> 8), (uint8_t)v };
-    return i2c_master_write_to_device(I2C_NUM_0, ADS1015_ADDR, b, 3, pdMS_TO_TICKS(10));
+    return i2c_master_write_to_device(I2C_NUM_0, ADS1015_ADDR, b, 3, pdMS_TO_TICKS(50));
 }
 
 static esp_err_t rd(uint8_t reg, uint16_t *v) {
     uint8_t b[2];
-    esp_err_t e = i2c_master_write_read_device(I2C_NUM_0, ADS1015_ADDR, &reg, 1, b, 2, pdMS_TO_TICKS(10));
+    esp_err_t e = i2c_master_write_read_device(I2C_NUM_0, ADS1015_ADDR, &reg, 1, b, 2, pdMS_TO_TICKS(50));
     if (e == ESP_OK) {
         *v = ((uint16_t)b[0] << 8) | b[1];
     }

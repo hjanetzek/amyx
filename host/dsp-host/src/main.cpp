@@ -7,6 +7,7 @@
 //   amyx-dsp compare  -p PLUGIN... [--self-test]
 #include "checks.hpp"
 #include "kernels.h"
+#include "profile.hpp"
 #include "schedule.hpp"
 #include "slot_host.hpp"
 #include "wav.hpp"
@@ -57,6 +58,8 @@ struct Opts {
     bool s16 = false, f32 = true, self_test = false, denormal = false, verbose = false;
     unsigned frames = 128, periods = 2, out_channels = 0;
     int rt = 70, midi_ch = 0;
+    bool all = false, write = false, check = false, stimulus = false;   // profile / bench --stimulus
+    std::string out_profile, dsp_dir;
     int core = 1;        // --core: board core for compare/compare-osc slots (0 = the worker, +1 block)
     unsigned rate = 0;   // --rate (0 = 44100, or the board's rate for compare/compare-osc/realtime)
     std::vector<std::string> pos;
@@ -73,6 +76,9 @@ static void usage()
         "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
         "  compare  -p P... [--self-test] [--seconds S]    host vs board output (parity test)\n"
         "  compare-osc -p OSC [-p OSC]  [--set I.PARAM=V]  osc parity: notes on ch I+1, k/onset fit\n"
+        "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
+        "           category stimulus, inline + worker wdelay 1/2, defaults -> profiles/esp32s3_<rate>_<block>x<dma>.txt\n"
+        "  bench    --stimulus [-p P...] [--calib F]      the profile stimulus on the host, next to the board profile\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
         "options:\n"
@@ -132,6 +138,12 @@ static Opts parse(int argc, char **argv)
         else if (a == "--warm") o.warm = atof(val().c_str());
         else if (a == "--rate") o.rate = (unsigned)atoi(val().c_str());
         else if (a == "--core") o.core = atoi(val().c_str());
+        else if (a == "--all") o.all = true;
+        else if (a == "--write") o.write = true;
+        else if (a == "--check") o.check = true;
+        else if (a == "--stimulus") o.stimulus = true;
+        else if (a == "--out") o.out_profile = val();
+        else if (a == "--dsp-dir") o.dsp_dir = val();
         else if (a == "-v" || a == "--verbose") o.verbose = true;
         else if (a.size() > 1 && a[0] == '-') throw std::runtime_error("unknown option " + a);
         else o.pos.push_back(a);
@@ -411,6 +423,7 @@ static int cmd_realtime(const Opts &o)
     }
     SlotHost h((float)g_sr, o.n);
     add_plugins(h, o);
+    h.start_background();   // API v4: background() on its own thread, concurrent with the audio callback
     Schedule sc;
     build_schedule(sc, h, o);
     sc.run_until(h, 0);   // t=0 settings before audio starts
@@ -604,6 +617,11 @@ static int cmd_realtime(const Opts &o)
         if (aaudio) {
             amyx::XrunStats x = aaudio->xruns();
             printf(" | xruns %llu/%llu", (unsigned long long)x.playback, (unsigned long long)x.capture);
+        }
+        for (size_t i = 0; i < h.size(); i++) {
+            uint32_t late = 0, sw = h.swaps(i, &late);
+            if (h.slot(i).p->swap_stats)
+                printf(" | %s swaps %u late %u", h.slot(i).label.c_str(), sw, late);
         }
         printf("\n");
         fflush(stdout);
@@ -1062,8 +1080,14 @@ static int cmd_compare(const Opts &o)
         printf("  %-44s lag %6ld: max |diff| %.6f (%5.1f LSB), rms diff %6.1f dBFS, signal/diff %5.1f dB\n", what, lag,
                d.maxd, d.maxd * 32768.0, d.rms_db, d.snr);
     };
-    // 1. raw: cross-correlation lag, host started at init
-    long lag = best_lag2(hl, dl);
+    // 1. raw: cross-correlation lag (on L+R: stereo plugins may be silent on one side), host from init
+    auto mono = [](const std::vector<float> &a, const std::vector<float> &b) {
+        std::vector<float> m(std::min(a.size(), b.size()));
+        for (size_t i = 0; i < m.size(); i++)
+            m[i] = a[i] + b[i];
+        return m;
+    };
+    long lag = best_lag2(mono(hl, hr), mono(dl, dr));
     Diff raw = diff_at(hl, hr, dl, dr, lag);
     show("raw (xcorr alignment, host from init)", lag, raw);
     // 2. first non-silent sample alignment
@@ -1127,6 +1151,9 @@ static std::vector<float> osc_render(const OscInst &x, int note, size_t k, size_
     if (x.p->init(mem, fm, (float)g_sr, 32) == 0) {
         for (auto &s : x.sets)
             x.p->set_param(mem, s.first, s.second);
+        if (x.p->background)   // API v4: synchronously, as the harness does offline
+            while (x.p->background(mem)) {
+            }
         static float zin[AMYX_DSP_NUM_IN][32];
         float ob[AMYX_DSP_NUM_OUT][32];
         amyx_dsp_io_t io;
@@ -1291,7 +1318,6 @@ static int cmd_compare_osc(const Opts &o)
         const size_t W = 1024;
         double bestE = 1e30;
         size_t bk = 0;
-        long bd = 0;
         long bstart = 0;
         for (size_t k = 0; k <= kmax; k++) {
             // align the host's own onset with the board's (the note's effect can be delayed: e.g.
@@ -1313,7 +1339,7 @@ static int cmd_compare_osc(const Opts &o)
                     e = std::max(e, (double)fabsf(q16(model[(size_t)c] + h[(size_t)ho + j]) - cap[(size_t)c]));
                     e = std::max(e, (double)fabsf(q16(modelR[(size_t)c] + hr[(size_t)ho + j]) - capR[(size_t)c]));
                 }
-                if (e < bestE) { bestE = e; bk = k; bd = d; bstart = on + d - ho; }
+                if (e < bestE) { bestE = e; bk = k; bstart = on + d - ho; }
             }
         }
         long start = bstart;
@@ -1443,10 +1469,43 @@ int main(int argc, char **argv)
         if (cmd == "list") return cmd_list(o);
         if (cmd == "offline") return cmd_offline(o);
         if (cmd == "realtime" || cmd == "rt") return cmd_realtime(o);
-        if (cmd == "bench") return cmd_bench(o);
+        if (cmd == "bench" && !o.stimulus) return cmd_bench(o);
         if (cmd == "compare") return cmd_compare(o);
         if (cmd == "compare-osc") return cmd_compare_osc(o);
         if (cmd == "check") return cmd_check(o);
+        if (cmd == "profile" || (cmd == "bench" && o.stimulus)) {
+            ProfileOpts po;
+            po.plugins = o.plugins;
+            for (auto &x : o.pos)
+                po.plugins.push_back(x);
+            po.all = o.all;
+            po.write = o.write;
+            po.check = o.check;
+            po.verbose = o.verbose;
+            po.seconds = o.seconds;
+            po.out = o.out_profile;
+            po.dsp_dir = o.dsp_dir.empty() ? AMYX_DSP_DIR : o.dsp_dir;
+            if (!o.scripts.empty())
+                po.script = o.scripts[0];
+            if (const char *r = getenv("AMYX_PROFILE_RULE"))   // p99 (default) | max
+                po.rule = r;
+            if (const char *n = getenv("AMYX_PROFILE_NOTE")) {   // "a;b": extra finding lines in the header
+                std::string s(n), t;
+                std::istringstream ss(s);
+                while (std::getline(ss, t, ';'))
+                    if (!t.empty())
+                        po.notes.push_back(t);
+            }
+            if (getenv("AMYX_PROFILE_CONFIGS"))   // e.g. "23": the worker configurations only
+                for (const char *c = getenv("AMYX_PROFILE_CONFIGS"); *c; c++)
+                    po.configs.push_back(*c - '0');
+            po.n = o.n;
+            if (cmd == "bench")
+                return bench_stimulus(po, o.calib);
+            if (po.plugins.empty() && !po.all)
+                throw std::runtime_error("profile: PLUGIN... or --all");
+            return cmd_profile(po);
+        }
     } catch (const std::exception &e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 2;

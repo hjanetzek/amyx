@@ -128,6 +128,24 @@ struct DspStatus {
     KeyValues raw;
 };
 
+// Per-slot runtime cycle stats since the slot's last reset (SysEx D H, 4g profiling).
+struct DspSlotCycles {
+    int slot = 0;
+    std::string plugin;
+    int core = 1;                  // 1 inline, 0 worker
+    unsigned long blocks = 0;      // processed blocks
+    unsigned long mean = 0, p99 = 0, max = 0;   // CPU cycles per block (p99: 1/8-octave histogram edge)
+    unsigned long misses = 0;      // worker misses (0 inline)
+    unsigned long swaps = 0, late_swaps = 0;   // background-prepared swaps (API v4 swap_stats), since the reset
+    unsigned long bg_max = 0;      // longest background() call, cycles (since load)
+};
+struct DspCycles {
+    std::vector<DspSlotCycles> slots;
+    unsigned long budget = 0;      // cycles per block (100 %)
+    unsigned rate = 0, block = 0, wdelay = 1;
+    KeyValues raw;
+};
+
 enum class Reboot { Plain, Bootloader, OtherSlot };
 
 class Control {
@@ -181,7 +199,8 @@ class Control {
     // Loads a plugin into slot 0..3 (replacing what's there). core 0 = worker. Returns "ok ... est=x%".
     // Throws if the plugin is unknown, needs too much memory or the core's cycle budget is exceeded.
     // init: initial parameter values "<param>=<value> ..." (applied before the cost measurement).
-    std::string dsp_load(int slot, const std::string &plugin, int core = 1, bool parallel = false, bool forward = false,
+    // core: 1 inline, 0 worker, -1 = the plugin's profile (inline without one)
+    std::string dsp_load(int slot, const std::string &plugin, int core = -1, bool parallel = false, bool forward = false,
                          const std::string &init = "");
     void dsp_unload(int slot);
     KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
@@ -196,6 +215,8 @@ class Control {
     void dsp_unmap(int index);                        // -1 = all
     KeyValues dsp_options(const std::string &kv = "");   // cap=src|dac bend=<st> tempo=<bpm>
     void dsp_reset_stats();
+    DspCycles dsp_cycles(int slot = -1);              // D H [slot]
+    void dsp_cycles_reset(int slot = -1);             // D H R <slot|*>
 
     // true once the board answered with request ids (expander firmware with caps "rid").
     bool uses_request_ids() const;

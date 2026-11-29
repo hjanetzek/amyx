@@ -16,6 +16,9 @@ the user-data/bootloader receiver, and (rings) the string-synth easter-egg part.
 Patches (copies under DIR/inc; the fetched checkout stays untouched):
   rings/resources.{h,cc}  the table-of-tables pointer arrays (lookup_table_table[] etc.) become
                     "* const": they are never written, but as declared they'd be mutable .data
+  plaits/dsp/voice.{h,cc}  API v4 background preparation: Voice::PrepareEngine() (an engine's
+                    Init + LoadUserData + Reset off the audio thread, into a given allocator) and
+                    Render() skipping its own reset for the prepared engine
   plaits/dsp/dsp.h  kCorrectedSampleRate 47872.34 (the module's STM32 I2S clock divider error)
                     -> 48000: we run at exactly 48 kHz; at 44.1 kHz the plugin retunes the note
                     (forced_48k, see macro_osc.cc)
@@ -80,6 +83,46 @@ def main():
         if t2 == t:
             sys.exit("mi_prepare: plaits/dsp/dsp.h changed upstream; update the patch")
         write_if_changed(os.path.join(a.out, "inc", "plaits", "dsp", "dsp.h"), t2)
+        vh = open(os.path.join(er, "plaits", "dsp", "voice.h")).read()
+        anchor = "  inline int active_engine() const { return previous_engine_index_; }"
+        if anchor not in vh:
+            sys.exit("mi_prepare: plaits/dsp/voice.h changed upstream; update the patch")
+        vh = vh.replace(anchor, anchor + """
+  // amyx (API v4 background preparation, mi/macro_osc.cc): Init + LoadUserData + Reset of an
+  // engine off the audio thread, into its own allocator; Render() then skips its own reset
+  void PrepareEngine(int index, stmlib::BufferAllocator* allocator);
+  bool SameEngine(int a, int b) { return engines_.get(a) == engines_.get(b); }
+  int prepared_index_ = -1;""")
+        write_if_changed(os.path.join(a.out, "inc", "plaits", "dsp", "voice.h"), vh)
+        vc = open(os.path.join(er, "plaits", "dsp", "voice.cc")).read()
+        old = "  if (engine_index != previous_engine_index_ || reload_user_data_) {\n    UserData user_data;"
+        if old not in vc or vc.count("}  // namespace plaits") != 1:
+            sys.exit("mi_prepare: plaits/dsp/voice.cc changed upstream; update the patch")
+        vc = vc.replace(old, """  if (engine_index != previous_engine_index_ && engine_index == prepared_index_ &&
+      !reload_user_data_) {
+    // amyx: prepared in the background (PrepareEngine)
+    out_post_processor_.Reset();
+    previous_engine_index_ = engine_index;
+    prepared_index_ = -1;
+  } else if (engine_index != previous_engine_index_ || reload_user_data_) {
+    UserData user_data;""")
+        vc = vc.replace("}  // namespace plaits", """void Voice::PrepareEngine(int index, BufferAllocator* allocator) {
+  Engine* e = engines_.get(index);
+  e->Init(allocator);
+  UserData user_data;
+  const uint8_t* data = user_data.ptr(index);
+  if (!data && index >= 2 && index <= 4) {
+    data = fm_patches_table[index - 2];
+  }
+  e->LoadUserData(data);
+  e->Reset();
+  prepared_index_ = index;
+}
+
+}  // namespace plaits""")
+        vcp = os.path.join(a.out, "inc", "plaits", "dsp", "voice.cc")
+        write_if_changed(vcp, vc)
+        out = [("instance " + vcp) if l.endswith("plaits/dsp/voice.cc") else l for l in out]
     print("\n".join(out))
 
 

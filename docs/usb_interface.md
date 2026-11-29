@@ -338,6 +338,22 @@ run; each instance can be in one slot at a time), plus the built-in test plugin 
   streaming is glitch-free (measured: 0 discontinuities for gain, EQ and reverb load/unload
   cycles on a 1 kHz tone).
 
+**Per-plugin profiles** (`tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, compiled
+in for the matching build; written by `amyx-test dsp profile`): one line per plugin,
+`<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]` (cycles per
+block; `spike`: reconfigurations such as model/engine changes cost more than a block; other
+`name[=n]` tokens are ignored).
+- `D A` without `core=` takes the profile's core (inline without a profile); `core=` overrides.
+- Admission uses max(profile p99, the load-time noise measurement); placement is decided on p99,
+  since reconfiguration spikes make max meaningless. `spike` plugins get a warning on load.
+- The worker deadline is the largest profile `wdelay` of the loaded worker slots (re-evaluated
+  on load and unload, a one-block time step if it changes); `D O wdelay=1|2` overrides it,
+  `wdelay=auto` returns to the profiles. `D L` shows each plugin's profile and the source of
+  the current wdelay; `heavy` plugins get a warning on load.
+- Runtime stats for profiling: `D H [slot]` gives per slot `n` (blocks), `mean`, `p99` (1/8-octave
+  histogram) and `max` cycles per block plus worker `miss`es since `D H R <slot|*>`
+  (`amyx-test dsp cycles [slot] [--reset]`, libamyx `dsp_cycles()`).
+
 **MIDI and CV control:**
 
 - Maps `D M src=cc|nrpn|pb|cv0|cv1,ch=0..16,num=N,slot=S,param=P[,lo=,hi=,curve=lin|log|sq]`:
@@ -396,6 +412,7 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |
 | `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list |
 | `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on] [wdelay=1\|2]` | the options |
+| `D` `H` | `[slot]` / `R <slot\|*>` | `h<i>=<plugin>,core=,n=,mean=,p99=,max=,miss=;...;budget=;rate=;block=;wdelay=` / `ok` (reset) |
 | `D` `R` / `Q` | — / `[n] [calls]` | reset the stats / calibration-kernel cycles (`kernels.c`, IRAM and flash copies) |
 | `R` | | `reboot`, then a plain restart about 100 ms later |
 | `B` `0` | | `rom bootloader`: restart into the ESP32-S3 ROM's USB download mode (for esptool) |
