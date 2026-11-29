@@ -135,6 +135,69 @@ void Schedule::add_script_line(const std::string &raw, int ln)
         x.gen = Timed::Steps;
         x.e.type = Event::SetParam;
         x.slot_param = sp;
+    } else if (cmd == "cv") {
+        int ch;
+        float v;
+        if (!(s >> ch >> v))
+            throw std::runtime_error("line " + std::to_string(ln) + ": cv <ch> <volts>");
+        x.e.type = Event::Cv;
+        x.e.index = (uint16_t)(ch & 1);
+        x.e.value = v;
+    } else if (cmd == "cvlfo") {
+        int ch;
+        double hz, dur, rate = 100;
+        float lo, hi;
+        std::string shape = "sine";
+        if (!(s >> ch >> hz >> lo >> hi >> dur))
+            throw std::runtime_error("line " + std::to_string(ln) + ": cvlfo <ch> <hz> <lo> <hi> <dur> [shape] [rate]");
+        s >> shape >> rate;
+        if (rate <= 0)
+            rate = 100;
+        uint32_t rnd = 12345u + (uint32_t)(t * 1000);
+        float held = 0.5f;
+        double last_step = -1;
+        for (double u = 0; u < dur; u += 1.0 / rate) {
+            double ph = fmod(u * hz, 1.0), y;
+            if (shape == "square") y = ph < 0.5 ? 1.0 : 0.0;
+            else if (shape == "saw") y = ph;
+            else if (shape == "random") {
+                double step = floor(u * hz);
+                if (step != last_step) {
+                    last_step = step;
+                    rnd = rnd * 1664525u + 1013904223u;
+                    held = (float)(rnd >> 8) / 16777216.0f;
+                }
+                y = held;
+            } else y = 0.5 + 0.5 * sin(2 * M_PI * ph);
+            Timed c{};
+            c.t = t + u;
+            c.e.type = Event::Cv;
+            c.e.index = (uint16_t)(ch & 1);
+            c.e.value = lo + (hi - lo) * (float)y;
+            ev_.push_back(c);
+        }
+        sorted_ = false;
+        return;
+    } else if (cmd == "cvmap") {
+        std::string src, sp;
+        float lo, hi;
+        if (!(s >> src >> sp >> lo >> hi) || (src != "cv0" && src != "cv1"))
+            throw std::runtime_error("line " + std::to_string(ln) + ": cvmap <cv0|cv1> <slot>.<param|@N|@stepped0> <lo 0..1> <hi 0..1>");
+        x.gen = Timed::CvMapGen;
+        x.e.type = Event::CvMap;
+        x.e.index = (uint16_t)(src == "cv1");
+        x.from = lo;
+        x.to = hi;
+        x.slot_param = sp;
+    } else if (cmd == "setopt") {
+        std::string sp;
+        float v;
+        if (!(s >> sp >> v))
+            throw std::runtime_error("line " + std::to_string(ln) + ": setopt <slot>.<param> <value>");
+        x.gen = Timed::SetOpt;
+        x.e.type = Event::SetParam;
+        x.e.value = v;
+        x.slot_param = sp;
     } else if (cmd == "phase") {
         std::string nm;
         if (!(s >> nm))
@@ -307,6 +370,40 @@ void Schedule::resolve(SlotHost &h)
             }
             continue;
         }
+        if (x.gen == Timed::CvMapGen) {   // @N: the N-th continuous param; @stepped0: the first stepped
+            int k = -1;
+            if (pa.rfind("@stepped", 0) == 0 || pa[0] == '@') {
+                bool st = pa.rfind("@stepped", 0) == 0;
+                int want = atoi(pa.c_str() + (st ? 8 : 1)), n = 0;
+                for (uint32_t i = 0; i < p->num_params && k < 0; i++)
+                    if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) &&
+                        ((p->params[i].flags & AMYX_DSP_PARAM_STEPPED) != 0) == st && n++ == want)
+                        k = (int)i;
+            } else {
+                k = h.find_param(s, pa);
+            }
+            if (k < 0)
+                continue;   // the plugin has no such param: no map
+            Timed y = b;
+            y.e.msg[0] = (uint8_t)(k & 0xFF);
+            y.e.msg[1] = (uint8_t)(k >> 8);
+            const amyx_dsp_param_t &q = p->params[k];
+            float lo = q.min + (q.max - q.min) * x.from, hi = q.min + (q.max - q.min) * x.to;   // normalized
+            memcpy(&y.e.msg[2], &lo, 4);
+            memcpy(&y.e.msg[6], &hi, 4);
+            y.e.len = 10;
+            out.push_back(y);
+            continue;
+        }
+        if (x.gen == Timed::SetOpt) {
+            int k = h.find_param(s, pa);
+            if (k < 0)
+                continue;
+            Timed y = b;
+            y.e.index = (uint16_t)k;
+            out.push_back(y);
+            continue;
+        }
         if (x.e.type != Event::SetParam) {
             out.push_back(b);
             continue;
@@ -314,7 +411,8 @@ void Schedule::resolve(SlotHost &h)
         std::vector<uint32_t> idx;
         if (pa == "*" || pa == "*stepped") {
             for (uint32_t k = 0; k < p->num_params; k++)
-                if (pa == "*" || (p->params[k].flags & AMYX_DSP_PARAM_STEPPED))
+                if (!(p->params[k].flags & AMYX_DSP_PARAM_OUTPUT) &&
+                    (pa == "*" || (p->params[k].flags & AMYX_DSP_PARAM_STEPPED)))
                     idx.push_back(k);
         } else {
             int k = h.find_param(s, pa);
@@ -432,6 +530,23 @@ void Schedule::scale_time(double f)
         x.interval *= f;
     }
     sorted_ = false;
+}
+
+std::vector<std::pair<double, Event>> Schedule::take(Event::Type type)
+{
+    std::vector<std::pair<double, Event>> r;
+    std::vector<Timed> keep;
+    for (auto &x : ev_)
+        if (!x.ramp && x.e.type == type)
+            r.push_back({x.t, x.e});
+        else
+            keep.push_back(x);
+    ev_ = keep;
+    sorted_ = false;
+    std::stable_sort(r.begin(), r.end(), [](const std::pair<double, Event> &a, const std::pair<double, Event> &b) {
+        return a.first < b.first;
+    });
+    return r;
 }
 
 double Schedule::end_time() const

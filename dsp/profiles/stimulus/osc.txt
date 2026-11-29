@@ -4,7 +4,12 @@
 # every mode/model, fast triggers) -> sp99, the admission budget. Used by `amyx-dsp profile`
 # (board) and `amyx-dsp bench --stimulus` (host). Audio: program on USB OUT 1/2 only; the plugin's own output is measured.
 
+# CV: CV in 1 is driven through the CV loop cable (CV out 1 = pitch CV from notes + bend on the CV
+# cable). cvmap lo/hi are normalized (0..1 of the param's range); setopt only if the param exists.
 0    phase typical
+0    cvmap cv0 0.@0 0.3 0.7      # CV in 1 -> the 1st continuous param (macro_osc: harmonics)
+0    setopt 0.cv1_dest 1         # macro_osc's own CV input 1 -> timbre
+0    cvlfo 0 0.7 -1 1 30 sine 100   # a slow LFO, +-1 V
 0    sweep 0.* 0.5 0.5 0.1
 2    wiggle 0 3 9            # one param every 3 s
 5    presets 0 10
@@ -181,6 +186,12 @@
 29.50 note 70 76 0.2
 29.75 note 65 63 0.2
 30   phase stress
+30   cvmap cv0 0.@stepped0 0 1   # CV in 1 -> the first stepped param (macro_osc: model): crosses steps
+30   setopt 0.cv1_dest 3         # macro_osc CV input 1 -> FM (CV-driven pitch, 1 V/oct)
+30   cvlfo 0 4 -4 4 6 saw 500        # fast CV, updated every 2 ms
+36   cvlfo 0 20 -3 3 6 square 500
+42   cvlfo 0 2 -4 4 12 random 500    # sample & hold: 2 model jumps per second
+54   cvlfo 0 50 -2 2 6 sine 500
 30.00 note 60 20 0.08
 30.10 note 67 57 0.08
 30.20 note 62 94 0.08

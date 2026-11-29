@@ -96,7 +96,11 @@ struct CvCalibration {
 struct DspParam {
     std::string name, unit;
     double min = 0, max = 0, def = 0;
-    unsigned flags = 0;            // AMYX_DSP_PARAM_* (1 = log, 2 = stepped)
+    unsigned flags = 0;            // AMYX_DSP_PARAM_* (1 = log, 2 = stepped, 4 = output)
+    std::string group;             // API v5 display group ("" = none)
+    bool output = false;           // API v5 read-only monitor value (never set)
+    bool has_value = false;        // a loaded instance exists (DspPluginInfo::slot)
+    double value = 0;              // its current value (get_param, else the host-tracked value)
 };
 
 struct DspPluginInfo {
@@ -105,6 +109,7 @@ struct DspPluginInfo {
     unsigned api = 0;
     std::vector<std::string> presets;
     std::vector<DspParam> params;
+    int slot = -1;                 // the loaded instance the param values come from (-1 = none)
     KeyValues raw;
 };
 

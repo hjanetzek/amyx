@@ -40,7 +40,9 @@ int bus_in_from(const std::string &s);
 int bus_out_from(const std::string &s);
 
 struct Event {
-    enum Type : uint8_t { SetParam, Midi, Tempo, Preset, Reset } type;
+    enum Type : uint8_t { SetParam, Midi, Tempo, Preset, Reset, Cv, CvMap } type;
+    // Cv: index = CV in channel (0/1), value = volts (the CV loop: CV out -> CV in)
+    // CvMap: index = CV in channel, slot/value = param index in msg[0..1] (le16), lo/hi as floats in msg[2..9]
     int16_t slot;          // -1 = all slots (MIDI, tempo)
     uint16_t index;
     float value;
@@ -88,6 +90,14 @@ class SlotHost {
     std::array<int, AMYX_DSP_NUM_OUT> dry;
     float bend_range = 2.0f;       // semitones
     std::vector<CcMap> cc_maps;
+    // CV in -> param maps, as the board's D M src=cv0|cv1 (lin): x = (V + 5) / 10, clamped, applied
+    // before a block when x moved by >= 0.002
+    struct CvMapEntry {
+        int cv, slot;
+        uint32_t param;
+        float lo, hi, last = -1;
+    };
+    std::vector<CvMapEntry> cv_maps;
     float cv_in[2] = {0, 0};
     float cv_out[2];               // last values written by the slots (NaN = untouched)
 

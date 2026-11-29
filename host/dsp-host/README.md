@@ -9,7 +9,7 @@ Plugins are written, tested and measured here first.
 cmake -S tools/amyboard-usbif -B build && cmake --build build      # builds dsp-host/ too
 ctest --test-dir build                                             # plugin tests (and lints)
 build/dsp-host/amyx-dsp list                                       # registry, params, presets
-build/dsp-host/amyx-dsp check mi_reverb                            # pass/warn/fail report
+build/dsp-host/amyx-dsp check am_reverb                          # pass/warn/fail report
 make -C tools/amyboard-usbif esp-lint                              # ESP32-S3 cross-check (docker)
 ```
 
@@ -42,7 +42,7 @@ make -C tools/amyboard-usbif esp-lint                              # ESP32-S3 cr
 7. Single-thread contract: `set_param`, the events and `process` never run concurrently. The
    host applies queued changes between blocks. Smooth parameters yourself.
 
-Examples: `biquad_eq` (4-band EQ, smoothed, presets), `mi_reverb` (Clouds/Rings reverb, int16
+Examples: `biquad_eq` (4-band EQ, smoothed, presets), `am_reverb` (Clouds/Rings reverb, int16
 tanks, `mem` and `fast_mem`), `gain` (the firmware agent's test plugin).
 
 ## ESP cost rules (checklist)
@@ -73,7 +73,7 @@ Each of these has cost real time on the board. `amyx-dsp check` and `esp-lint` c
 - [ ] **C++:** the descriptor must be `extern "C"` (see above).
 - [ ] **Bit-exact host/board parity needs `-ffp-contract=off`** on both sides. GCC's default
       for gnu17 contracts `a*b + c` into Xtensa `madd.s` (one rounding), where the host uses
-      `mul` + `add`. In a quantized feedback loop such as `mi_reverb` that grows to −53 dBFS
+      `mul` + `add`. In a quantized feedback loop such as `am_reverb` that grows to −53 dBFS
       rms (812 LSB) within seconds. The host plugin build uses `-ffp-contract=off`; `esp-lint`
       reports the `madd.s`/`msub.s` count as `fma-contract`.
 
@@ -205,8 +205,14 @@ plugin of a category: `sweep <slot>.<param|*> <from> <to> <s>` (normalized 0..1)
 param at a time, ±10 % and back) and `phase <name>`.
 - fx: param sweeps, presets, stepped modes, chords for note-aware fx.
 - osc: chords, fast 16ths with changing velocities, every model, sweeps with bend and CC 1.
-- CV inputs can't be driven from the host. To modulate a param with CV, patch a CV out to a CV
-  in, or use a CC map.
+- **CV:** the osc script drives CV in 1 through the CV loop cable (CV out 1 → CV in 1). CV out 1
+  is the board's pitch CV, driven by notes plus pitch bend on the CV MIDI cable, so the CV
+  config stays unchanged.
+  - `cv`, `cvlfo` (sine, square, saw, random; up to 500 updates/s) play on their own thread.
+  - `cvmap` makes the board's `D M src=cv0` maps; `setopt` sets a param only where the plugin
+    has it (e.g. macro_osc's cv1 destination).
+  - The runner checks the loop first: map, ±1 V, read back.
+  - The host models the same CV: `io->cv_in` per block, and the maps' x = (V + 5) / 10.
 
 **Host side:** `amyx-dsp bench --stimulus [-p P...] --calib calib/esp32s3_32x4.txt` runs the
 same stimulus on the host. It prints the host mean/p99/max, the ESP estimate, the board profile
@@ -225,15 +231,16 @@ instance, with a boot-state snapshot restored at every init. The const tables
 plugin names are `<name>_<k>`.
 
 - **macro_osc:**
-  - Params: model, coarse, harmonics/timbre/morph, fm/timbre/morph amounts, decay,
-    lpg_colour, level, env (ping, gate, drone), cv1/cv2 destination (timbre, morph, FM,
-    harmonics, level), route (main/aux → DAC L/R, main → DAC, or USB IN 1/2).
+  - Params, in display order: model, harmonics, timbre, morph | coarse, decay, lpg_color,
+    level | fm_amount, timbre_mod, morph_mod | env_mode (ping, gate, drone), cv1_dest/cv2_dest
+    (timbre, morph, FM, harmonics, level), route (main/aux → DAC L/R, main → DAC, or USB IN
+    1/2).
   - Events: notes give V/oct (last-note priority) and the trigger; velocity sets the level.
   - CV: 5 V = full scale, and FM is 1 V/oct. MIDI CCs reach any param through host maps.
 - **modal_res:**
-  - Params: structure, brightness, damping, position, coarse, model, polyphony, chord,
-    exciter (ADC L, USB OUT 3+4, internal), strum (notes, input onsets), in_gain, level, route
-    (add to DAC, insert, USB IN).
+  - Params, in display order: structure, brightness, damping, position | model, polyphony,
+    chord, coarse | exciter (ADC L, USB OUT 3+4, internal), strum (notes, input onsets),
+    input_gain, level | route (add to DAC, insert, USB IN).
   - Odd/even outputs go to L/R.
   - The exciter input is clipped to ±1 like the module's codec; beyond full scale the FM voice
     can go non-finite. A ±1e-20 anti-denormal offset replaces the Cortex-M flush-to-zero.
@@ -389,7 +396,7 @@ private by construction, so they are listed as `inst-state` (DRAM per instance),
 The shared runtime must have none. FAIL/WARN rules are as for native plugins.
 
 Proof units, built and checked (logue.list; host bench at n=32 on this dev host; the ESP
-estimate is from calib/esp32s3_32x4.txt, which put mi_reverb within +9 % of the board):
+estimate is from calib/esp32s3_32x4.txt, which put am_reverb within +9 % of the board):
 
 | plugin | source, license | type | ESP code / instance state | host mean | ESP est. | esp-lint | notes |
 |---|---|---|---|---|---|---|---|

@@ -30,6 +30,7 @@ typedef struct {
     float *ibuf, *obuf;      /* interleaved, 2 * max_block */
     uint32_t max_block;
     int route;
+    float vals[AMYX_LOGUE_MAX_PARAMS + 1];   /* the set values (get_param), + route */
     uint8_t notes[16];
     int nnotes;
     float vel, env, env_att, env_rel, bend;
@@ -163,6 +164,9 @@ int amyx_logue_init(const amyx_logue_unit_t *u, void *mem, void *fast_mem, float
     if (u->set_param_value)
         for (uint32_t i = 0; i < u->nparams; i++)
             u->set_param_value((uint8_t)i, u->header->params[i].init);
+    for (uint32_t i = 0; i < u->nparams; i++)
+        s->vals[i] = (float)u->header->params[i].init / u->scale[i];
+    s->vals[u->nparams] = 0.0f;
     return 0;
 }
 
@@ -262,6 +266,8 @@ void amyx_logue_set_param(void *mem, uint32_t i, float v)
 {
     st_t *s = (st_t *)mem;
     const amyx_logue_unit_t *u = s->u;
+    if (i <= u->nparams)
+        s->vals[i] = v;
     if (i == u->nparams) {   /* the adapter's "route" */
         s->route = (int)lrintf(v);
         return;
@@ -272,6 +278,12 @@ void amyx_logue_set_param(void *mem, uint32_t i, float v)
     const unit_param_t *p = &u->header->params[i];
     raw = raw < p->min ? p->min : raw > p->max ? p->max : raw;
     u->set_param_value((uint8_t)i, raw);
+}
+
+float amyx_logue_get_param(void *mem, uint32_t i)
+{
+    st_t *s = (st_t *)mem;
+    return i <= s->u->nparams ? s->vals[i] : 0.0f;
 }
 
 void amyx_logue_param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)

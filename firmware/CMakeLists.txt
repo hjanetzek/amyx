@@ -20,7 +20,7 @@ set(AMYX_DMA_BLOCKS 4 CACHE STRING "I2S DMA descriptors (blocks)")
 set(AMYX_USB_IRAM 1 CACHE STRING "USB ISR path in IRAM (ESP_INTR_FLAG_IRAM)")
 set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IRAM")
 # Default on (user decision 2026-11-29): bit-exact host/board plugin parity; costs
-# ~10-20% CPU per float-heavy plugin (biquad_eq +21%, mi_reverb +10%). 0 = allow FMA.
+# ~10-20% CPU per float-heavy plugin (biquad_eq +21%, am_reverb +10%). 0 = allow FMA.
 set(AMYX_LOGUE 1 CACHE STRING "compile the logue units of tulip/amyboard/dsp/logue/logue.list (if fetched)")
 set(AMYX_MI 1 CACHE STRING "compile the MI plugins of tulip/amyboard/dsp/mi/mi.list (if fetched)")
 set(AMYX_MI_IRAM 0 CACHE STRING "all MI plugin code in IRAM (macro_osc is ~86 KB)")

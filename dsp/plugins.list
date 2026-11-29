@@ -5,4 +5,4 @@
 #  - append lines only; '#' starts a comment
 gain
 biquad_eq
-mi_reverb
+am_reverb

@@ -91,6 +91,12 @@ std::string sanitize(const char *s)   // as tools/logue_gen.py
     }
     while (!r.empty() && r.back() == '_')
         r.pop_back();
+    // as logue_gen.py's NAME_MAP (stable param names = LV2 symbols)
+    static const char *const map[][2] = {{"shpe", "shape"}, {"dpth", "depth"}, {"prm4", "param4"},
+                                         {"noise_cutoff", "noise_cut"}, {"pickup_pos", "pickup"}};
+    for (auto &m : map)
+        if (r == m[0])
+            return m[1];
     return r;
 }
 
@@ -190,11 +196,12 @@ const amyx_dsp_plugin_t *logue_load(const std::string &path, std::string *err)
         if (p.type == k_unit_param_type_enum || p.type == k_unit_param_type_strings || p.type == k_unit_param_type_onoff ||
             p.type == k_unit_param_type_midi_note)
             fl |= AMYX_DSP_PARAM_STEPPED;
-        U->params.push_back({nullptr, nullptr, (float)p.min / sc, (float)p.max / sc, (float)p.init / sc, fl});
+        U->params.push_back({nullptr, nullptr, (float)p.min / sc, (float)p.max / sc, (float)p.init / sc, fl,
+                             np <= 4 ? "Unit" : i < 4 ? "Unit 1" : i < 8 ? "Unit 2" : "Unit 3"});
     }
     U->pnames.push_back("route");
     U->punits.push_back("");
-    U->params.push_back({nullptr, nullptr, 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED});
+    U->params.push_back({nullptr, nullptr, 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"});
     for (size_t i = 0; i < U->params.size(); i++) {
         U->params[i].name = U->pnames[i].c_str();
         U->params[i].unit = U->punits[i].c_str();
@@ -230,6 +237,7 @@ const amyx_dsp_plugin_t *logue_load(const std::string &path, std::string *err)
         P.pitch_bend = amyx_logue_pitch_bend;
     }
     P.tempo = amyx_logue_tempo;
+    P.get_param = amyx_logue_get_param;
     g_units[g_nunits++] = U.get();
     return &U.release()->plugin;
 }

@@ -274,9 +274,75 @@ static void print_cycles(const char *phase, const Cycles &c, double budget)
            c.overruns, c.blocks, c.swaps, c.late, c.bg_max);
 }
 
+// CV in via the CV loop cables (CV out 1 -> CV in 1): CV out 1 is the board's pitch CV (src=pitch,
+// ref note 60, 1 V/oct, bend range 2 semitones) driven by notes + pitch bend on the CV cable --
+// no CV config change needed. A target voltage becomes the nearest note plus a bend for the rest.
+struct CvDriver {
+    amyx::MidiPort *port = nullptr;
+    int note = -1;
+    void set(float v)
+    {
+        if (!port)
+            return;
+        float semis = std::max(-48.0f, std::min(48.0f, v * 12.0f));
+        int n = (int)lrintf(semis) + 60;
+        float frac = (semis - (float)(n - 60)) / 2.0f;   // -0.25..0.25 of the +-2 semitone bend
+        int b = (int)lrintf(8192.0f + frac * 8191.0f);
+        b = b < 0 ? 0 : b > 16383 ? 16383 : b;
+        if (n != note) {
+            port->note_on(1, n, 100);   // the new note first: gate stays high
+            if (note >= 0)
+                port->note_off(1, note);
+            note = n;
+        }
+        port->pitch_bend(1, b - 8192);
+    }
+    void off()
+    {
+        if (port && note >= 0)
+            port->note_off(1, note);
+        if (port)
+            port->pitch_bend(1, 0);
+        note = -1;
+    }
+};
+
+// before relying on the CV loop: map CV in 1 to a param, drive +-1 V, read the param back
+static bool cv_loop_check(amyx::Control &ctl, CvDriver &cv, const amyx_dsp_plugin_t *p, std::string *detail)
+{
+    int k = -1;
+    for (uint32_t i = 0; i < p->num_params && k < 0; i++)
+        if (!(p->params[i].flags & AMYX_DSP_PARAM_STEPPED))
+            k = (int)i;
+    if (k < 0) {
+        *detail = "no continuous param to map";
+        return false;
+    }
+    const amyx_dsp_param_t &q = p->params[k];
+    char spec[160];
+    snprintf(spec, sizeof spec, "src=cv0,slot=0,param=%s,lo=0,hi=1,curve=lin", q.name);
+    int mi = ctl.dsp_map(spec);
+    double got[2];
+    const float vs[2] = {1.0f, -1.0f};
+    for (int i = 0; i < 2; i++) {
+        cv.set(vs[i]);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        amyx::KeyValues kv = ctl.dsp_params(0);
+        got[i] = kv.count(q.name) ? atof(kv[q.name].c_str()) : NAN;
+    }
+    cv.off();
+    ctl.dsp_unmap(mi);
+    // expected x = (V + 5) / 10: 0.6 and 0.4 (CV in calibration and the pitch CV's own accuracy aside)
+    bool ok = fabs(got[0] - 0.6) < 0.05 && fabs(got[1] - 0.4) < 0.05;
+    char b[160];
+    snprintf(b, sizeof b, "map cv0 -> %s: +1 V -> %.3f (expect 0.600), -1 V -> %.3f (expect 0.400)", q.name, got[0], got[1]);
+    *detail = b;
+    return ok;
+}
+
 // one plugin, one configuration, one stimulus run on the board
 static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx::Board &board, const amyx_dsp_plugin_t *p,
-                           int core, int wdelay, const ProfileOpts &o, double budget)
+                           int core, int wdelay, const ProfileOpts &o, double budget, CvDriver &cv)
 {
     RunResult r;
     r.config = core ? "inline" : "worker/" + std::to_string(wdelay);
@@ -328,12 +394,29 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
             [](const int16_t *, unsigned, unsigned) {});
     au.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // CV on its own thread, at the events' own times (up to every 2 ms, the board's CV read rate):
+    // the main loop's 20 Hz tick (and its blocking SysEx) would batch them
+    std::vector<std::pair<double, Event>> cvev = sc.take(Event::Cv);
+    std::atomic<bool> cv_stop{false};
+    auto t_cv0 = std::chrono::steady_clock::now();
+    std::thread cvth;
+    if (cv.port && !cvev.empty())
+        cvth = std::thread([&] {
+            for (auto &e : cvev) {
+                if (cv_stop.load())
+                    break;
+                std::this_thread::sleep_until(t_cv0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                          std::chrono::duration<double>(e.first)));
+                if (e.second.index == 0)
+                    cv.set(e.second.value);
+            }
+        });
     reset_cycles(ctl, 0);
     // real time: the schedule at 20 Hz. MIDI goes out at once; param changes (SysEx, one
     // request/reply each) are coalesced per param and sent at most 4 per tick (80/s), the
     // largest pending change first -- sweeps of all params stay within the SysEx rate.
     std::vector<float> last(p->num_params, NAN), pend(p->num_params, NAN);
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = t_cv0;
     uint64_t sent = 0, lagged = 0;
     bool in_stress = false;
     for (;;) {
@@ -362,6 +445,20 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
                     char b[32];
                     snprintf(b, sizeof b, "tempo=%g", (double)e.value);
                     ctl.dsp_options(b);
+                    sent++;
+                } else if (e.type == Event::Cv) {
+                    if (e.index == 0)   // CV in 2 is the gate CV: not drivable independently
+                        cv.set(e.value);
+                    sent++;
+                } else if (e.type == Event::CvMap) {
+                    uint32_t k = (uint32_t)(e.msg[0] | e.msg[1] << 8);
+                    float lo, hi;
+                    memcpy(&lo, &e.msg[2], 4);
+                    memcpy(&hi, &e.msg[6], 4);
+                    char spec[160];
+                    snprintf(spec, sizeof spec, "src=cv%d,slot=0,param=%s,lo=%g,hi=%g,curve=lin", e.index, p->params[k].name,
+                             (double)lo, (double)hi);
+                    ctl.dsp_map(spec);
                     sent++;
                 }
             } catch (const std::exception &ex) {
@@ -407,8 +504,13 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
         r.stress = last_phase;
     else
         r.typ = r.stress = last_phase;   // no stress phase in the script
+    cv_stop = true;
+    if (cvth.joinable())
+        cvth.join();
     amyx::XrunStats xr = au.xruns();
     au.close();
+    cv.off();
+    try { ctl.dsp_unmap(-1); } catch (...) {}
     for (int ch = 0; ch < 16; ch++)
         synth.send({(uint8_t)(0xB0 | ch), 123, 0});
     try { ctl.dsp_forward(0, false, 0); } catch (...) {}
@@ -493,6 +595,15 @@ int cmd_profile(const ProfileOpts &o)
     amyx::Control ctl(synth);
     ctl.timeout = std::chrono::milliseconds(3000);
     amyx::BoardInfo bi = ctl.info();
+    amyx::MidiPort cvport;
+    CvDriver cv;
+    bool cv_checked = false;
+    try {
+        cvport.open(*board, amyx::Role::Cv, amyx::MidiApi::Auto, false, true);
+        cv.port = &cvport;
+    } catch (const std::exception &e) {
+        printf("  (no CV MIDI port: %s; CV events are skipped)\n", e.what());
+    }
     unsigned rate = bi.rate ? bi.rate : g_sr, block = bi.block ? (unsigned)bi.block : o.n, dma = (unsigned)bi.dma_blocks;
     g_sr = rate;
     double budget = 240e6 * block / rate;
@@ -541,7 +652,22 @@ int cmd_profile(const ProfileOpts &o)
             auto &c = cfg[ci];
             if (!o.configs.empty() && std::find(o.configs.begin(), o.configs.end(), ci + 1) == o.configs.end())
                 continue;
-            RunResult r = board_run(ctl, synth, *board, p, c[0], c[1], o, budget);
+            if (!cv_checked && cv.port && !strcmp(stim_kind(p->category), "osc")) {   // the CV loop, once
+                cv_checked = true;
+                try {
+                    ctl.dsp_load(0, p->name, 0, false, false, "", true);
+                    std::string d;
+                    bool ok = cv_loop_check(ctl, cv, p, &d);
+                    printf("  CV loop (CV out 1 -> CV in 1): %s -- %s\n", ok ? "OK" : "NOT WORKING", d.c_str());
+                    ctl.dsp_unload(0);
+                    if (!ok)
+                        cv.port = nullptr;   // don't rely on it
+                } catch (const std::exception &e) {
+                    printf("  CV loop check failed: %s\n", e.what());
+                    cv.port = nullptr;
+                }
+            }
+            RunResult r = board_run(ctl, synth, *board, p, c[0], c[1], o, budget, cv);
             if (!r.admitted) {
                 printf("  %-9s refused: %s\n", r.config.c_str(), r.why.c_str());
             } else {
@@ -643,6 +769,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             continue;
         SlotHost h((float)g_sr, o.n);
         h.check_outputs = false;
+        h.bg_manual = true;
         h.add(p, "0");
         Schedule sc;
         sc.add_script_file(stim_script(o.dsp_dir, p->category));
@@ -667,6 +794,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             auto a = std::chrono::steady_clock::now();
             h.process_block(ip, op, o.n);
             t[b] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count();
+            h.run_background_sync();   // background preparation between blocks, outside the timing (as on the board)
         }
         double t_stress = secs + 1.0;
         for (auto &ph : sc.phases())

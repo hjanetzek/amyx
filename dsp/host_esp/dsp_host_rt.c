@@ -244,7 +244,7 @@ static void cv_maps(void) {
         if (fabsf(x - cv_map_last[i]) < 0.002f) continue;   // ~10 bits
         cv_map_last[i] = x;
         dsp_slot_t *s = &dsp_slot[m->slot];
-        if (s->state != SL_ACTIVE) continue;
+        if (s->state != SL_ACTIVE || dsp_param_is_out(s->pl, m->param)) continue;
         dsp_ev_t e = { .kind = EV_PARAM, .idx = m->param, .v = dsp_map_value(m, x) };
         dsp_push_ev(s, &e);
         if (m->param < DSP_MAX_PARAMS) s->values[m->param] = e.v;

@@ -99,6 +99,7 @@ int amyx_logue_init(const amyx_logue_unit_t *u, void *mem, void *fast_mem, float
 void amyx_logue_process(void *mem, amyx_dsp_io_t *io);
 void amyx_logue_reset(void *mem);
 void amyx_logue_set_param(void *mem, uint32_t index, float value);
+float amyx_logue_get_param(void *mem, uint32_t index);
 void amyx_logue_param_str(void *mem, uint32_t index, float value, char *buf, uint32_t len);
 void amyx_logue_note_on(void *mem, uint8_t note, float velocity);
 void amyx_logue_note_off(void *mem, uint8_t note);

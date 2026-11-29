@@ -611,8 +611,11 @@ static int cmd_dsp(Args &a)
                p.license.c_str(), p.api, p.description.c_str(), p.events.empty() ? "-" : p.events.c_str());
         for (size_t i = 0; i < p.params.size(); i++) {
             auto &q = p.params[i];
-            printf("  p%-2zu %-16s %-6s %g .. %g (default %g)%s%s\n", i, q.name.c_str(), q.unit.c_str(), q.min, q.max,
-                   q.def, q.flags & 1 ? " log" : "", q.flags & 2 ? " stepped" : "");
+            char cur[40] = "";
+            if (q.has_value) snprintf(cur, sizeof cur, " = %g", q.value);
+            printf("  p%-2zu %-16s %-6s %g .. %g (default %g)%s%s%s%s%s%s%s\n", i, q.name.c_str(), q.unit.c_str(), q.min, q.max,
+                   q.def, q.flags & 1 ? " log" : "", q.flags & 2 ? " stepped" : "", q.output ? " out" : "",
+                   q.group.empty() ? "" : " [", q.group.c_str(), q.group.empty() ? "" : "]", cur);
         }
         for (size_t i = 0; i < p.presets.size(); i++)
             printf("  preset %zu: %s\n", i, p.presets[i].c_str());
@@ -620,6 +623,13 @@ static int cmd_dsp(Args &a)
     }
     if (sub == "status") {
         print_dsp_status(ctl.dsp_status());
+        return 0;
+    }
+    if (sub == "raw" && a.pos.size() >= 3) {   // dsp raw <D sub-command text>: the board's reply as is
+        std::string t;
+        for (size_t i = 2; i < a.pos.size(); i++)
+            t += (t.empty() ? "" : " ") + a.pos[i];
+        printf("%s\n", ctl.request('D', t).c_str());
         return 0;
     }
     if (sub == "load" && a.pos.size() >= 4) {
@@ -694,7 +704,7 @@ static int cmd_dsp(Args &a)
     }
     fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
                     "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
-                    "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain_db[,lo=,hi=,curve=]\" |\n"
+                    "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain[,lo=,hi=,curve=]\" |\n"
                     "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] | stats-reset |\n"
                     "    cycles [slot] [--reset]\n");
     return 1;

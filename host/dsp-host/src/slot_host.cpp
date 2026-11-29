@@ -65,6 +65,98 @@ const amyx_dsp_plugin_t *find_plugin(const std::string &name)
     return nullptr;
 }
 
+// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..5 from .so files)
+namespace {
+struct ParamV4 {   // amyx_dsp_param_t before v5 (no group)
+    const char *name, *unit;
+    float min, max, def;
+    uint32_t flags;
+};
+struct HeadV2 {    // v2: no flags field after category
+    uint32_t api_version;
+    const char *name, *description, *license;
+    uint32_t version, category, num_params;
+    const ParamV4 *params;
+};
+struct HeadV3 {    // v3/v4: flags after category
+    uint32_t api_version;
+    const char *name, *description, *license;
+    uint32_t version, category, flags, num_params;
+    const ParamV4 *params;
+};
+// the function-pointer part, identical from mem_req to load_preset in v2..v4
+struct FnsV2 {
+    amyx_dsp_mem_req_t (*mem_req)(float, uint32_t);
+    int (*init)(void *, void *, float, uint32_t);
+    void (*process)(void *, amyx_dsp_io_t *);
+    void (*reset)(void *);
+    void (*set_param)(void *, uint32_t, float);
+    void (*param_str)(void *, uint32_t, float, char *, uint32_t);
+    void (*note_on)(void *, uint8_t, float);
+    void (*note_off)(void *, uint8_t);
+    void (*all_notes_off)(void *);
+    void (*pitch_bend)(void *, float);
+    void (*tempo)(void *, float);
+    void (*midi)(void *, const uint8_t *, uint32_t);
+    uint32_t num_presets;
+    const char *(*preset_name)(uint32_t);
+    void (*load_preset)(void *, uint32_t);
+};
+struct TailV4 {
+    int (*background)(void *);
+    uint32_t swap_blocks;
+    uint32_t (*swap_stats)(void *, uint32_t *);
+};
+struct V2 { HeadV2 h; FnsV2 f; };
+struct V3 { HeadV3 h; FnsV2 f; };
+struct V4 { HeadV3 h; FnsV2 f; TailV4 t; };
+} // namespace
+
+// a current-layout copy of an older descriptor (kept for the process lifetime)
+static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
+{
+    uint32_t api = *static_cast<const uint32_t *>(raw);
+    if (api == AMYX_DSP_API_VERSION)
+        return static_cast<const amyx_dsp_plugin_t *>(raw);
+    if (api < 2 || api > AMYX_DSP_API_VERSION) {
+        if (err) *err = "API version " + std::to_string(api) + " (this host: 2.." + std::to_string(AMYX_DSP_API_VERSION) + ")";
+        return nullptr;
+    }
+    auto *p = new amyx_dsp_plugin_t();
+    const ParamV4 *op = nullptr;
+    const FnsV2 *f = nullptr;
+    if (api == 2) {
+        const V2 *d = static_cast<const V2 *>(raw);
+        p->name = d->h.name; p->description = d->h.description; p->license = d->h.license;
+        p->version = d->h.version; p->category = d->h.category; p->num_params = d->h.num_params;
+        op = d->h.params;
+        f = &d->f;
+    } else {
+        const V3 *d = static_cast<const V3 *>(raw);
+        p->name = d->h.name; p->description = d->h.description; p->license = d->h.license;
+        p->version = d->h.version; p->category = d->h.category; p->flags = d->h.flags; p->num_params = d->h.num_params;
+        op = d->h.params;
+        f = &d->f;
+        if (api == 4) {
+            const V4 *d4 = static_cast<const V4 *>(raw);
+            p->background = d4->t.background;
+            p->swap_blocks = d4->t.swap_blocks;
+            p->swap_stats = d4->t.swap_stats;
+        }
+    }
+    p->api_version = AMYX_DSP_API_VERSION;
+    p->mem_req = f->mem_req; p->init = f->init; p->process = f->process; p->reset = f->reset;
+    p->set_param = f->set_param; p->param_str = f->param_str; p->note_on = f->note_on; p->note_off = f->note_off;
+    p->all_notes_off = f->all_notes_off; p->pitch_bend = f->pitch_bend; p->tempo = f->tempo; p->midi = f->midi;
+    p->num_presets = f->num_presets; p->preset_name = f->preset_name; p->load_preset = f->load_preset;
+    // the param table: the v4 stride, no groups
+    auto *np = new amyx_dsp_param_t[p->num_params ? p->num_params : 1]();
+    for (uint32_t i = 0; i < p->num_params; i++)
+        np[i] = {op[i].name, op[i].unit, op[i].min, op[i].max, op[i].def, op[i].flags, nullptr};
+    p->params = np;
+    return p;
+}
+
 const amyx_dsp_plugin_t *load_so(const std::string &path, std::string *err)
 {
     // RTLD_LOCAL: plugins (and logue units) may define the same symbols
@@ -73,9 +165,16 @@ const amyx_dsp_plugin_t *load_so(const std::string &path, std::string *err)
         if (err) *err = dlerror();
         return nullptr;
     }
-    auto *p = static_cast<const amyx_dsp_plugin_t *>(dlsym(h, "amyx_dsp_plugin"));
-    if (!p) {
+    const void *raw = dlsym(h, "amyx_dsp_plugin");
+    if (!raw) {
         if (err) *err = path + ": no symbol amyx_dsp_plugin";
+        dlclose(h);
+        return nullptr;
+    }
+    std::string e;
+    const amyx_dsp_plugin_t *p = upgrade(raw, &e);
+    if (!p) {
+        if (err) *err = path + ": " + e;
         dlclose(h);
         return nullptr;
     }
@@ -212,6 +311,8 @@ void SlotHost::set_param_now(int slot, uint32_t idx, float v)
     if (idx >= s.p->num_params)
         return;
     const amyx_dsp_param_t &pp = s.p->params[idx];
+    if (pp.flags & AMYX_DSP_PARAM_OUTPUT)
+        return;   // read-only monitor (API v5): never set_param it
     v = v < pp.min ? pp.min : v > pp.max ? pp.max : v;
     s.values[idx] = v;
     if (s.p->set_param)
@@ -242,6 +343,20 @@ void SlotHost::apply(const Event &e)
                 s.p->load_preset(s.mem, e.index);
         }
         break;
+    case Event::Cv:
+        if (e.index < 2)
+            cv_in[e.index] = e.value;
+        break;
+    case Event::CvMap: {
+        CvMapEntry m;
+        m.cv = e.index;
+        m.slot = e.slot;
+        m.param = (uint32_t)(e.msg[0] | e.msg[1] << 8);
+        memcpy(&m.lo, &e.msg[2], 4);
+        memcpy(&m.hi, &e.msg[6], 4);
+        cv_maps.push_back(m);
+        break;
+    }
     case Event::Reset:
         bg_pause();   // the contract: no background() around reset()
         for (size_t i = 0; i < slots_.size(); i++)
@@ -487,6 +602,15 @@ void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *cons
             memcpy(io.out[o], io.in[src], n * sizeof(float));
         else
             memset(io.out[o], 0, n * sizeof(float));
+    }
+    for (auto &m : cv_maps) {   // the board's cv_maps(): before the slots
+        float x = (cv_in[m.cv & 1] + 5.0f) * 0.1f;
+        x = x < 0 ? 0 : x > 1 ? 1 : x;
+        if (fabsf(x - m.last) < 0.002f)
+            continue;
+        m.last = x;
+        if (m.slot >= 0 && (size_t)m.slot < slots_.size())
+            set_param_now(m.slot, m.param, m.lo + x * (m.hi - m.lo));
     }
     io.cv_in[0] = cv_in[0];
     io.cv_in[1] = cv_in[1];

@@ -12,6 +12,8 @@ endif()
 option(AMYX_DSP_SANITIZE "Build plugins, harness and tests with ASan/UBSan" OFF)
 option(AMYX_DSP_REALTIME "Real-time mode (RtAudio/RtMidi, libamyx)" ON)
 
+# position-independent everywhere (host only): the plugins also link into LV2 modules (4h)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tulip/amyboard/dsp)
 get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
 # -ffp-contract=off: no fused multiply-add contraction, so host (x86, aarch64) and ESP (Xtensa madd.s)
@@ -196,7 +198,8 @@ if(AMYX_DSP_REALTIME)
   if(NOT TARGET amyx)
     message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from tools/amyboard-usbif (or -DAMYX_DSP_REALTIME=OFF)")
   endif()
-  add_executable(amyx-dsp src/main.cpp src/profile.cpp)
+  add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp)
+  target_include_directories(amyx-dsp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2)
   # profiles/ and the stimulus scripts (4g); overridable with --dsp-dir
   target_compile_definitions(amyx-dsp PRIVATE AMYX_DSP_DIR="${DSP_DIR}")
   target_link_libraries(amyx-dsp PRIVATE amyx_dsp_host amyx PkgConfig::RTAUDIO PkgConfig::RTMIDI Threads::Threads)
@@ -205,8 +208,8 @@ if(AMYX_DSP_REALTIME)
   install(TARGETS amyx-dsp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
-add_executable(amyx-dsp-test tests/dsp_tests.cpp tests/whitebox_biquad_eq.c tests/whitebox_mi_reverb.c)
-set_source_files_properties(tests/whitebox_biquad_eq.c tests/whitebox_mi_reverb.c PROPERTIES
+add_executable(amyx-dsp-test tests/dsp_tests.cpp tests/whitebox_biquad_eq.c tests/whitebox_am_reverb.c)
+set_source_files_properties(tests/whitebox_biquad_eq.c tests/whitebox_am_reverb.c PROPERTIES
   COMPILE_OPTIONS "-std=c99;-Wno-unused-function" INCLUDE_DIRECTORIES "${DSP_DIR}")
 target_link_options(amyx-dsp-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/count_exports.list)
 target_link_libraries(amyx-dsp-test PRIVATE amyx_dsp_host)
@@ -228,3 +231,42 @@ add_custom_target(esp-lint COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/esp_lint.sh
 foreach(t ${AMYX_DSP_LOGUE_TARGETS})
   add_test(NAME dsp_${t} COMMAND amyx-dsp-test --so logue:$<TARGET_FILE:${t}> --third-party)
 endforeach()
+
+# --- LV2 bundles (4h): one module per plugin = tools/amyboard-usbif/lv2/amyx_lv2.c + the plugin
+#     (pulled from amyx_dsp_host by its descriptor symbol), in ${CMAKE_BINARY_DIR}/lv2/<name>.lv2/;
+#     the TTL comes from `amyx-dsp lv2` (target lv2).
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LV2 QUIET lv2)
+endif()
+set(AMYX_DSP_LV2_PLUGINS "biquad_eq;am_reverb;macro_osc_0" CACHE STRING "plugins built as LV2 bundles")
+if(LV2_FOUND AND TARGET amyx-dsp)
+  set(_lv2_out ${CMAKE_BINARY_DIR}/lv2)
+  set(_lv2_mods "")
+  foreach(p ${AMYX_DSP_LV2_PLUGINS})
+    string(REGEX REPLACE "_[0-9]+$" "" n ${p})
+    add_library(lv2_${n} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/amyx_lv2.c)
+    target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${LV2_INCLUDE_DIRS})
+    target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p}
+                               "AMYX_LV2_URI=\"https://github.com/hjanetzek/amyboard/dsp/${n}\"")
+    target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 -ffp-contract=off -Wall -Wextra)
+    target_link_libraries(lv2_${n} PRIVATE amyx_dsp_host m)
+    target_link_options(lv2_${n} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+    set_target_properties(lv2_${n} PROPERTIES PREFIX "" OUTPUT_NAME ${n} LINKER_LANGUAGE CXX
+                          LIBRARY_OUTPUT_DIRECTORY ${_lv2_out}/${n}.lv2)
+    list(APPEND _lv2_mods lv2_${n})
+  endforeach()
+  pkg_check_modules(LILV QUIET lilv-0)
+  pkg_check_modules(SNDFILE QUIET sndfile)
+  if(LILV_FOUND AND SNDFILE_FOUND)
+    add_executable(lv2_offline ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/lv2_offline.cpp)
+    target_include_directories(lv2_offline PRIVATE ${LILV_INCLUDE_DIRS} ${SNDFILE_INCLUDE_DIRS} ${LV2_INCLUDE_DIRS})
+    target_link_libraries(lv2_offline PRIVATE ${LILV_LIBRARIES} ${SNDFILE_LIBRARIES})
+    if(BUILD_TESTING OR NOT DEFINED BUILD_TESTING)
+      add_test(NAME lv2_bitexact COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/test_bitexact.sh $<TARGET_FILE:amyx-dsp>
+               $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact)
+    endif()
+  endif()
+  add_custom_target(lv2 ALL COMMAND amyx-dsp lv2 --out ${_lv2_out} ${AMYX_DSP_LV2_PLUGINS}
+                    DEPENDS amyx-dsp ${_lv2_mods} COMMENT "LV2 bundles in ${_lv2_out}" VERBATIM)
+endif()

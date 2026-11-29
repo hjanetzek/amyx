@@ -1,5 +1,5 @@
 # AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): 48000 Hz, block 32 x 4 DMA, budget 160000 cycles/block (240 MHz)
-# measured 2026-11-29 by amyx-dsp profile (1 plugins this run), fw amyboard-native v5.4.1 (Nov 29 2026 19:19:15), part ota_0
+# measured 2026-11-29 by amyx-dsp profile (4 plugins this run), fw amyboard-native v5.4.1 (Nov 29 2026 19:19:15), part ota_0
 # <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   (cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline, <= 70 % worker wdelay=1, else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max > 100 % of the block)
 # finding (resolved in the v2 run): macro_osc_0 reconfiguration spike 165940 cycles (six-op bank switch); now max 86920 (54 %) with background preparation
 # finding: modal_res_0 stress-phase cost: sp99 102 %, max 114 % of the block (its heavy models/polyphony under full sweeps); background prep (bg_max ~190M cycles incl. preemption) can be late under load
@@ -7,12 +7,12 @@ biquad_eq        mean=37278 p99=65536 sp99=90112 max=93554 core=1 wdelay=1
 delfx_filter_0   mean=12394 p99=18432 sp99=18432 max=24529 core=1 wdelay=1
 delfx_simple_0   mean=4832 p99=11264 sp99=11264 max=11354 core=1 wdelay=1
 gain             mean=1004 p99=3328 sp99=4096 max=7226 core=1 wdelay=1
-macro_osc_0      mean=45252 p99=53248 sp99=61440 max=86920 core=1 wdelay=1
-mi_reverb        mean=30970 p99=61440 sp99=73728 max=76408 core=1 wdelay=1
+macro_osc_0      mean=45444 p99=61440 sp99=61440 max=101941 core=1 wdelay=1
+am_reverb        mean=30970 p99=61440 sp99=73728 max=76408 core=1 wdelay=1
 # accepted: late swaps under overload (decision 2026-11-29). A late swap only delays the prepared change until background() finishes; process() keeps the old state, no audio damage. Host/board parity differs only at that moment (counted as late in D S / D H). A CPU guarantee for the bg task would cost audio headroom; not worth it for plugins already marked heavy.
 # note: modal_res_0 re-measured with measure=1 (inline refused at 75 %): placed on wdelay=2 since its wdelay=1 sp99 (92 %) exceeds the 85 % worker limit; wdelay=2 sp99 102 % -> heavy; stress-phase misses 4 (wdelay=2) / 22 (wdelay=1), late swaps 3/29 and 4/30
 modal_res_0      mean=93783 p99=105268 sp99=163840 max=182902 core=0 wdelay=2 heavy spike=182902 spike
-pluck_0          mean=19735 p99=26624 sp99=26624 max=82693 core=1 wdelay=1
+pluck_0          mean=19573 p99=26624 sp99=30720 max=92363 core=1 wdelay=1
 revfx_tmpl_0     mean=1571 p99=4608 sp99=4608 max=7325 core=1 wdelay=1
-waves_0          mean=14974 p99=20480 sp99=20480 max=26873 core=1 wdelay=1
-waves_1          mean=15034 p99=20480 sp99=20480 max=25828 core=1 wdelay=1
+waves_0          mean=15140 p99=20480 sp99=20480 max=23238 core=1 wdelay=1
+waves_1          mean=15176 p99=20480 sp99=22528 max=26527 core=1 wdelay=1

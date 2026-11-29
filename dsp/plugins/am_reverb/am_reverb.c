@@ -1,4 +1,4 @@
-// mi_reverb -- the Clouds/Rings reverb (Griesinger/Dattorro topology) for the
+// am_reverb -- the Clouds/Rings reverb (Griesinger/Dattorro topology) for the
 // AMYboard DSP slot (amyx_dsp.h), ported to plain C99 float and retuned for
 // the host sample rate (44.1 kHz on the AMYboard).
 //
@@ -32,7 +32,7 @@
 //   - C99, no templates: the delay lines are offsets into two rings.
 //   - Sample rate: Clouds runs at 32 kHz; every delay length, LFO depth/offset
 //     and the LFO rates are scaled to the actual rate, the lp coefficient is
-//     converted so the cutoff in Hz stays the same (the "lp" parameter keeps
+//     converted so the cutoff in Hz stays the same (the "lowpass" parameter keeps
 //     the Clouds 0..1 scale).
 //   - Memory: Clouds' 12-bit format (int16, value * 4096, ±8 headroom). The 4
 //     input diffusers live in fast_mem (a 2048-sample ring, 4 KiB at 44.1 kHz);
@@ -40,7 +40,7 @@
 //     64 KiB; PSRAM on the ESP, read sequentially).
 //   - Parameters are smoothed per sample; the LFOs advance on absolute sample
 //     counts, so the output is independent of the host block size.
-//   - Routing param "src": 0 = USB OUT 3/4 in, added to the DAC (FX send),
+//   - Routing param "route": 0 = USB OUT 3/4 in, added to the DAC (FX send),
 //     1 = insert on the DAC bus, 2 = ADC in, added to the DAC.
 
 #include <math.h>
@@ -53,12 +53,12 @@
 enum { P_MIX, P_TIME, P_DIFF, P_LP, P_AMOUNT, P_SRC, NP };
 
 static const amyx_dsp_param_t params[NP] = {
-    { "mix",       "",  0.0f, 1.0f, 0.5f, 0 },     // dry/wet (Clouds "amount")
-    { "time",      "",  0.0f, 0.98f, 0.7f, 0 },    // loop gain (decay)
-    { "diffusion", "",  0.0f, 0.95f, 0.625f, 0 },
-    { "lp",        "",  0.0f, 1.0f, 0.7f, 0 },     // damping, Clouds scale (1 = open)
-    { "amount",    "",  0.0f, 1.0f, 0.2f, 0 },     // input gain into the tank
-    { "src",       "",  0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED },
+    { "mix",       "",  0.0f, 1.0f, 0.5f, 0, "Reverb" },      // dry/wet
+    { "time",      "",  0.0f, 0.98f, 0.7f, 0, "Reverb" },     // loop gain (decay)
+    { "diffusion", "",  0.0f, 0.95f, 0.625f, 0, "Reverb" },
+    { "lowpass",   "",  0.0f, 1.0f, 0.7f, 0, "Reverb" },      // damping (1 = open)
+    { "input",     "",  0.0f, 1.0f, 0.2f, 0, "Input" },       // input gain into the tank
+    { "route",     "",  0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Input" },
 };
 
 // Clouds delay lengths at 32 kHz (reverb.h), in order:
@@ -185,6 +185,12 @@ static void reset(void *mem)
     s->count = 0;
     lfo_init(s, 0, 0.5f / s->sr);
     lfo_init(s, 1, 0.3f / s->sr);
+}
+
+static float get_param(void *mem, uint32_t i)
+{
+    st_t *s = (st_t *)mem;
+    return i < NP ? s->target[i] : 0.0f;
 }
 
 static void set_param(void *mem, uint32_t i, float v)
@@ -375,10 +381,10 @@ static void load_preset(void *mem, uint32_t i)
         set_param(mem, p, presets[i][p]);
 }
 
-const amyx_dsp_plugin_t amyx_dsp_plugin_mi_reverb = {
+const amyx_dsp_plugin_t amyx_dsp_plugin_am_reverb = {
     .api_version = AMYX_DSP_API_VERSION,
-    .name = "mi_reverb",
-    .description = "Clouds/Rings-style reverb (Griesinger/Dattorro), 44.1 kHz-correct, int16 tanks",
+    .name = "am_reverb",
+    .description = "Griesinger/Dattorro plate reverb (after Emilie Gillet's MIT eurorack reverb), rate-correct, int16 tanks",
     .license = "MIT",
     .version = (1u << 16) | (0u << 8) | 0u,
     .category = AMYX_DSP_CAT_REVFX,
@@ -393,4 +399,9 @@ const amyx_dsp_plugin_t amyx_dsp_plugin_mi_reverb = {
     .num_presets = 3,
     .preset_name = preset_name,
     .load_preset = load_preset,
+    .get_param = get_param,
+    // route: USB OUT 3/4 (the FX send), insert on the DAC (its dry pre-fill: USB OUT 1/2), or the ADC
+    .bus_in = AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) |
+              AMYX_DSP_BUS(AMYX_DSP_IN_USB_4) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R),
+    .bus_out = AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R),
 };

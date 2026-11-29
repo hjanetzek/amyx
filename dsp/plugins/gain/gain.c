@@ -8,9 +8,9 @@
 enum { P_GAIN_DB = 0, P_BUS, P_NUM };
 
 static const amyx_dsp_param_t params[P_NUM] = {
-    { "gain_db", "dB", -60.0f, 24.0f, 0.0f, 0 },
+    { "gain", "dB", -60.0f, 24.0f, 0.0f, 0, "Gain" },
     // 0 = DAC L/R, 1 = USB IN 1/2, 2 = both
-    { "bus", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED },
+    { "route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Gain" },
 };
 
 typedef struct {
@@ -18,6 +18,7 @@ typedef struct {
     float cur;
     int bus;
     float k;        // one-pole smoothing coefficient per sample
+    float val[P_NUM];   // the set values (get_param)
 } gain_t;
 
 static amyx_dsp_mem_req_t gain_mem_req(float sr, uint32_t max_block) {
@@ -35,6 +36,8 @@ static int gain_init(void *mem, void *fast_mem, float sr, uint32_t max_block) {
     gain_t *g = (gain_t *)mem;
     g->target = g->cur = 1.0f;
     g->bus = 0;
+    g->val[P_GAIN_DB] = 0.0f;
+    g->val[P_BUS] = 0.0f;
     g->k = 1.0f - expf(-1.0f / (0.005f * sr));   // 5 ms
     return 0;
 }
@@ -43,6 +46,12 @@ static void gain_set_param(void *mem, uint32_t i, float v) {
     gain_t *g = (gain_t *)mem;
     if (i == P_GAIN_DB) g->target = db_to_lin(v);
     else if (i == P_BUS) g->bus = (int)(v + 0.5f);
+    if (i < P_NUM) g->val[i] = v;
+}
+
+static float gain_get_param(void *mem, uint32_t i) {
+    gain_t *g = (gain_t *)mem;
+    return i < P_NUM ? g->val[i] : 0.0f;
 }
 
 static void gain_param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len) {
@@ -95,4 +104,9 @@ const amyx_dsp_plugin_t amyx_dsp_plugin_gain = {
     .set_param = gain_set_param,
     .param_str = gain_param_str,
     .midi = gain_midi,
+    .get_param = gain_get_param,
+    .bus_in = AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) |
+              AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R),   // in place on the dry-routed outputs
+    .bus_out = AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R) | AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_1) |
+               AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_2),
 };

@@ -44,29 +44,36 @@ const size_t kReverbWords = 32768;            // the module's reverb_buffer (one
 const uint32_t kSwapBlocks = 96;
 const int kFadeChunks = 2;
 
-enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_COARSE, P_MODEL, P_POLY, P_CHORD, P_EXCITER, P_STRUM,
-       P_IN_GAIN, P_LEVEL, P_ROUTE, P_N };
+// Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
+// of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
+// coarse), Input (exciter, strum, input_gain, level), Setup (route).
+enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHORD, P_COARSE, P_EXCITER, P_STRUM,
+       P_IN_GAIN, P_LEVEL, P_ROUTE, P_MODEL_ACTIVE, P_N };   // P_MODEL_ACTIVE: output (v5)
 
 const amyx_dsp_param_t kParams[P_N] = {
-    {"structure", "", 0.0f, 1.0f, 0.4f, 0},
-    {"brightness", "", 0.0f, 1.0f, 0.5f, 0},
-    {"damping", "", 0.0f, 1.0f, 0.5f, 0},
-    {"position", "", 0.0f, 1.0f, 0.5f, 0},
-    {"coarse", "st", -48.0f, 48.0f, 0.0f, 0},
-    {"model", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},
-    {"polyphony", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},   // 1, 2, 4 voices
-    {"chord", "", 0.0f, 10.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},
-    {"exciter", "", 0.0f, 2.0f, 1.0f, AMYX_DSP_PARAM_STEPPED},     // 0 ADC L, 1 USB OUT 3+4, 2 internal
-    {"strum", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},       // 0 notes, 1 input onsets
-    {"in_gain", "", 0.0f, 4.0f, 1.0f, 0},
-    {"level", "", 0.0f, 1.0f, 1.0f, 0},
-    {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},       // 0 add to DAC, 1 insert on DAC, 2 USB IN 1/2
+    {"structure", "", 0.0f, 1.0f, 0.4f, 0, "Resonator"},
+    {"brightness", "", 0.0f, 1.0f, 0.5f, 0, "Resonator"},
+    {"damping", "", 0.0f, 1.0f, 0.5f, 0, "Resonator"},
+    {"position", "", 0.0f, 1.0f, 0.5f, 0, "Resonator"},
+    {"model", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},
+    {"polyphony", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},   // 1, 2, 4 voices
+    {"chord", "", 0.0f, 10.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},
+    {"coarse", "st", -48.0f, 48.0f, 0.0f, 0, "Model"},
+    {"exciter", "", 0.0f, 2.0f, 1.0f, AMYX_DSP_PARAM_STEPPED, "Input"},     // 0 ADC L, 1 USB OUT 3+4, 2 internal
+    {"strum", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Input"},       // 0 notes, 1 input onsets
+    {"input_gain", "", 0.0f, 4.0f, 1.0f, 0, "Input"},
+    {"level", "", 0.0f, 1.0f, 1.0f, 0, "Input"},
+    {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},       // 0 add to DAC, 1 insert on DAC, 2 USB IN 1/2
+    // output (read-only, API v5): the resonator model actually playing (follows `model` and
+    // `polyphony` kSwapBlocks blocks later: the shadow Part)
+    {"model_active", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_OUTPUT, "Monitor"},
 };
 
-const char *const kModels[6] = {"modal", "sympathetic", "string", "fm_voice", "sympathetic_q", "string_reverb"};
-const char *const kExc[3] = {"adc_l", "usb_out_34", "internal"};
-const char *const kStrum[2] = {"notes", "onsets"};
-const char *const kRoute[3] = {"dac_add", "dac_insert", "usb_in"};
+// enumeration labels (<= 10 characters; the values are stable forever)
+const char *const kModels[6] = {"Modal", "Sympathet.", "String", "FM Voice", "Symp. Q", "Str+Verb"};
+const char *const kExc[3] = {"ADC L", "USB 3+4", "Internal"};
+const char *const kStrum[2] = {"Notes", "Onsets"};
+const char *const kRoute[3] = {"DAC Add", "DAC Insert", "USB IN"};
 
 struct St {
     rings::Part part[2];
@@ -317,6 +324,14 @@ int background(void *mem)
     return s->want.load(std::memory_order_acquire) != w;
 }
 
+float get_param(void *mem, uint32_t i)
+{
+    St *s = st(mem);
+    if (i == P_MODEL_ACTIVE)
+        return (float)s->active_model;
+    return i < P_N ? s->p[i] : 0.0f;
+}
+
 uint32_t swap_stats(void *mem, uint32_t *late)
 {
     St *s = st(mem);
@@ -332,7 +347,7 @@ void param_str(void *, uint32_t i, float v, char *buf, uint32_t len)
     int k = (int)(v + 0.5f);
     const char *t = nullptr;
     static const char *const kPolyS[3] = {"1", "2", "4"};
-    if (i == P_MODEL && k >= 0 && k < 6) t = kModels[k];
+    if ((i == P_MODEL || i == P_MODEL_ACTIVE) && k >= 0 && k < 6) t = kModels[k];
     else if (i == P_POLY && k >= 0 && k < 3) t = kPolyS[k];
     else if (i == P_EXCITER && k >= 0 && k < 3) t = kExc[k];
     else if (i == P_STRUM && k >= 0 && k < 2) t = kStrum[k];
@@ -417,4 +432,10 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     background,
     kSwapBlocks,
     swap_stats,
+    get_param,
+    // the exciter: ADC L or USB OUT 3+4
+    AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_4),
+    AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R) | AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_1) |
+        AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_2),
+    (uint32_t)kChunk,    // latency: the chunk FIFO
 };

@@ -24,7 +24,7 @@ dsp_map_t dsp_map[DSP_MAPS];
 // (admission, overrun and auto-bypass tests). Not in plugins.list.
 //--------------------------------------------------------------------+
 static const amyx_dsp_param_t burn_params[] = {
-    { "kcycles", "kcyc", 0.0f, 1000.0f, 0.0f, AMYX_DSP_PARAM_STEPPED },
+    { "kcycles", "kcyc", 0.0f, 1000.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Burn" },
 };
 typedef struct { uint32_t cycles; } burn_t;
 static amyx_dsp_mem_req_t burn_mem_req(float sr, uint32_t mb) {
@@ -199,7 +199,7 @@ static void apply_load_opts(dsp_slot_t *s) {
         int k = -1;
         for (uint32_t i = 0; i < s->pl->num_params; i++)
             if (!strcmp(s->pl->params[i].name, kv)) k = (int)i;
-        if (k < 0) continue;   // core=, mode=, fwd=, measure= and unknown names
+        if (k < 0 || dsp_param_is_out(s->pl, (uint32_t)k)) continue;   // core=, mode=, fwd=, measure=, unknown, output
         float v = clamp_param(&s->pl->params[k], strtof(e, NULL));
         if (s->pl->set_param) s->pl->set_param(s->mem, (uint32_t)k, v);
         if (k < DSP_MAX_PARAMS) s->values[k] = v;
@@ -213,7 +213,7 @@ static int instance_init(dsp_slot_t *s) {
     if (s->fast && slot_fast_len[i]) memset(s->fast, 0, slot_fast_len[i]);
     if (p->init(s->mem, s->fast, DSP_SR, DSP_B) != 0) return -1;
     for (uint32_t k = 0; k < p->num_params; k++) {
-        if (p->set_param) p->set_param(s->mem, k, p->params[k].def);
+        if (p->set_param && !dsp_param_is_out(p, k)) p->set_param(s->mem, k, p->params[k].def);
         if (k < DSP_MAX_PARAMS) s->values[k] = p->params[k].def;
     }
     apply_load_opts(s);
@@ -263,7 +263,9 @@ static uint32_t admitted(int core, int except) {
 static int load(int i, const char *name, int core, int par, int fwd, int meas, char *out, size_t outlen) {
     const amyx_dsp_plugin_t *p = dsp_find_plugin(name);
     if (!p) { snprintf(out, outlen, "error: no plugin '%s'", name); return -1; }
-    if (p->api_version != AMYX_DSP_API_VERSION) {
+    // statically linked descriptors are compiled against this header (current layout); an older
+    // api_version only means the v5 fields are 0/NULL, which the host treats as "not provided"
+    if (p->api_version < 2 || p->api_version > AMYX_DSP_API_VERSION) {
         snprintf(out, outlen, "error: '%s' is API %lu, host %u", name, (unsigned long)p->api_version, AMYX_DSP_API_VERSION);
         return -1;
     }
@@ -421,7 +423,15 @@ static float clamp_param(const amyx_dsp_param_t *d, float v) {
     return v;
 }
 
+// the current value: get_param (API v5) when the plugin has it, else the host-tracked one
+static float cur_value(const dsp_slot_t *s, uint32_t k) {
+    const amyx_dsp_plugin_t *p = s->pl;
+    if (p->api_version >= 5 && p->get_param && s->state == SL_ACTIVE) return p->get_param(s->mem, k);
+    return k < DSP_MAX_PARAMS ? s->values[k] : p->params[k].def;
+}
+
 static void set_param(dsp_slot_t *s, int k, float v) {
+    if (dsp_param_is_out(s->pl, (uint32_t)k)) return;   // output params are read-only
     v = clamp_param(&s->pl->params[k], v);
     dsp_ev_t e = { .kind = EV_PARAM, .idx = (uint16_t)k, .v = v };
     dsp_push_ev(s, &e);
@@ -453,7 +463,7 @@ static bool apply_maps(uint8_t src, uint8_t ch, uint16_t num, float x) {
         dsp_map_t *m = &dsp_map[i];
         if (!m->used || m->src != src || (m->ch && m->ch != ch) || (src != DSP_SRC_PB && m->num != num)) continue;
         dsp_slot_t *s = &dsp_slot[m->slot];
-        if (s->state != SL_ACTIVE || m->param >= s->pl->num_params) continue;
+        if (s->state != SL_ACTIVE || m->param >= s->pl->num_params || dsp_param_is_out(s->pl, m->param)) continue;
         set_param(s, m->param, dsp_map_value(m, x));
         hit = true;
     }
@@ -629,6 +639,10 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                        (unsigned long)(p->version & 0xFF));
                 const amyx_dsp_profile_t *pr = dsp_find_profile(p->name);
                 if (p->background) APPEND(":bg=%lu", (unsigned long)p->swap_blocks);   // background prep, swap after N blocks
+                if (p->api_version >= 5) {   // :bus=<in hex>/<out hex> (0 = not declared, 80000000 = none), :lat=<frames>
+                    if (p->bus_in || p->bus_out) APPEND(":bus=%lx/%lx", (unsigned long)p->bus_in, (unsigned long)p->bus_out);
+                    if (p->latency) APPEND(":lat=%lu", (unsigned long)p->latency);
+                }
                 if (pr)   // :prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block;
                 {         //  sp99 = the admission value: the stress-phase p99, or p99 when the profile has none)
                     APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
@@ -644,7 +658,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                    (unsigned)arena_free_largest(slot_fast_off, slot_fast_len, fast_total), mem_in_psram);
             return 0;
         }
-        case 'P': {   // plugin info + params: pN=name,unit,min,max,def,flags
+        case 'P': {   // plugin info + params: pN=name,unit,min,max,def,flags,group,in|out,value
             const amyx_dsp_plugin_t *p = dsp_find_plugin(t);
             if (!p) { snprintf(out, outlen, "error: no plugin '%s'", t); return -1; }
             char d[96];
@@ -661,10 +675,22 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 sanitize(pn, p->preset_name(k), sizeof(pn));
                 APPEND("%s%s", k ? "|" : ":", pn);
             }
+            // the current values come from the first loaded instance (get_param, else the host-tracked
+            // values); without one the value field is empty
+            const dsp_slot_t *inst = NULL;
+            for (int i = 0; i < DSP_SLOTS && !inst; i++)
+                if (dsp_slot[i].state == SL_ACTIVE && dsp_slot[i].pl == p) inst = &dsp_slot[i];
+            if (inst) APPEND(";slot=%d", (int)(inst - dsp_slot));
             for (uint32_t k = 0; k < p->num_params; k++) {
                 const amyx_dsp_param_t *q = &p->params[k];
-                APPEND(";p%lu=%s,%s,%g,%g,%g,%lu", (unsigned long)k, q->name, q->unit ? q->unit : "", (double)q->min,
-                       (double)q->max, (double)q->def, (unsigned long)q->flags);
+                char g[16] = "";
+                if (p->api_version >= 5 && q->group) {
+                    sanitize(g, q->group, sizeof(g));
+                    for (char *c = g; *c; c++) if (*c == ',') *c = ' ';
+                }
+                APPEND(";p%lu=%s,%s,%g,%g,%g,%lu,%s,%s,", (unsigned long)k, q->name, q->unit ? q->unit : "", (double)q->min,
+                       (double)q->max, (double)q->def, (unsigned long)q->flags, g, dsp_param_is_out(p, k) ? "out" : "in");
+                if (inst) APPEND("%g", (double)cur_value(inst, k));
             }
             return 0;
         }
@@ -717,10 +743,14 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 pn[k] = 0;
                 int pi = find_param(p, pn);
                 if (pi < 0 || !t[k]) { snprintf(out, outlen, "error: V <slot> <param> <value>"); return -1; }
+                if (dsp_param_is_out(p, (uint32_t)pi)) {
+                    snprintf(out, outlen, "error: '%s' is an output (read-only) param", p->params[pi].name);
+                    return -1;
+                }
                 set_param(s, pi, strtof(t + k + 1, NULL));
             }
             for (uint32_t k = 0; k < p->num_params; k++) {
-                float v = k < DSP_MAX_PARAMS ? s->values[k] : p->params[k].def;
+                float v = cur_value(s, k);
                 char str[32] = "";
                 if (p->param_str) p->param_str(s->mem, k, v, str, sizeof(str));   // read-only, control thread
                 sanitize(str, str, sizeof(str));
@@ -796,6 +826,10 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             const amyx_dsp_plugin_t *p = dsp_slot[m.slot].pl;
             int pi = find_param(p, pname);
             if (pi < 0) { snprintf(out, outlen, "error: no param '%s'", pname); return -1; }
+            if (dsp_param_is_out(p, (uint32_t)pi)) {
+                snprintf(out, outlen, "error: '%s' is an output (read-only) param", p->params[pi].name);
+                return -1;
+            }
             m.param = (uint8_t)pi;
             if (!have_lo) m.lo = p->params[pi].min;
             if (!have_hi) m.hi = p->params[pi].max;

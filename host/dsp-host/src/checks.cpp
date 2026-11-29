@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <random>
 
 #include "kernels.h"
@@ -231,6 +232,50 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         params_ok &= q.name && q.unit && q.min <= q.def && q.def <= q.max;
     }
     r.check(params_ok, nm, "descriptor: parameter table (min <= def <= max)");
+    // API v5 conventions (4h, LV2/Zynthian): output params after all inputs and only with
+    // get_param; groups of <= 4 consecutive params; names <= 16 characters, [a-z0-9_]
+    {
+        bool seen_out = false, order_ok = true, names_ok = true, groups_ok = true;
+        std::string why;
+        std::map<std::string, int> gcount;
+        std::string last_group = "\x01";
+        std::set<std::string> closed;
+        for (uint32_t i = 0; i < p->num_params; i++) {
+            const amyx_dsp_param_t &q = p->params[i];
+            bool out = q.flags & AMYX_DSP_PARAM_OUTPUT;
+            if (!out && seen_out)
+                order_ok = false;
+            seen_out |= out;
+            std::string n = q.name ? q.name : "";
+            bool nm_ok = !n.empty() && n.size() <= 16 && strspn(n.c_str(), "abcdefghijklmnopqrstuvwxyz0123456789_") == n.size();
+            if (!nm_ok) {
+                names_ok = false;
+                why += " name '" + n + "'";
+            }
+            std::string g = q.group ? q.group : "";
+            if (!g.empty()) {
+                if (g != last_group && closed.count(g)) {
+                    groups_ok = false;
+                    why += " group '" + g + "' not consecutive";
+                }
+                if (++gcount[g] > 4) {
+                    groups_ok = false;
+                    why += " group '" + g + "' > 4 params";
+                }
+                if (g.size() > 10)
+                    why += " (group label '" + g + "' > 10 chars)";
+            }
+            if (g != last_group && last_group != "\x01")
+                closed.insert(last_group);
+            last_group = g;
+        }
+        if (seen_out && !p->get_param) {
+            order_ok = false;
+            why += " output params without get_param";
+        }
+        r.check(order_ok && names_ok && groups_ok, nm,
+                "descriptor: v5 conventions (outputs last, groups <= 4 consecutive, names [a-z0-9_] <= 16)", why);
+    }
     if (p->param_str) {
         SlotHost h((float)g_sr, 32);
         int s = h.add(p);
@@ -263,13 +308,14 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             prm.emplace_back(i, v);
         }
         Run x = run_plugin(p, 32, 2 * g_sr, sig_noise, prm);
-        // bounded, not unity: all-max gain bands stack (biquad_eq all at max: 90 at 44.1k, 105 at
-        // 48k on this noise); a blow-up is orders of magnitude beyond (or non-finite)
+        // bounded, not unity: resonances stack (biquad_eq all at max = four Q 10 high passes at
+        // the same frequency: ~75 dB, peak ~5800 on this noise); an instability is non-finite or
+        // grows beyond 100 dB
         std::string pv;
-        if (x.nonfinite || x.peak >= 1000.0)
+        if (x.nonfinite || x.peak >= 1e5)
             for (auto &q : prm)
                 pv += fmt(" %s=%g", p->params[q.first].name, (double)q.second);
-        r.check(x.nonfinite == 0 && x.peak < 1000.0, nm, mn[mode],
+        r.check(x.nonfinite == 0 && x.peak < 1e5, nm, mn[mode],
                 fmt("peak %.2f, non-finite %llu", x.peak, (unsigned long long)x.nonfinite) + pv);
     }
     // ---- block-size independence

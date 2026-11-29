@@ -19,7 +19,15 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 4u   // 2: categories, events, param_str, presets (logue-style); 3: flags; 4: background
+#define AMYX_DSP_API_VERSION 5u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+                                  // 4: background; 5: get_param, bus masks, param groups, latency
+// Hosts must accept api_version 2..5 for plugins they did not build themselves (the dlopen
+// front end of the host harness may meet older .so files; the static registries rebuild):
+//   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
+//   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
+//   4 -> 5: `group` appended to amyx_dsp_param_t (the param table stride changed!) and
+//           `get_param`, `bus_in`, `bus_out`, `latency` appended to the descriptor
+// A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
 // All audio is float, nominally -1..+1, non-interleaved, io->n frames.
@@ -65,10 +73,17 @@ typedef struct {
     const char *unit;        // "", "Hz", "dB", "s", "%", ...
     float min, max, def;
     uint32_t flags;          // AMYX_DSP_PARAM_*
+    const char *group;       // API v5, optional: display group/page ("Band 1", "Model"), <= 10 chars,
+                             // <= 4 params per group, params of a group consecutive; NULL = none
 } amyx_dsp_param_t;
 
 #define AMYX_DSP_PARAM_LOG      (1u << 0)   // host UIs/mappings use a log curve
 #define AMYX_DSP_PARAM_STEPPED  (1u << 1)   // integer steps (e.g. mode selects)
+#define AMYX_DSP_PARAM_OUTPUT   (1u << 2)   // API v5: read-only monitor value the plugin reports
+                                            // via get_param() (hosts never set_param it; not saved
+                                            // in presets/state). Requires get_param. Output params
+                                            // come after all input params, in their own group
+                                            // ("Monitor").
 
 // ---- Memory -----------------------------------------------------------------
 // A plugin never allocates. The host asks for sizes, then provides two zeroed,
@@ -115,7 +130,7 @@ enum amyx_dsp_category {
 
 typedef struct amyx_dsp_plugin {
     uint32_t api_version;                    // AMYX_DSP_API_VERSION
-    const char *name;                        // unique id, [a-z0-9_], e.g. "mi_reverb"
+    const char *name;                        // unique id, [a-z0-9_], e.g. "am_reverb"
     const char *description;                 // one line
     const char *license;                     // SPDX id of the plugin code, e.g. "MIT"
     uint32_t version;                        // plugin version, (major<<16)|(minor<<8)|patch
@@ -179,7 +194,24 @@ typedef struct amyx_dsp_plugin {
     // number of late ones in *late (both cumulative since init). Read-only; may be called
     // from any thread (the plugin keeps the counters in atomics). NULL = not reported.
     uint32_t (*swap_stats)(void *mem, uint32_t *late);
+
+    // ---- API v5 (optional; 0/NULL = not provided) ----
+    // Current value of a parameter (after load_preset/state changes; output params: the monitor
+    // value), so hosts (LV2 presets and state, D P) can show what the plugin actually uses.
+    // NULL = hosts track the values they set (and the plugin has no output params).
+    float (*get_param)(void *mem, uint32_t index);
+    // The busses the plugin reads/writes: bit k = AMYX_DSP_IN_k / AMYX_DSP_OUT_k
+    // (AMYX_DSP_BUS(k) = 1u << k). 0 = not declared (hosts assume all). LV2: decides the ports
+    // (osc: no audio in) and Zynthian's engine type.
+    uint32_t bus_in, bus_out;
+    // Algorithmic latency in frames (e.g. 16 for the MI plugins' chunk FIFO); reported, not
+    // compensated by the AMYboard host.
+    uint32_t latency;
 } amyx_dsp_plugin_t;
+
+#define AMYX_DSP_BUS(k) (1u << (k))
+#define AMYX_DSP_BUS_NONE (1u << 31)   // bus_in/bus_out declared empty (e.g. an oscillator's
+                                       // bus_in), as opposed to 0 = not declared
 
 // A logue SDK v2 unit (BSD-3-Clause SDK, https://github.com/korginc/logue-sdk) is
 // hosted through an adapter plugin that fills unit_runtime_desc_t (samplerate,
@@ -190,7 +222,7 @@ typedef struct amyx_dsp_plugin {
 
 // ---- Registration -------------------------------------------------------------
 // Each plugin source defines exactly one descriptor:
-//   const amyx_dsp_plugin_t amyx_dsp_plugin_mi_reverb = { ... };
+//   const amyx_dsp_plugin_t amyx_dsp_plugin_am_reverb = { ... };
 // and is listed in tulip/amyboard/dsp/plugins.list. Both hosts build a static
 // registry from that list (the host harness may additionally dlopen()
 // plugins that export the symbol `amyx_dsp_plugin`).

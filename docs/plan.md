@@ -724,11 +724,11 @@ without a display (no video subsystem).
 | **4c. DSP slot API** ✅ (2026-11-29) | Shared plain-C plugin ABI `tulip/amyboard/dsp/amyx_dsp.h` (float busses ADC/USB OUT 1–4 → DAC/USB IN 1–2, CV in/out, params, host-provided mem/fast_mem, single-thread contract). Native firmware: slot host between `usb_audio_block_in/out`, core-0 worker option, MIDI/CV→param mapping via SysEx, per-slot cycle budget in `S`, auto-bypass, PSRAM arena. Host harness (tools/amyboard-usbif): the same ABI on Linux for offline WAV, real-time and benchmark runs, so plugins are developed and measured on the host first. First plugins: esp-dsp-style biquad EQ, an MI (stmlib, MIT) reverb as the OUT 3/4 FX send. Research: `tools/amyboard-usbif/docs/esp32-audio-dsp-options.md` | Same plugin source builds for host and ESP unchanged; host and device outputs match (within float tolerance) for a test signal; reverb + EQ at 32×4 within budget, with 0 late blocks in a 10-min soak **Done:**
 - **ESP:** `dsp/host_esp/` hosts 4 slots (inline ser/par on core 1, core-0 worker +1 block), with load-time admission (70% / 85%), auto-bypass with crossfade, a PSRAM 1 MB + SRAM 16 KB arena per slot, CC/NRPN/bend/CV → param maps, note/tempo forwarding, SysEx `D` (+ libamyx `dsp_*`, `amyx-test dsp`), `cap=dac` device compare, plugins + RT path in IRAM (flash raises worst blocks, e.g. reverb max 15→26%), and octal PSRAM on.
 - **Host:** `tools/amyboard-usbif/dsp-host` (`amyx-dsp`: list/offline/realtime/bench --calib/check/compare), esp-lint (xtensa cross-build; flags soft-double, libm, 64-bit div, malloc, mutable globals, FMA contraction), settle and cost-over-time checks, and a logue v2 unit adapter (5 NTS-1 mkII units; all hard-code 48 kHz).
-- **Plugins:** gain, biquad_eq, mi_reverb (MIT, MI-derived).
+- **Plugins:** gain, biquad_eq, am_reverb (MIT, MI-derived).
 - **Results:**
   - Parity: **bit-exact host ↔ board with `-ffp-contract=off`**. GCC's default FMA contraction caused up to 812 LSB on the reverb.
-  - **`AMYX_DSP_STRICT_FP=1` is the default** (user decision), costing biquad_eq +21% and mi_reverb +10% CPU.
-  - Board cost at 32×4 (FMA): gain 0.5%, biquad_eq 6.0%, mi_reverb 11.0%; the chain max is about 25%.
+  - **`AMYX_DSP_STRICT_FP=1` is the default** (user decision), costing biquad_eq +21% and am_reverb +10% CPU.
+  - Board cost at 32×4 (FMA): gain 0.5%, biquad_eq 6.0%, am_reverb 11.0%; the chain max is about 25%.
   - Restart 6/6 with slots loaded; 10-min soak clean; 742 config changes in 60 s with 0 glitches; MIDI/CV regression OK.
   - The host cost estimate is good to about ±35% (calib from on-device kernel cycles).
 - **Open:** a rings resonator, the ESP-side logue port (symbol prefixing), and a struct/multichannel biquad calibration kernel. |
@@ -786,36 +786,47 @@ without a display (no video subsystem).
 - **Big caches (32 KB I + 64 KB D) are now the native default** ("until we run out of heap"; heap about 104 → 52 KB free), and each build dir gets its own sdkconfig.
 - The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
 - Host estimates are about 2× low for MI (flash/PSRAM effects). |
-| **4g. Per-plugin cost profiles and defaults** (profile v2 written 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate. **Status: done.**
-- Runner, stimulus scripts (typical 0–30 s / stress 30–60 s phases), D H stats, compiled-in profile `tulip/amyboard/dsp/profiles/esp32s3_48000_32x4.txt`.
-- **Placement policy (option B, user decision):** core/wdelay from the typical-phase p99 (≤ 50 % inline, ≤ 70 % wdelay=1, else wdelay=2), and each placement must also pass admission on its stress p99 (`sp99`: inline ≤ 70 %, wdelay=1 ≤ 85 %, wdelay=2 ≤ 100 %). Firmware admission = max(sp99 or p99, noise estimate); `heavy` if sp99 > 90 % or misses at wdelay=2; `spike` if max > 100 %.
-- **Result v2:** every plugin inline except modal_res_0 (worker wdelay=2, heavy). biquad_eq 41/56 %, mi_reverb 38/46 %, macro_osc 33/38 % (max 54 %, no spike), pluck max 52 %.
-- **API v4 background preparation:** macro_osc (three six-op objects, warm-up chunks, swap 32 blocks), modal_res (shadow Part, swap 96 blocks, 32-frame fade). logue adapter coalesces note-ons per block. Profiling loads use `D A … measure=1` (ignores the profile for admission).
-- **Accepted:** late swaps under overload (modal_res stress: 3–4 of ~30; the bg task can be starved ~0.8 s). A late swap only delays the change; parity differs only then. No CPU guarantee for the bg task (it would cost audio headroom).
+| **4g. Per-plugin cost profiles and defaults** ✅ (2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate.
+- **Profile table** per build configuration: `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin, compiled into the firmware registry:
+  `<plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]`
+- **Runner** (`amyx-dsp profile <plugin>|--all [--write|--check]`, `amyx-test dsp profile`): plays a 4-ch USB stream and a category stimulus script (fx/osc/util) while the board reports per-slot stats (D H). Each script has a **typical** phase (0–30 s: occasional param tweaks, a preset every 10 s, normal note density) and a **stress** phase (30–60 s: full sweeps, every model, bursts, reset). Profiling loads use `D A … measure=1` (admission ignores the profile). `--write` merges into the file; global options are restored.
+- **Placement policy (option B, user decision):** core/wdelay from the typical-phase p99 (≤ 50 % inline, ≤ 70 % wdelay=1, else wdelay=2), and each placement must also pass admission on the stress p99 `sp99` (inline ≤ 70 %, wdelay=1 ≤ 85 %, wdelay=2 ≤ 100 %). `heavy` if sp99 > 90 % or misses at wdelay=2; `spike` if max > 100 %.
+- **Firmware:** admission = max(sp99 or p99, noise estimate); `D A` without `--core` follows the profile; effective worker wdelay = max over loaded worker slots (auto); `D L` shows the profile. `--check` warns at > 15 % (sp99 25 %) regression.
+- **API v4 background preparation** (`background()`, `swap_blocks`, `swap_stats`): macro_osc (three six-op engine objects, warm-up chunks, swap 32 blocks), modal_res (shadow Part, swap 96 blocks, 32-frame fade); the logue adapter coalesces note-ons per block.
+- **Result v2 (48k/32x4):** every plugin inline except modal_res_0 (worker wdelay=2, heavy). biquad_eq 41/56 %, am_reverb 38/46 %, macro_osc 33/38 % (max 54 %, no spike), pluck max 52 %.
+- **Accepted:** late swaps under overload (modal_res stress: 3–4 of ~30; the bg task can be starved ~0.8 s). A late swap only delays the change; host/board parity differs only then. No CPU guarantee for the bg task (it would cost audio headroom).
 - **Board reset fix:** an overloaded worker starved cv_read_task → I2C timeout → FSM-reset ISR storm → interrupt WDT. The worker yields after 4 ms busy; I2C timeouts are 50 ms.
-- **Open:** CV modulation in the osc stimulus. |
-- Runner, stimulus scripts, D H stats, compiled-in profile, p99-based placement and `spike` fields work; first `esp32s3_48000_32x4.txt` written.
-- **API v4 background preparation:** model swaps are clean (macro_osc spike 177k → 166k, modal_res 693k → 186k), but preset loads/note-on resets still spike, and late swaps occur when core 0 is busy.
-- **Board reset bug fixed:** an overloaded worker starved cv_read_task → I2C timeout → FSM reset ISR storm → interrupt WDT. The worker now yields after 4 ms busy; I2C timeouts are 50 ms.
-- **Open:**
-  - route preset loads/resets through background;
-  - robust swap_blocks;
-  - runner `--write` merge, wdelay restore, bg stats;
-  - placement on full-sweep vs typical-use p99 (biquad_eq lands on the worker). |
-- **Profile table** per build configuration: `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin:
-  `<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy]`
-  It's compiled into the firmware registry.
-- **Runner** (`amyx-test dsp profile <plugin>|--all [--write|--check]`): plays a 4-ch USB stream and a category stimulus script while it measures:
-  - fx: sweep + noise + program material;
-  - osc/synth: chords, fast triggers, velocity, CV modulation;
-  - all categories: preset and param changes.
-  The board reports per-slot mean/p99/max.
-- **Defaults:**
-  - max ≤ 50% → inline;
-  - else worker with wdelay=1 if max ≤ 70%, otherwise wdelay=2;
-  - over ~90% even on the worker → `heavy`.
-- **Admission** uses max(profile max, noise estimate). `D A` without `--core` follows the profile; the effective worker `wdelay` = max over loaded worker slots; manual overrides stay.
-- **`--check`** warns at >15% regression. | A profile for all 11 plugins at 48k/32x4, written by the runner; loads without `--core` pick the profile defaults; admission and auto-wdelay verified; a soak with profile defaults clean |
+- **CV modulation (osc stimulus):** through the real path (CV out 1 → loop cable → CV in 1, `D M src=cv0` maps); typical: a 0.7 Hz sine on a continuous param; stress: CV on the model param (step crossings → background swaps), CV-driven pitch/FM, saw/square/S&H/50 Hz shapes at 500 updates/s. macro_osc: ~260 CV-driven swaps per stress phase, 0 late, max 64 %, stays inline; logue units barely change. Host offline/bench/check model the same CV. | A profile for all 11 plugins at 48k/32x4, written by the runner; loads without `--core` pick the profile defaults; admission and auto-wdelay verified; no resets under overload |
+| **4h. Per-plugin LV2 builds (Linux, Zynthian)** | Compile **each `amyx_dsp` plugin as its own LV2 plugin** (one bundle per plugin: a generated C wrapper + TTL), so the board's plugins run unchanged on Linux hosts, primarily zynthian-ui (Qt6 port, `~/bastel/github/zynthian-ui`; upstream guide `.claude/skills/zynthian-lv2-plugin/`), also jalv/Carla/Ardour.
+- **Zynthian hosting facts** (from the zynthian-ui qt6-port session):
+  - each instance is its own `jalv` process with a JACK client, so per-process globals are fine (the logue singleton issue disappears);
+  - **provided:** URID, options (rate, nominal/max block), worker, state, log, `time:Position`, MIDI atoms, LV2 presets;
+  - **not usable:** CV ports (not routed by chains); latency is reported but not compensated;
+  - the block size is the JACK period (variable under PipeWire); both 44.1 and 48 kHz occur; buffers may be in-place; `instantiate`/`activate` must be fast (the UI times out).
+- **API v5 (optional fields, both hosts):**
+  - `get_param(mem, index)`, so the generator can turn `load_preset()` into `pset:Preset` files with port values, and so state/snapshots and preset changes keep the host's controls in sync;
+  - `bus_in`/`bus_out` masks, so each bundle gets the right ports (osc: MIDI in → stereo out; fx: stereo in → stereo out) and Zynthian picks the right engine type;
+  - an optional per-param `group` (page name), for `pg:group` pages of up to 4 controls;
+  - optionally `latency` (frames).
+- **Wrapper (`tools/amyboard-usbif/lv2/`, shared C source compiled once per plugin with the descriptor linked in):**
+  - `instantiate` = `mem_req` + zeroed aligned alloc + `init(rate, max_block)` from the options; chunk host buffers to `max_block`; split at event frames;
+  - copy inputs to scratch first (in-place safe), then pre-fill the dry outputs as on the board;
+  - control ports → `set_param` on change; MIDI atoms → `note_on/off`, `pitch_bend` (a bend-range port), `midi`; `time:Position` → `tempo`;
+  - `background()` → the LV2 worker (synchronous when the host renders offline); state via ports (+ `state:interface` if needed);
+  - CV: plain control ports (hidden or omitted in the Zynthian TTL).
+- **TTL generator** (`amyx-dsp lv2 --out <dir> [plugin…]`): from the descriptor: symbols (our `[a-z0-9_]` names are valid LV2 symbols), ranges, units (`units:`), `pprops:logarithmic`, `lv2:integer` + `lv2:enumeration` with scale points from `param_str`, `pg:group` pages, the LV2 class from the category (osc → `OscillatorPlugin`/`InstrumentPlugin`, revfx → `ReverbPlugin`, delfx → `DelayPlugin`, masterfx/EQ → `EQPlugin`, modfx → `ModulatorPlugin`/`FilterPlugin`), designations where they fit (biquad_eq: `param:cutoffFrequency`/`resonance`, `lv2:enabled` bypass), presets as `pset:Preset` + `pset:bank`.
+- **Build:** native per plugin, strict FP (bit-identical with the board apart from swap timing); x86_64 + aarch64 (nura-builds / Debian arm64 packaging later); logue units and MI sources staged as now (not vendored).
+- **Widgets:** handed to the zynthian-ui **plugin-widgets** session. It writes **zynwidgets declarations** (github.com/hjanetzek/zynwidgets): one Python declaration per plugin, shipped as a separate `<plugin>-zyngui.lv2` bundle (`zyngui:widget`), rendered natively by both the upstream Tk UI and the Qt UI. Planned: an EQ curve with draggable band handles, a model browser with descriptions and per-model macro labels, meters. This phase provides the ports and data below; send it the bundle paths when they exist.
+- **TTL conventions (from plugin-widgets), binding for the generator:**
+  - **stable symbols and port indices forever:** never reorder or reuse; new ports and enum values are appended at the end. Port order = display order;
+  - one `pg:group` per logical block with a readable `rdfs:label` ("Band 1", "Reverb", "Model"), **≤ 4 controls per group** (a Zynthian page = 4 encoders), bigger blocks split into "X 1"/"X 2"; labels ≤ 10 characters;
+  - every control: full min/max/default, `units:unit` (hz, db, ms, pc), `pprops:logarithmic` on frequencies/times, `lv2:integer` + `lv2:enumeration` + scale points for every choice, `lv2:toggled` for switches; ports that edit internal state get `pprops:notAutomatic`; internal state beyond ports goes through LV2 State;
+  - **meters on every plugin, computed by the wrapper** (no plugin change): output control ports `mon_in_l/r`, `mon_out_l/r`, peak dBFS -60..+6 with ~300 ms hold/decay, in a final "Meters" group (never mixed with inputs); `mon_gr` for gain reduction where it exists;
+  - **biquad_eq:** symbols `band<N>_type|freq|gain|q` (N = 1..4; `type` a stable enum; optional `band<N>_on`), one group per band, `out_gain` if present. The widget computes the response curve itself, so **the spec must state the DSP's exact filter formulas** (e.g. RBJ cookbook, shelf slope, Q convention, rate handling); if they deviate, the wrapper exports normalised coefficients `mon_band<N>_b0..a2` instead;
+  - **macro_osc / modal_res:** one `model` port (integer enumeration 0..N-1, short labels, stable forever); a **`models.json`** in the plugin bundle (`value`, `name`, `short`, `desc`, and `params` giving the per-model meaning of harmonics/timbre/morph); macro ports `harmonics`, `timbre`, `morph` (0..1) plus level/decay/… as needed; modal_res polyphony an enumeration 1/2/4; one MIDI atom input; stereo out as `pg:StereoGroup`; optional `mon_model_active` (the swapped-in model, since v4 swaps lag the port) and `mon_note`/`mon_gate`;
+  - **plugin classes:** `lv2:EQPlugin`, `lv2:ReverbPlugin`, `lv2:InstrumentPlugin` (macro_osc, modal_res).
+  - **To decide during implementation:** where the LV2 symbols come from. Either rename plugin params to these conventions (they're also the board's SysEx names, so do it before anything depends on them) or keep a per-plugin symbol map in the generator. Prefer renaming now, while nothing external uses the names.
+- **Order:** API v5 + wrapper + generator → biquad_eq, am_reverb, macro_osc first → jalv/`lv2lint` → zynthian-ui → all plugins. | Each plugin is an `lv2lint`-clean bundle; jalv runs biquad_eq, am_reverb and macro_osc at 44.1/48 kHz with variable block sizes, presets and state; offline output matches `amyx-dsp offline` bit-exactly; the three show up and work in zynthian-ui (engine type, pages, selectors, presets) |
 | **4b (overall)** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 

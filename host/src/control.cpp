@@ -508,6 +508,7 @@ DspPluginInfo Control::dsp_plugin(const std::string &name)
     p.description = str(p.raw, "desc");
     p.events = str(p.raw, "events");
     p.api = (unsigned)ul(p.raw, "api");
+    p.slot = p.raw.count("slot") ? (int)ul(p.raw, "slot") : -1;
     std::string pr = str(p.raw, "presets");
     size_t colon = pr.find(':');
     if (colon != std::string::npos)
@@ -524,6 +525,10 @@ DspPluginInfo Control::dsp_plugin(const std::string &name)
         q.max = f.size() > 3 ? atof(f[3].c_str()) : 0;
         q.def = f.size() > 4 ? atof(f[4].c_str()) : 0;
         q.flags = f.size() > 5 ? (unsigned)atoi(f[5].c_str()) : 0;
+        q.group = f.size() > 6 ? f[6] : "";
+        q.output = f.size() > 7 ? f[7] == "out" : (q.flags & 4) != 0;
+        q.has_value = f.size() > 8 && !f[8].empty();
+        q.value = q.has_value ? atof(f[8].c_str()) : 0;
         p.params.push_back(q);
     }
     return p;

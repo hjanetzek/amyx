@@ -29,9 +29,16 @@ PROTO = {
     "gate_on": "void {}(uint8_t)", "gate_off": "void {}(void)", "all_note_off": "void {}(void)"}
 
 
+# unit header names -> our param names (= LV2 symbols, 4h): lowercase [a-z0-9_], <= 10 characters
+# where the unit's own name is a cryptic 4-letter one or too long; stable forever
+NAME_MAP = {"shpe": "shape", "dpth": "depth", "prm4": "param4", "noise_cutoff": "noise_cut",
+            "pickup_pos": "pickup"}
+
+
 def sanitize(s, i):
     r = re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
-    return r or "p%d" % i
+    r = NAME_MAP.get(r, r)
+    return (r or "p%d" % i)[:16]
 
 
 def cstr(s):
@@ -62,9 +69,12 @@ def main():
         scales.append(sc)
         types.append(q["type"])
         fl = "AMYX_DSP_PARAM_STEPPED" if q["type"] in TYPES_STEPPED else "0"
-        rows.append('    { %s, %s, %s, %s, %s, %s },' % (cstr(n), cstr(UNITS.get(q["type"], "")), fnum(q["min"] / sc),
-                                                       fnum(q["max"] / sc), fnum(q["init"] / sc), fl))
-    rows.append('    { "route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED },')
+        # display groups (API v5, 4h): blocks of <= 4 -- "Unit" (or "Unit 1", "Unit 2", ...)
+        np_ = len(p["params"])
+        grp = "Unit" if np_ <= 4 else "Unit %d" % (i // 4 + 1)
+        rows.append('    { %s, %s, %s, %s, %s, %s, %s },' % (cstr(n), cstr(UNITS.get(q["type"], "")), fnum(q["min"] / sc),
+                                                       fnum(q["max"] / sc), fnum(q["init"] / sc), fl, cstr(grp)))
+    rows.append('    { "route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup" },')
     mod = MOD.get(p["module"], "?")
     desc = 'logue unit "%s" (%s, %u in/%u out, SDRAM %u B%s)' % (
         p["name"], mod, p["in_ch"], p["out_ch"], p["sdram"], ", forced_48k: hard-codes 48 kHz" if p["forced_48k"] else "")
@@ -118,6 +128,14 @@ def main():
             o.append("    .note_on = amyx_logue_note_on,\n    .note_off = amyx_logue_note_off,")
             o.append("    .all_notes_off = amyx_logue_all_notes_off,\n    .pitch_bend = amyx_logue_pitch_bend,")
         o.append("    .tempo = amyx_logue_tempo,")
+        o.append("    .get_param = amyx_logue_get_param,")
+        B = "AMYX_DSP_BUS"
+        if p["module"] == 4:   # osc: the ADC in (as the unit's input), out: the DAC (route: insert/add)
+            o.append("    .bus_in = %s(AMYX_DSP_IN_ADC_L) | %s(AMYX_DSP_IN_ADC_R)," % (B, B))
+        else:   # fx: USB OUT 3/4 (send), insert on the DAC (dry pre-fill: USB OUT 1/2), ADC
+            o.append("    .bus_in = %s(AMYX_DSP_IN_USB_1) | %s(AMYX_DSP_IN_USB_2) | %s(AMYX_DSP_IN_USB_3) | %s(AMYX_DSP_IN_USB_4) | "
+                     "%s(AMYX_DSP_IN_ADC_L) | %s(AMYX_DSP_IN_ADC_R)," % (B, B, B, B, B, B))
+        o.append("    .bus_out = %s(AMYX_DSP_OUT_DAC_L) | %s(AMYX_DSP_OUT_DAC_R)," % (B, B))
         o.append("};")
         path = os.path.join(a.out, "logue_%s.c" % dn)
         text = "\n".join(o) + "\n"

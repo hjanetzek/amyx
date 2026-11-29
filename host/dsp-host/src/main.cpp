@@ -8,6 +8,7 @@
 #include "checks.hpp"
 #include "kernels.h"
 #include "profile.hpp"
+#include "lv2gen.hpp"
 #include "schedule.hpp"
 #include "slot_host.hpp"
 #include "wav.hpp"
@@ -79,6 +80,7 @@ static void usage()
         "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
         "           category stimulus, inline + worker wdelay 1/2, defaults -> profiles/esp32s3_<rate>_<block>x<dma>.txt\n"
         "  bench    --stimulus [-p P...] [--calib F]      the profile stimulus on the host, next to the board profile\n"
+        "  lv2      --out DIR [PLUGIN...]                LV2 bundle TTL (4h); binaries: the lv2_<name> targets\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
         "options:\n"
@@ -298,9 +300,10 @@ static int cmd_list(const Opts &o)
                p->description);
         for (uint32_t i = 0; i < p->num_params; i++) {
             const amyx_dsp_param_t &q = p->params[i];
-            printf("    %2u %-12s %10g .. %-10g def %-8g %-3s%s%s\n", i, q.name, (double)q.min, (double)q.max,
+            printf("    %2u %-12s %10g .. %-10g def %-8g %-3s%s%s%s  %s\n", i, q.name, (double)q.min, (double)q.max,
                    (double)q.def, q.unit, q.flags & AMYX_DSP_PARAM_LOG ? " log" : "",
-                   q.flags & AMYX_DSP_PARAM_STEPPED ? " stepped" : "");
+                   q.flags & AMYX_DSP_PARAM_STEPPED ? " stepped" : "", q.flags & AMYX_DSP_PARAM_OUTPUT ? " OUTPUT" : "",
+                   q.group ? q.group : "");
         }
         std::string ev;
         if (p->note_on) ev += " note_on";
@@ -1473,6 +1476,12 @@ int main(int argc, char **argv)
         if (cmd == "compare") return cmd_compare(o);
         if (cmd == "compare-osc") return cmd_compare_osc(o);
         if (cmd == "check") return cmd_check(o);
+        if (cmd == "lv2") {
+            std::vector<std::string> names = o.plugins;
+            for (auto &x : o.pos)
+                names.push_back(x);
+            return cmd_lv2(names, o.out.empty() ? o.out_profile : o.out);   // --out
+        }
         if (cmd == "profile" || (cmd == "bench" && o.stimulus)) {
             ProfileOpts po;
             po.plugins = o.plugins;

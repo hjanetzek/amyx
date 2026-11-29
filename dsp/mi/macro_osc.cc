@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 //
 // I/O: notes -> pitch (V/oct, last-note priority, pitch bend) and trigger; velocity -> level;
-// CV in 1/2 -> an assignable modulation input each (timbre, morph, FM, harmonics, level);
+// CV in 1/2 -> an assignable modulation input each (cv1_dest/cv2_dest: timbre, morph, FM,
+// harmonics, level);
 // main/aux outputs -> DAC L/R, or both to DAC, or to USB IN 1/2. MIDI CCs reach any param through
 // the host's maps (D M). Category osc.
 //
@@ -40,35 +41,42 @@ const size_t kSharedRam = 16384;            // the module's shared_buffer; two o
 // (Board, 4g v4 run: 8 blocks gave 1 late swap in 4 with modal_res on the worker.)
 const uint32_t kSwapBlocks = 32;
 
-enum { P_MODEL, P_COARSE, P_HARMONICS, P_TIMBRE, P_MORPH, P_FM_AMT, P_TIMBRE_AMT, P_MORPH_AMT, P_DECAY, P_COLOUR,
-       P_LEVEL, P_ENV, P_CV1, P_CV2, P_ROUTE, P_N };
+// Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
+// of <= 4: Model (model, harmonics, timbre, morph), Voice (coarse, decay, lpg_color, level),
+// Modulation (fm_amount, timbre_mod, morph_mod), Setup (env_mode, cv1_dest, cv2_dest, route).
+enum { P_MODEL, P_HARMONICS, P_TIMBRE, P_MORPH, P_COARSE, P_DECAY, P_COLOUR, P_LEVEL, P_FM_AMT, P_TIMBRE_AMT,
+       P_MORPH_AMT, P_ENV, P_CV1, P_CV2, P_ROUTE, P_MODEL_ACTIVE, P_N };   // P_MODEL_ACTIVE: output (v5)
 enum { CV_OFF, CV_TIMBRE, CV_MORPH, CV_FM, CV_HARMONICS, CV_LEVEL, CV_N };
 
 const amyx_dsp_param_t kParams[P_N] = {
-    {"model", "", 0.0f, 23.0f, 8.0f, AMYX_DSP_PARAM_STEPPED},
-    {"coarse", "st", -48.0f, 48.0f, 0.0f, 0},
-    {"harmonics", "", 0.0f, 1.0f, 0.5f, 0},
-    {"timbre", "", 0.0f, 1.0f, 0.5f, 0},
-    {"morph", "", 0.0f, 1.0f, 0.5f, 0},
-    {"fm_amt", "", -1.0f, 1.0f, 0.0f, 0},
-    {"timbre_amt", "", -1.0f, 1.0f, 0.0f, 0},
-    {"morph_amt", "", -1.0f, 1.0f, 0.0f, 0},
-    {"decay", "", 0.0f, 1.0f, 0.5f, 0},
-    {"lpg_colour", "", 0.0f, 1.0f, 0.5f, 0},
-    {"level", "", 0.0f, 1.0f, 0.8f, 0},
-    {"env", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},     // 0 ping (trigger + decay), 1 gate, 2 drone
-    {"cv1", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},
-    {"cv2", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},
-    {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED},   // 0 main/aux -> DAC L/R, 1 main -> DAC L+R, 2 -> USB IN 1/2
+    {"model", "", 0.0f, 23.0f, 8.0f, AMYX_DSP_PARAM_STEPPED, "Model"},
+    {"harmonics", "", 0.0f, 1.0f, 0.5f, 0, "Model"},
+    {"timbre", "", 0.0f, 1.0f, 0.5f, 0, "Model"},
+    {"morph", "", 0.0f, 1.0f, 0.5f, 0, "Model"},
+    {"coarse", "st", -48.0f, 48.0f, 0.0f, 0, "Voice"},
+    {"decay", "", 0.0f, 1.0f, 0.5f, 0, "Voice"},
+    {"lpg_color", "", 0.0f, 1.0f, 0.5f, 0, "Voice"},
+    {"level", "", 0.0f, 1.0f, 0.8f, 0, "Voice"},
+    {"fm_amount", "", -1.0f, 1.0f, 0.0f, 0, "Modulation"},
+    {"timbre_mod", "", -1.0f, 1.0f, 0.0f, 0, "Modulation"},
+    {"morph_mod", "", -1.0f, 1.0f, 0.0f, 0, "Modulation"},
+    {"env_mode", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},   // 0 ping (trigger + decay), 1 gate, 2 drone
+    {"cv1_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},
+    {"cv2_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},
+    {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},      // 0 main/aux -> DAC L/R, 1 main -> DAC L+R, 2 -> USB IN 1/2
+    // output (read-only, API v5): the model actually rendering -- it follows `model` kSwapBlocks
+    // blocks later (background preparation)
+    {"model_active", "", 0.0f, 23.0f, 8.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_OUTPUT, "Monitor"},
 };
 
+// enumeration labels (<= 10 characters; the values are stable forever)
 const char *const kModels[24] = {
-    "va_vcf", "phase_dist", "six_op_a", "six_op_b", "six_op_c", "wave_terrain", "string_machine", "chiptune",
-    "va", "waveshaping", "fm", "grain", "additive", "wavetable", "chords", "speech",
-    "swarm", "noise", "particle", "string", "modal", "bass_drum", "snare_drum", "hi_hat"};
-const char *const kEnv[3] = {"ping", "gate", "drone"};
-const char *const kCv[CV_N] = {"off", "timbre", "morph", "fm", "harmonics", "level"};
-const char *const kRoute[3] = {"dac_main_aux", "dac_main", "usb_in"};
+    "VA VCF", "Phase Dist", "6-Op A", "6-Op B", "6-Op C", "Terrain", "String Mch", "Chiptune",
+    "VA", "Waveshape", "FM", "Grain", "Additive", "Wavetable", "Chords", "Speech",
+    "Swarm", "Noise", "Particle", "String", "Modal", "Bass Drum", "Snare", "Hi-Hat"};
+const char *const kEnv[3] = {"Ping", "Gate", "Drone"};
+const char *const kCv[CV_N] = {"Off", "Timbre", "Morph", "FM", "Harmonics", "Level"};
+const char *const kRoute[3] = {"DAC L/R", "DAC Mono", "USB IN"};
 
 struct St {
     plaits::Voice voice;
@@ -271,6 +279,14 @@ int background(void *mem)
     return s->want.load(std::memory_order_acquire) != w;   // a newer request arrived meanwhile
 }
 
+float get_param(void *mem, uint32_t i)
+{
+    St *s = st(mem);
+    if (i == P_MODEL_ACTIVE)
+        return (float)s->active_model;
+    return i < P_N ? s->p[i] : 0.0f;
+}
+
 uint32_t swap_stats(void *mem, uint32_t *late)
 {
     St *s = st(mem);
@@ -285,7 +301,7 @@ void param_str(void *, uint32_t i, float v, char *buf, uint32_t len)
         return;
     int k = (int)(v + 0.5f);
     const char *t = nullptr;
-    if (i == P_MODEL && k >= 0 && k < 24) t = kModels[k];
+    if ((i == P_MODEL || i == P_MODEL_ACTIVE) && k >= 0 && k < 24) t = kModels[k];
     else if (i == P_ENV && k >= 0 && k < 3) t = kEnv[k];
     else if ((i == P_CV1 || i == P_CV2) && k >= 0 && k < CV_N) t = kCv[k];
     else if (i == P_ROUTE && k >= 0 && k < 3) t = kRoute[k];
@@ -371,4 +387,9 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_macro_osc = {
     background,
     kSwapBlocks,
     swap_stats,
+    get_param,
+    AMYX_DSP_BUS_NONE,   // bus_in: an oscillator
+    AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R) | AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_1) |
+        AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_2),
+    (uint32_t)kChunk,    // latency: the chunk FIFO
 };

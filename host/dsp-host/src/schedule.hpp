@@ -21,6 +21,17 @@
 //   1.0  wiggle <slot> <interval> <count>                 "occasional tweaks": every interval one
 //                                                         continuous param (round robin) ramps over
 //                                                         1 s to a +-10 % offset and back
+//   1.0  cv <ch> <volts>                                  CV in <ch> (0/1) via the CV loop (board:
+//                                                         CV out 1 = pitch CV from notes + bend on
+//                                                         the CV cable; only ch 0 can be driven)
+//   1.0  cvlfo <ch> <hz> <lo V> <hi V> <dur> [shape] [rate] an LFO on CV in <ch>: sine|square|saw|
+//                                                         random (sample & hold), updated at <rate>
+//                                                         Hz (default 100; the board reads CV every 2 ms)
+//   0.0  cvmap <cv0|cv1> <slot>.<param|@N|@stepped0> <lo> <hi>   the board's D M src=cvN map,
+//                                                         lo/hi normalized (0..1 of the range);
+//                                                         @N = the N-th continuous param (from 0),
+//                                                         @stepped0 = the first stepped one (model)
+//   0.0  setopt <slot>.<param> <value>                    set, if the plugin has the param
 //  30.0  phase <name>                                     a phase boundary (profile runner: the
 //                                                         stats of each phase separately)
 // <slot> is a slot label (the plugin name unless renamed with -p name@label) or its index.
@@ -43,7 +54,7 @@ struct Timed {
     float from = 0, to = 0;
     double dur = 0;
     // generic forms (expanded by resolve())
-    enum Gen : uint8_t { None, Sweep, Steps, Presets, Wiggle } gen = None;
+    enum Gen : uint8_t { None, Sweep, Steps, Presets, Wiggle, CvMapGen, SetOpt } gen = None;
     double interval = 0;
     int count = 0;
 };
@@ -62,6 +73,9 @@ class Schedule {
     void run_until(SlotHost &h, uint64_t frame, const std::function<void(const Event &)> &sink);
     double end_time() const;
     void scale_time(double f);   // all times and durations x f (compress a stimulus script)
+    // remove and return the events of one type (time, event), sorted (e.g. CV events, which the
+    // board runner plays on its own fast thread)
+    std::vector<std::pair<double, Event>> take(Event::Type type);
     // "phase" lines: (start time, name), in order
     const std::vector<std::pair<double, std::string>> &phases() const { return phases_; }
     size_t size() const { return ev_.size(); }

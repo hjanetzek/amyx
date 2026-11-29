@@ -2,8 +2,8 @@
 // --so logue:PATH for a logue unit; --third-party relaxes block-size/subnormal checks to warnings)
 //   - the generic checks of `amyx-dsp check` (checks.cpp): descriptor, stability, block-size
 //     independence, denormal tail, settle cost profile, worst block
-//   - whitebox: biquad_eq / mi_reverb smoothers settle EXACTLY (cur == target, not moving)
-//   - plugin-specific: biquad_eq magnitude response, mi_reverb dry/wet and decay
+//   - whitebox: biquad_eq / am_reverb smoothers settle EXACTLY (cur == target, not moving)
+//   - plugin-specific: biquad_eq magnitude response, am_reverb dry/wet and decay
 #include "checks.hpp"
 
 #include <cmath>
@@ -17,8 +17,8 @@ using namespace amyx_dsp;
 extern "C" {
 const amyx_dsp_plugin_t *wb_biquad_eq(void);
 int wb_biquad_eq_settled(const void *mem);
-const amyx_dsp_plugin_t *wb_mi_reverb(void);
-int wb_mi_reverb_settled(const void *mem);
+const amyx_dsp_plugin_t *wb_am_reverb(void);
+int wb_am_reverb_settled(const void *mem);
 }
 
 static CheckReport g_rep;
@@ -88,11 +88,11 @@ static void test_plugin(const amyx_dsp_plugin_t *p, bool third_party)
     // plugin-specific
     if (!strcmp(nm, "biquad_eq"))
         test_exact_settle(wb_biquad_eq(), wb_biquad_eq_settled, nm);
-    if (!strcmp(nm, "mi_reverb"))
-        test_exact_settle(wb_mi_reverb(), wb_mi_reverb_settled, nm);
+    if (!strcmp(nm, "am_reverb"))
+        test_exact_settle(wb_am_reverb(), wb_am_reverb_settled, nm);
     if (!strcmp(nm, "biquad_eq")) {
-        int lg = param_index(p, "low_gain"), lf = param_index(p, "low_freq"), m1g = param_index(p, "mid1_gain"),
-            m1f = param_index(p, "mid1_freq"), m1q = param_index(p, "mid1_q");
+        int lg = param_index(p, "band1_gain"), lf = param_index(p, "band1_freq"), m1g = param_index(p, "band2_gain"),
+            m1f = param_index(p, "band2_freq"), m1q = param_index(p, "band2_q");
         double flat = gain_at(p, {}, 1000);
         check(fabs(flat) < 0.05, nm, "flat at default params (1 kHz)", std::to_string(flat) + " dB");
         std::vector<std::pair<uint32_t, float>> ls = {{(uint32_t)lf, 200.0f}, {(uint32_t)lg, 6.0f}};
@@ -104,8 +104,8 @@ static void test_plugin(const amyx_dsp_plugin_t *p, bool third_party)
         check(fabs(gc - 12.0) < 0.3 && fabs(go) < 1.0, nm, "peaking +12 dB Q1 @1 kHz",
               "1 kHz " + std::to_string(gc) + " dB, 8 kHz " + std::to_string(go) + " dB");
     }
-    if (!strcmp(nm, "mi_reverb")) {
-        int mix = param_index(p, "mix"), src = param_index(p, "src"), tim = param_index(p, "time");
+    if (!strcmp(nm, "am_reverb")) {
+        int mix = param_index(p, "mix"), src = param_index(p, "route"), tim = param_index(p, "time");
         // mix 0 as an insert: output == input (the dry pre-fill)
         Run r = run(p, 32, g_sr, f_music, {{(uint32_t)mix, 0.0f}, {(uint32_t)src, 1.0f}}, false);
         double d = 0;
@@ -359,7 +359,7 @@ static void test_mi(const std::vector<const amyx_dsp_plugin_t *> &list)
             // chords, swarm, noise, percussion: by design)
             static const bool strict[24] = {1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
                                             0, 0, 0, 0, 0, 0, 0, 0};
-            int im = param_index(p, "model"), ie = param_index(p, "env");
+            int im = param_index(p, "model"), ie = param_index(p, "env_mode");
             std::string rep;
             for (int m = 0; m < 24; m++) {
                 Inst x;

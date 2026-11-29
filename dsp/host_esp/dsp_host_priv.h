@@ -111,6 +111,10 @@ typedef struct {
     uint8_t spike;          // reconfiguration (model/engine change) spikes above max
     uint32_t spike_cyc;     // their size, cycles (0 = unknown)
 } amyx_dsp_profile_t;
+// API v5 helpers: output (read-only monitor) params, current values
+static inline int dsp_param_is_out(const amyx_dsp_plugin_t *p, uint32_t k) {
+    return p->api_version >= 5 && k < p->num_params && (p->params[k].flags & AMYX_DSP_PARAM_OUTPUT);
+}
 extern const amyx_dsp_profile_t amyx_dsp_profiles[];
 extern const uint32_t amyx_dsp_profiles_n;
 // the profile cost used for admission: sp99 if present, else p99

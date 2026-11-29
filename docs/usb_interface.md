@@ -405,14 +405,14 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `C` `A` | `[mask]` (1 = in 1, 2 = in 2, 3 = both, default) | automatic CV-in calibration (§5): the `C L` text, or `error -3: input did not follow ...` / `error -4: no ADC reads` |
 | `C` `P` | `<ch>,<point 0\|1>,<volts>` | manual CV-in point: `ok point 0`, then the `C L` text after point 1, or `error <n>` |
 | `C` `X` | `o<ch>` \| `i<ch>` | clear one calibration (RAM): the `C L` text |
-| `D` `L` | | `n=;plugins=<name>:<category>:<ver>,...;slots=4;block=;budget=<cycles>;mem=;fast=;psram=` (native) |
-| `D` `P` | `<plugin>` | `name=;cat=;ver=;license=;desc=;api=;events=<nbtmsr>;presets=<n>[:a\|b];p<i>=<name>,<unit>,<min>,<max>,<def>,<flags>` |
+| `D` `L` | | `n=;plugins=<name>:<category>:<ver>[:bg=<swap_blocks>][:bus=<in>/<out>][:lat=<frames>][:prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>]],...;profiles=;wdelay=;slots=;block=;budget=<cycles>;mem=;mem_free=;fast=;fast_free=;psram=` (native). API v5: `bus` = hex `bus_in`/`bus_out` masks (bit k = `AMYX_DSP_IN_k`/`OUT_k`, `80000000` = declared empty), shown when either is declared; `lat` when non-zero |
+| `D` `P` | `<plugin>` | `name=;cat=;ver=;license=;desc=;api=;events=<nbtmsrg>;[swap_blocks=;]presets=<n>[:a\|b];[slot=<i>;]p<i>=<name>,<unit>,<min>,<max>,<def>,<flags>,<group>,in\|out,<value>`. API v5: `group` (empty = none), `out` = `AMYX_DSP_PARAM_OUTPUT` (read-only monitor value); `value` is the current value of the first loaded instance (`slot=`), from `get_param` when the plugin has it, else the host-tracked value; empty without a loaded instance |
 | `D` `S` | | per slot `s<i>=<plugin>,cat=,core=,mode=ser\|par,state=,bypass=,auto=,fwd=,est=,mean=,max=,over=,miss=,autocount=,qdrop=,fade=,...,profiling=0\|1` (or `s<i>=-`); `total=;worker=;miss=;over=;cap=;bend=` |
 | `D` `A` | `<slot> <plugin> [core=0\|1] [mode=par] [fwd=1] [measure=1] [<param>=<value>...]` | `ok slot=.. est=<%>` or `error: over budget ...` / `needs mem ...`; `measure=1` (profiling runs): admission ignores the profile (noise estimate only), worker limit 100 % |
 | `D` `U` / `Z` | `<slot>` | unload / reset the plugin's state (tails) |
-| `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` |
+| `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` (current values: `get_param` when available). `V` on an output param: `error: '<p>' is an output (read-only) param` |
 | `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |
-| `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list |
+| `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list; output params can't be mapped |
 | `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on] [wdelay=1\|2]` | the options |
 | `D` `H` | `[slot]` / `R <slot\|*>` | `h<i>=<plugin>,core=,n=,mean=,p99=,max=,miss=;...;budget=;rate=;block=;wdelay=` / `ok` (reset) |
 | `D` `R` / `Q` | — / `[n] [calls]` | reset the stats / calibration-kernel cycles (`kernels.c`, IRAM and flash copies) |
