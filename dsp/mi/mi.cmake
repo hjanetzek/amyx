@@ -16,7 +16,9 @@ cmake_minimum_required(VERSION 3.16)
 set(AMYX_MI_DIR ${CMAKE_CURRENT_LIST_DIR})
 
 function(amyx_mi_build)
-  cmake_parse_arguments(M "IRAM;SNAP_PSRAM" "TARGET;LIST;SRC;OUT_DESCRIPTORS;OUT_OBJECTS" "EXTRA_FLAGS" ${ARGN})
+  # IRAM: all units' code -> .iram1.*; IRAM_UNITS <name...>: only these units (e.g. modal_res,
+  # whose 18 KB render path is hot, while macro_osc's 86 KB stays in flash)
+  cmake_parse_arguments(M "IRAM;SNAP_PSRAM" "TARGET;LIST;SRC;OUT_DESCRIPTORS;OUT_OBJECTS" "EXTRA_FLAGS;IRAM_UNITS" ${ARGN})
   if(NOT M_LIST)
     set(M_LIST ${AMYX_MI_DIR}/mi.list)
   endif()
@@ -35,9 +37,6 @@ function(amyx_mi_build)
   set(mi_flags -O2 -ffp-contract=off -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
                -fno-use-cxa-atexit -fno-threadsafe-statics -DTEST -include cstdio -w ${M_EXTRA_FLAGS})
   set(extra "")
-  if(M_IRAM)
-    list(APPEND extra --iram)
-  endif()
   if(M_SNAP_PSRAM)
     list(APPEND extra --snap-section .ext_ram.bss.lgu_snap_)
   endif()
@@ -59,6 +58,10 @@ function(amyx_mi_build)
     list(GET f 2 glue)
     list(GET f 3 ninst)
     set(ub ${bdir}/${name})
+    set(uextra ${extra})
+    if(M_IRAM OR name IN_LIST M_IRAM_UNITS)
+      list(APPEND uextra --iram)
+    endif()
     execute_process(COMMAND ${Python3_EXECUTABLE} ${AMYX_MI_DIR}/tools/mi_prepare.py --src ${M_SRC} --family ${family} --out ${ub}
                     OUTPUT_VARIABLE out RESULT_VARIABLE rc)
     if(rc)
@@ -106,7 +109,7 @@ function(amyx_mi_build)
       configure_file(${nc}.in ${nc} COPYONLY)
       target_sources(${M_TARGET} PRIVATE ${nc})
       list(APPEND cmds COMMAND ${Python3_EXECUTABLE} ${prefix_py} --nm ${CMAKE_NM} --objcopy ${CMAKE_OBJCOPY}
-           --objdump ${CMAKE_OBJDUMP} --ld ${CMAKE_LINKER} ${extra} --prefix ${p}
+           --objdump ${CMAKE_OBJDUMP} --ld ${CMAKE_LINKER} ${uextra} --prefix ${p}
            --bind amyx_dsp_plugin_${name}=amyx_dsp_plugin_${name}_${k}
            --bind amyx_mi_name=amyx_mi_name_${name}_${k}
            --bind amyx_mi_state_start=${p}state_start --bind amyx_mi_state_end=${p}state_end

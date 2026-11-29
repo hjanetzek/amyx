@@ -31,7 +31,6 @@ static float bpre[AMYX_DSP_NUM_OUT][DSP_B];   // before the inline chain (par sl
 static float bpar[AMYX_DSP_NUM_OUT][DSP_B];   // par slot scratch
 static float bslot[AMYX_DSP_NUM_OUT][DSP_B];  // before one slot (crossfade)
 static float bacc[AMYX_DSP_NUM_OUT][DSP_B];   // sum of par changes
-static float bprev[AMYX_DSP_NUM_OUT][DSP_B];  // previous block's chain output (delayed dry)
 static float bfin[AMYX_DSP_NUM_OUT][DSP_B];   // final busses in the worker path
 static bool delayed_mode;                     // output one block behind (worker slots present)
 static int32_t dac_block[DSP_B * 2];
@@ -40,18 +39,25 @@ static uint64_t frame_ctr;
 static float cv_last_out[2] = { NAN, NAN };
 static float cv_map_last[DSP_MAPS];
 
-// Worker job (core 0), one block behind
-static float job_in[AMYX_DSP_NUM_IN][DSP_B];
-static float job_out[AMYX_DSP_NUM_OUT][DSP_B];
+// Worker jobs (core 0), dsp_worker_depth blocks behind (1, or 2 = the worker
+// may take up to two blocks per job: pipelined, +2 blocks latency).
+#define DSP_JOBS 2
+typedef struct {
+    float in[AMYX_DSP_NUM_IN][DSP_B];
+    float out[AMYX_DSP_NUM_OUT][DSP_B];
+    float cvin[2], cvout[2];
+    uint64_t frame;
+    volatile uint32_t seq;     // block number it was posted in
+    volatile int state;        // 0 idle, 1 posted, 2 done
+} dsp_job_t;
+static dsp_job_t jobs[DSP_JOBS];
+static float bhist[DSP_JOBS][AMYX_DSP_NUM_OUT][DSP_B];   // chain output of the last blocks (delayed dry)
 static float wslot[AMYX_DSP_NUM_OUT][DSP_B];
-static float job_cvin[2], job_cvout[2];
-static uint64_t job_frame;
-static volatile int job_state;        // 0 idle, 1 posted, 2 done
-static volatile uint32_t job_seq, job_done_seq;
-static uint32_t post_seq;
-static bool worker_primed;
+static uint32_t blk;                  // host block counter
+static uint32_t worker_posts;         // posts since the worker path engaged
 static uint32_t worker_consec_miss;
 static TaskHandle_t worker_task;
+volatile uint8_t dsp_worker_depth = 1;
 
 bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e) {
     bool ok;
@@ -289,24 +295,32 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     //    gone) is a one-block time step; with dsp_force_delay (D O delay=on)
     //    the path stays delayed and loading worker slots never shifts it.
     float (*final)[DSP_B] = bout;
-    bool want_delay = (any_worker && worker_task) || dsp_force_delay;
-    if (!(any_worker && worker_task) && want_delay) {
-        // forced delay, no worker slot: the delayed dry path
-        memcpy(bfin, bprev, sizeof(bfin));
+    uint32_t depth = dsp_worker_depth >= 2 ? 2 : 1;
+    bool workers = any_worker && worker_task;
+    bool want_delay = workers || dsp_force_delay;
+    if (want_delay) {
+        memcpy(bfin, bhist[(blk - depth) % DSP_JOBS], sizeof(bfin));   // delayed dry (default)
     }
-    if (any_worker && worker_task) {
-        int st = job_state;
-        bool have = false;
-        if (st == 2) {
-            if (job_done_seq == post_seq) {
-                memcpy(bfin, job_out, sizeof(bfin));   // result of the previous block
+    if (workers) {
+        uint32_t want = blk - depth;   // the job posted depth blocks ago
+        bool have = false, pending = false;
+        for (int j = 0; j < DSP_JOBS; j++) {
+            dsp_job_t *jb = &jobs[j];
+            if (jb->state == 2 && jb->seq == want) {
+                memcpy(bfin, jb->out, sizeof(bfin));
+                cv_out_apply(jb->cvout);
                 have = true;
-                cv_out_apply(job_cvout);
+                jb->state = 0;
+            } else if (jb->state == 2 && (int32_t)(jb->seq - want) < 0) {
+                jb->state = 0;   // stale (came too late)
+            } else if (jb->state == 1 && jb->seq == want) {
+                pending = true;
             }
-            job_state = 0;
-            st = 0;
+        }
+        if (have) {
             if (worker_consec_miss) worker_consec_miss--;   // leaky bucket: a result drains one
-        } else if (st == 1 && worker_primed) {
+        } else if (worker_posts >= depth) {
+            (void)pending;
             dsp_worker_misses++;
             for (int i = 0; i < DSP_SLOTS; i++)
                 if (dsp_slot[i].core == 0 && dsp_slot[i].state == SL_ACTIVE) dsp_slot[i].misses++;
@@ -318,30 +332,29 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
                 worker_consec_miss = 0;
             }
         }
-        if (!have) {
-            memcpy(bfin, bprev, sizeof(bfin));   // delayed dry
-        }
-        if (st == 0) {
-            memcpy(job_in, bin, sizeof(job_in));
-            memcpy(job_out, bout, sizeof(job_out));
-            job_cvin[0] = io.cv_in[0];
-            job_cvin[1] = io.cv_in[1];
-            job_frame = frame_ctr;
-            post_seq++;
-            job_seq = post_seq;
-            job_state = 1;
-            worker_primed = true;
+        dsp_job_t *jb = &jobs[blk % DSP_JOBS];
+        if (jb->state != 1) {   // free (a still-running job keeps its slot; this block's job is skipped)
+            memcpy(jb->in, bin, sizeof(jb->in));
+            memcpy(jb->out, bout, sizeof(jb->out));
+            jb->cvin[0] = io.cv_in[0];
+            jb->cvin[1] = io.cv_in[1];
+            jb->frame = frame_ctr;
+            jb->seq = blk;
+            __atomic_store_n(&jb->state, 1, __ATOMIC_RELEASE);
+            worker_posts++;
             xTaskNotifyGive(worker_task);
         }
     } else {
-        worker_primed = false;
-        if (job_state == 2) job_state = 0;
+        worker_posts = 0;
+        for (int j = 0; j < DSP_JOBS; j++)
+            if (jobs[j].state == 2) jobs[j].state = 0;
     }
     if (want_delay) {
         final = bfin;
     }
     delayed_mode = want_delay;
-    memcpy(bprev, bout, sizeof(bprev));
+    memcpy(bhist[blk % DSP_JOBS], bout, sizeof(bhist[0]));
+    blk++;
 
     // 4. busses -> DAC and USB IN
     for (uint32_t i = 0; i < DSP_B; i++) {
@@ -369,26 +382,29 @@ static void worker_fn(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (job_state != 1) continue;
-        uint32_t seq = job_seq;
-        amyx_dsp_io_t io = { .n = DSP_B, .frame = job_frame };
-        for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = job_in[k];
-        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = job_out[k];
-        io.cv_in[0] = job_cvin[0];
-        io.cv_in[1] = job_cvin[1];
-        io.cv_out[0] = io.cv_out[1] = NAN;
-        uint32_t total = 0;
-        for (int i = 0; i < DSP_SLOTS; i++) {
-            dsp_slot_t *s = &dsp_slot[i];
-            if (s->core != 0) continue;
-            total += run_slot(s, &io, wslot);
+        for (;;) {   // posted jobs, oldest first
+            dsp_job_t *jb = NULL;
+            for (int j = 0; j < DSP_JOBS; j++)
+                if (jobs[j].state == 1 && (!jb || (int32_t)(jobs[j].seq - jb->seq) < 0)) jb = &jobs[j];
+            if (!jb) break;
+            amyx_dsp_io_t io = { .n = DSP_B, .frame = jb->frame };
+            for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = jb->in[k];
+            for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = jb->out[k];
+            io.cv_in[0] = jb->cvin[0];
+            io.cv_in[1] = jb->cvin[1];
+            io.cv_out[0] = io.cv_out[1] = NAN;
+            uint32_t total = 0;
+            for (int i = 0; i < DSP_SLOTS; i++) {
+                dsp_slot_t *s = &dsp_slot[i];
+                if (s->core != 0) continue;
+                total += run_slot(s, &io, wslot);
+            }
+            jb->cvout[0] = io.cv_out[0];
+            jb->cvout[1] = io.cv_out[1];
+            dsp_worker_last = total;
+            if (total > dsp_worker_max) dsp_worker_max = total;
+            __atomic_store_n(&jb->state, 2, __ATOMIC_RELEASE);
         }
-        job_cvout[0] = io.cv_out[0];
-        job_cvout[1] = io.cv_out[1];
-        dsp_worker_last = total;
-        if (total > dsp_worker_max) dsp_worker_max = total;
-        job_done_seq = seq;
-        job_state = 2;
     }
 }
 

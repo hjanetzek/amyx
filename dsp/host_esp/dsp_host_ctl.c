@@ -318,7 +318,7 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     }
     __atomic_store_n(&s->state, SL_ACTIVE, __ATOMIC_RELEASE);
     snprintf(out, outlen, "ok slot=%d plugin=%s core=%d mode=%s est=%.2f%%%s", i, name, s->core ? 1 : 0,
-             s->par ? "par" : "ser", (double)pct(s->est), s->core ? "" : " latency=+1block");
+             s->par ? "par" : "ser", (double)pct(s->est), s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block");
     return 0;
 }
 
@@ -729,7 +729,16 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 else { snprintf(out, outlen, "error: cap=src|dac"); return -1; }
             }
             if ((p = strstr(t, "bend="))) dsp_bend_range = strtof(p + 5, NULL);
-            if ((p = strstr(t, "delay="))) {
+            if ((p = strstr(t, "wdelay="))) {   // worker deadline: 1 or 2 blocks (latency +1 / +2 blocks)
+                int d = atoi(p + 7);
+                if (d < 1 || d > 2) { snprintf(out, outlen, "error: wdelay=1|2"); return -1; }
+                dsp_worker_depth = (uint8_t)d;
+            }
+            // "delay=" not as part of "wdelay="
+            p = NULL;
+            for (const char *q = strstr(t, "delay="); q; q = strstr(q + 1, "delay="))
+                if (q == t || q[-1] != 'w') { p = q; break; }
+            if (p) {
                 if (!strncmp(p + 6, "on", 2)) dsp_force_delay = true;
                 else if (!strncmp(p + 6, "auto", 4)) dsp_force_delay = false;
                 else { snprintf(out, outlen, "error: delay=auto|on"); return -1; }
@@ -740,8 +749,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 for (int i = 0; i < DSP_SLOTS; i++)
                     if (dsp_slot[i].state == SL_ACTIVE) dsp_push_ev(&dsp_slot[i], &e);
             }
-            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s", dsp_cap_dac ? "dac" : "src", (double)dsp_bend_range,
-                   (double)host_tempo, dsp_force_delay ? "on" : "auto");
+            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s;wdelay=%d", dsp_cap_dac ? "dac" : "src", (double)dsp_bend_range,
+                   (double)host_tempo, dsp_force_delay ? "on" : "auto", dsp_worker_depth);
             return 0;
         }
         case 'Q': {   // Q [n] [calls]: calibration kernel cycles (kernels.c), IRAM and flash copies

@@ -152,6 +152,8 @@ if(EXISTS ${DSP}/mi/src/eurorack AND AMYX_MI AND NOT CMAKE_BUILD_EARLY_EXPANSION
     set(mi_opts)
     if(AMYX_MI_IRAM)
         list(APPEND mi_opts IRAM)
+    elseif(AMYX_MI_IRAM_UNITS)
+        list(APPEND mi_opts IRAM_UNITS ${AMYX_MI_IRAM_UNITS})
     endif()
     amyx_mi_build(TARGET ${COMPONENT_LIB} ${mi_opts} OUT_DESCRIPTORS mi_descs OUT_OBJECTS mi_objs
                   EXTRA_FLAGS -mlongcalls -fno-jump-tables -fno-tree-switch-conversion -fstrict-volatile-bitfields

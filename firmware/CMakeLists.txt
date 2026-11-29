@@ -23,7 +23,8 @@ set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IR
 # ~10-20% CPU per float-heavy plugin (biquad_eq +21%, mi_reverb +10%). 0 = allow FMA.
 set(AMYX_LOGUE 1 CACHE STRING "compile the logue units of tulip/amyboard/dsp/logue/logue.list (if fetched)")
 set(AMYX_MI 1 CACHE STRING "compile the MI plugins of tulip/amyboard/dsp/mi/mi.list (if fetched)")
-set(AMYX_MI_IRAM 0 CACHE STRING "MI plugin code in IRAM (macro_osc is ~86 KB)")
+set(AMYX_MI_IRAM 0 CACHE STRING "all MI plugin code in IRAM (macro_osc is ~86 KB)")
+set(AMYX_MI_IRAM_UNITS "" CACHE STRING "MI units whose code goes to IRAM, e.g. modal_res")
 set(AMYX_DSP_STRICT_FP 1 CACHE STRING "DSP plugins + slot host without FP contraction (-ffp-contract=off)")
 
 # Larger CPU caches are the default (user decision 2026-11-29, "until we run out of heap"):

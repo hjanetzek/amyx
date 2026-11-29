@@ -310,6 +310,10 @@ run; each instance can be in one slot at a time), plus the built-in test plugin 
    outputs the delayed dry signal (no time jump) and counts a miss. Loading the first / unloading
    the last worker slot shifts the output by one block (an audible tick on tones);
    `D O delay=on` keeps the delayed path engaged so worker slots load without it.
+   `D O wdelay=2` gives the worker two blocks per job (pipelined, +2 blocks latency): with one
+   block, the worker's real deadline is shorter than the block (it starts when the audio task
+   posts the job), so heavy worker slots (modal_res) miss at peaks; with two, a worker load
+   of 95 % mean / 101 % max ran without misses.
 4. DAC = the DAC busses (never exact zero), USB IN 1/2 = the USB IN busses, or with
    `D O cap=dac` a copy of the DAC busses (**device compare**: feed a test signal on USB OUT 1/2,
    capture the board's processed result on USB IN and compare it with the host harness).
@@ -391,7 +395,7 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` |
 | `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |
 | `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list |
-| `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on]` | the options |
+| `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on] [wdelay=1\|2]` | the options |
 | `D` `R` / `Q` | — / `[n] [calls]` | reset the stats / calibration-kernel cycles (`kernels.c`, IRAM and flash copies) |
 | `R` | | `reboot`, then a plain restart about 100 ms later |
 | `B` `0` | | `rom bootloader`: restart into the ESP32-S3 ROM's USB download mode (for esptool) |

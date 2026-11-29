@@ -70,7 +70,8 @@ extern dsp_slot_t dsp_slot[DSP_SLOTS];
 extern dsp_map_t dsp_map[DSP_MAPS];
 extern portMUX_TYPE dsp_ev_mux;
 extern volatile bool dsp_cap_dac;     // USB IN 1/2 = DAC bus (device compare)
-extern volatile bool dsp_force_delay; // keep the one-block worker path engaged (fixed latency)
+extern volatile bool dsp_force_delay;
+extern volatile uint8_t dsp_worker_depth;   // worker deadline in blocks (1 or 2) // keep the one-block worker path engaged (fixed latency)
 extern volatile float dsp_bend_range;  // semitones
 extern volatile uint32_t dsp_worker_misses, dsp_blocks, dsp_over_blocks;
 extern volatile uint32_t dsp_total_last, dsp_total_max;
