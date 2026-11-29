@@ -186,7 +186,7 @@ class Control {
     KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
     KeyValues dsp_params(int slot);
     void dsp_bypass(int slot, bool on);               // off also clears an auto-bypass
-    void dsp_forward(int slot, bool on);              // cable-0 notes/bend/clock/MIDI -> slot
+    void dsp_forward(int slot, bool on, int channel = 0);   // cable-0 notes/bend/clock/MIDI -> slot (channel 0 = all)
     void dsp_preset(int slot, int preset);
     void dsp_reset(int slot);                         // clear tails
     // "src=cc|nrpn|pb|cv0|cv1,ch=0..16,num=N,slot=S,param=P[,lo=..,hi=..,curve=lin|log|sq]" -> map index

@@ -7,6 +7,7 @@ if(NOT DEFINED PROJECT_NAME)
   project(amyx_dsp C CXX)
   set(CMAKE_CXX_STANDARD 17)
   set(AMYX_DSP_STANDALONE ON)
+  enable_testing()
 endif()
 option(AMYX_DSP_SANITIZE "Build plugins, harness and tests with ASan/UBSan" OFF)
 option(AMYX_DSP_REALTIME "Real-time mode (RtAudio/RtMidi, libamyx)" ON)
@@ -67,10 +68,6 @@ foreach(p ${AMYX_DSP_PLUGINS})
   target_link_libraries(amyx_dsp_cnt_${p} PRIVATE m)
   set_target_properties(amyx_dsp_cnt_${p} PROPERTIES PREFIX "")
 endforeach()
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
-  "/* generated from plugins.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n")
-configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
-
 add_library(amyx_dsp_host STATIC
   src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c src/kernels.c
   ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
@@ -83,29 +80,66 @@ target_link_options(amyx_dsp_host PUBLIC ${SAN})
 target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS})
 set_source_files_properties(src/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
 
-# --- logue SDK v2 units (NTS-1 mkII platform) through the logue_unit adapter. The SDK is not
-#     vendored: point AMYX_DSP_LOGUE_SDK at a checkout of https://github.com/korginc/logue-sdk
-#     (BSD-3-Clause). AMYX_DSP_LOGUE_UNITS: unit source directories (the ones with unit.cc and
-#     header.c); each becomes logue_<dir>.so (dir "user" takes its parent's name), built with
-#     the SDK's websim host implementations of osc_api/fx_api and the CMSIS shim in logue/shim.
-set(AMYX_DSP_LOGUE_SDK "" CACHE PATH "logue-sdk checkout (enables the logue_unit adapter)")
+# --- logue units compiled in (tulip/amyboard/dsp/logue: logue.list, fetch.sh): the same
+#     pipeline as the native firmware -- portable adapter, per-instance symbol prefix, one
+#     amyx_dsp_plugin_<unit>_<k> per instance in the static registry. ON when fetched.
+set(AMYX_DSP_LOGUE_SRC ${DSP_DIR}/logue/src CACHE PATH "logue fetch dir (tulip/amyboard/dsp/logue/fetch.sh)")
+if(EXISTS ${AMYX_DSP_LOGUE_SRC}/logue-sdk/platform/nts-1_mkii/common/runtime.h)
+  set(_logue_default ON)
+else()
+  set(_logue_default OFF)
+endif()
+option(AMYX_DSP_LOGUE_STATIC "Compile the logue.list units into the static registry" ${_logue_default})
+set(AMYX_DSP_LOGUE_STATIC_PLUGINS "")
+if(AMYX_DSP_LOGUE_STATIC)
+  include(${DSP_DIR}/logue/logue.cmake)
+  set(AMYX_DSP_LOGUE_LIST ${DSP_DIR}/logue/logue.list CACHE FILEPATH "logue unit list (default: logue/logue.list)")
+  amyx_logue_build(TARGET amyx_dsp_host SRC ${AMYX_DSP_LOGUE_SRC} LIST ${AMYX_DSP_LOGUE_LIST} OUT_DESCRIPTORS _logue_descs)
+  foreach(d ${_logue_descs})
+    string(APPEND _decl "extern const amyx_dsp_plugin_t ${d};\n")
+    string(APPEND _tab "    &${d},\n")
+    string(REPLACE "amyx_dsp_plugin_" "" _n ${d})
+    list(APPEND AMYX_DSP_LOGUE_STATIC_PLUGINS ${_n})
+  endforeach()
+  message(STATUS "amyx-dsp logue plugins: ${AMYX_DSP_LOGUE_STATIC_PLUGINS}")
+endif()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
+  "/* generated from plugins.list and logue/logue.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
+
+# --- logue SDK v2 units as run-time loaded host .so (`logue:PATH`, logue/logue_unit.cpp: a
+#     dlopen() front end over the same portable adapter, tulip/amyboard/dsp/logue/logue_adapter.c).
+#     For prototyping a unit without adding it to logue.list. AMYX_DSP_LOGUE_SDK: a logue-sdk
+#     checkout (e.g. tulip/amyboard/dsp/logue/src/logue-sdk after fetch.sh); AMYX_DSP_LOGUE_UNITS:
+#     unit source dirs (with unit.cc and header.c); each becomes logue_<dir>.so (dir "user" takes
+#     its parent's name), staged and patched by logue/tools/logue_prepare.py like the static build.
+set(AMYX_DSP_LOGUE_SDK "" CACHE PATH "logue-sdk checkout (enables logue:PATH loading)")
 set(AMYX_DSP_LOGUE_UNITS "" CACHE STRING "logue SDK v2 unit source dirs to build as host .so")
 if(AMYX_DSP_LOGUE_SDK)
-  set(_lp ${AMYX_DSP_LOGUE_SDK}/platform/nts-1_mkii)
-  set(_linc ${CMAKE_CURRENT_SOURCE_DIR}/logue/shim ${_lp}/common ${AMYX_DSP_LOGUE_SDK}/websim/dsp)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(_ld ${DSP_DIR}/logue)
+  set(_lb ${CMAKE_CURRENT_BINARY_DIR}/logue_so)
+  set(_linc ${_ld}/shim ${_ld} ${DSP_DIR} ${AMYX_DSP_LOGUE_SDK}/platform/nts-1_mkii/common ${_lb}/runtime)
   target_sources(amyx_dsp_host PRIVATE logue/logue_unit.cpp)
+  if(NOT AMYX_DSP_LOGUE_STATIC)   # else logue.cmake already added the adapter
+    target_sources(amyx_dsp_host PRIVATE ${_ld}/logue_adapter.c)
+  endif()
   set_source_files_properties(logue/logue_unit.cpp PROPERTIES INCLUDE_DIRECTORIES "${_linc}")
+  if(NOT AMYX_DSP_LOGUE_STATIC)
+    set_source_files_properties(${_ld}/logue_adapter.c PROPERTIES INCLUDE_DIRECTORIES "${_linc}")
+  endif()
+  # the front end probes units at load time (amyx_logue_probe, host only)
+  set_property(SOURCE logue/logue_unit.cpp ${_ld}/logue_adapter.c APPEND PROPERTY COMPILE_DEFINITIONS AMYX_LOGUE_PROBE=1)
   target_include_directories(amyx_dsp_host PUBLIC logue)
   target_compile_definitions(amyx_dsp_host PUBLIC AMYX_DSP_WITH_LOGUE=1)
-  file(GLOB _websim ${AMYX_DSP_LOGUE_SDK}/websim/dsp/*.c ${AMYX_DSP_LOGUE_SDK}/websim/dsp/*.cpp)
-  # websim's osc_white() indexes sqrtm2log_lut_f out of range for r < 0.005: (uint32_t) of a
-  # negative float is undefined in C; ARM saturates it to 0, x86 does not (crash). Build a
-  # patched copy (in the build dir; the SDK checkout stays untouched) that clamps the argument.
-  list(FILTER _websim EXCLUDE REGEX "/osc_api\\.cpp$")
-  file(READ ${AMYX_DSP_LOGUE_SDK}/websim/dsp/osc_api.cpp _oa)
-  string(REPLACE "osc_sqrtm2logf(r1f)" "osc_sqrtm2logf(r1f < 0.005f ? 0.005f : r1f)" _oa "${_oa}")
-  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/logue_websim_osc_api.cpp "${_oa}")
-  list(APPEND _websim ${CMAKE_CURRENT_BINARY_DIR}/logue_websim_osc_api.cpp)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${_ld}/tools/logue_prepare.py runtime --sdk ${AMYX_DSP_LOGUE_SDK} --out ${_lb}/runtime
+                  OUTPUT_VARIABLE _rt RESULT_VARIABLE _rc)
+  if(_rc)
+    message(FATAL_ERROR "logue: runtime staging failed")
+  endif()
+  string(REGEX REPLACE "(shared|instance) " "" _rt "${_rt}")
+  string(STRIP "${_rt}" _rt)
+  string(REPLACE "\n" ";" _websim "${_rt}")
   foreach(ud ${AMYX_DSP_LOGUE_UNITS})
     get_filename_component(un ${ud} NAME)
     if(un STREQUAL "user")
@@ -113,31 +147,23 @@ if(AMYX_DSP_LOGUE_SDK)
       get_filename_component(un ${un} NAME)
     endif()
     string(MAKE_C_IDENTIFIER ${un} un)
-    file(GLOB _us ${ud}/*.c ${ud}/*.cc ${ud}/*.cpp ${ud}/lib/*.c ${ud}/lib/*.cc ${ud}/lib/*.cpp)
-    list(FILTER _us EXCLUDE REGEX "wasm\\.cc$")
-    # SDK sample fix (logue-sdk e78b16c, nts-1_mkii waves/pluck): unit_init() never calls the
-    # processor's init(), which sets the filter coefficients (only the websim wasm.cc does), so
-    # the unit renders silence. Patched copy in the build dir; the checkout stays untouched.
-    if(EXISTS ${ud}/unit.cc)
-      file(READ ${ud}/unit.cc _uc)
-      string(FIND "${_uc}" "s_osc_instance.init(" _has_init)
-      string(FIND "${_uc}" "static Osc s_osc_instance" _is_proc)
-      if(_has_init EQUAL -1 AND NOT _is_proc EQUAL -1)
-        string(REPLACE "  return k_unit_err_none;\n}" "  s_osc_instance.init(reinterpret_cast<float *>(desc->hooks.sdram_alloc ? desc->hooks.sdram_alloc(s_osc_instance.getBufferSize() * sizeof(float)) : nullptr)); // amyx-dsp fix\n  return k_unit_err_none;\n}" _uc "${_uc}")
-        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/logue_${un}_unit.cc "${_uc}")
-        list(FILTER _us EXCLUDE REGEX "/unit\\.cc$")
-        list(APPEND _us ${CMAKE_CURRENT_BINARY_DIR}/logue_${un}_unit.cc)
-        message(STATUS "logue unit ${un}: unit_init() lacks the processor init(); building a patched copy")
-      endif()
+    execute_process(COMMAND ${Python3_EXECUTABLE} ${_ld}/tools/logue_prepare.py unit --dir ${ud} --out ${_lb}/${un}
+                    OUTPUT_VARIABLE _us RESULT_VARIABLE _rc)
+    if(_rc)
+      message(FATAL_ERROR "logue: ${ud}: staging failed")
     endif()
+    string(STRIP "${_us}" _us)
+    string(REPLACE "\n" ";" _us "${_us}")
     # websim first: its static objects (osc_api noise source) must be constructed before the
     # unit's static instance, whose constructor may already call osc_white()
     add_library(logue_${un} MODULE ${_websim} ${_us})
     set_target_properties(logue_${un} PROPERTIES PREFIX "" CXX_STANDARD 17)
-    target_include_directories(logue_${un} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/logue/shim ${ud} ${ud}/lib ${_lp}/common ${AMYX_DSP_LOGUE_SDK}/websim/dsp)
+    target_include_directories(logue_${un} PRIVATE ${_ld}/shim ${ud} ${ud}/lib ${AMYX_DSP_LOGUE_SDK}/platform/nts-1_mkii/common ${_lb}/runtime)
     # -include stddef.h: SDK utils (buffer_ops.h) use size_t without including it; arm-none-eabi
     # headers happen to provide it
-    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w -include stddef.h ${SAN})
+    # unit flags as logue.cmake (the static/firmware build): see there
+    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w -ffp-contract=off -fsingle-precision-constant -include stddef.h
+                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-use-cxa-atexit> ${SAN})
     target_link_options(logue_${un} PRIVATE -Wl,--no-undefined -Wl,--no-warn-rwx-segments ${SAN})
     target_link_libraries(logue_${un} PRIVATE m)
     list(APPEND AMYX_DSP_LOGUE_TARGETS logue_${un})

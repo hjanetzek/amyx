@@ -599,7 +599,10 @@ KeyValues Control::dsp_set(int slot, const std::string &param, double value)
 
 KeyValues Control::dsp_params(int slot) { return parse_kv(dsp_req(*this, "G" + std::to_string(slot))); }
 void Control::dsp_bypass(int slot, bool on) { dsp_req(*this, "B" + std::to_string(slot) + " " + (on ? "1" : "0")); }
-void Control::dsp_forward(int slot, bool on) { dsp_req(*this, "F" + std::to_string(slot) + " " + (on ? "1" : "0")); }
+void Control::dsp_forward(int slot, bool on, int channel)
+{
+    dsp_req(*this, "F" + std::to_string(slot) + " " + (on ? "1" : "0") + (channel ? " " + std::to_string(channel) : ""));
+}
 void Control::dsp_preset(int slot, int preset) { dsp_req(*this, "K" + std::to_string(slot) + " " + std::to_string(preset)); }
 void Control::dsp_reset(int slot) { dsp_req(*this, "Z" + std::to_string(slot)); }
 

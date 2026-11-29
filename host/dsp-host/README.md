@@ -87,6 +87,7 @@ Each of these has cost real time on the board. `amyx-dsp check` and `esp-lint` c
 | `bench [-p P...] [--calib FILE] [--denormal]` | ns/block and % of the 0.726 ms budget; reference kernels; with `--calib`, an **estimated** ESP cost |
 | `check [P...] [--calib FILE]` | pass/warn/fail report (below) |
 | `compare -p P... [--self-test]` | host vs board parity (4c exit criterion). The board loads the same plugins with the same params and presets into its slots (`D A`), routes its DAC busses to USB IN (`D O cap=dac`, `mix=usb_only ch34=off`) and resets the slots just before the stream. The test signal (a log sweep plus noise bursts) goes to USB OUT 1/2, or 3/4 for fx. Then compare unloads and restores everything and reports the residual three ways: raw (xcorr lag, host from init), aligned on the first non-silent sample, and after a host pre-roll search. The pre-roll search finds the frames the board processed between the reset and the signal, which matters for state that advances without input, such as LFOs. MATCH within 4 S16 LSB. `--self-test` checks the analysis |
+| `compare-osc -p OSC [-p OSC] [--set I.PARAM=V]` | oscillator parity for note-driven plugins. Slot *i* listens to MIDI channel *i*+1 (`D F`) and gets note 60+7*i* at vel 100, at 0.3+0.5*i* s of a DAC capture, held to 2.3 s. The host renders each plugin alone from init, with the note at block *k*. The fit searches *k* (the blocks between the board's init and the note, including load-time measurement blocks) and the onset offset, scoring q16(sum of the slots) against the capture, since the board saturates the float sum once. MATCH within 4 LSB over the held window. Debug: `AMYX_OSC_ONLY=<slot>` sends notes only for that slot; `AMYX_OSC_EXTRA_NOTE=1` adds a note on an unused channel to check the channel filter |
 
 Plugin specs: `-p name[:preset][@label]`, `-p path/to/plugin.so` (it exports `amyx_dsp_plugin`),
 `-p logue:path/to/unit.so`.
@@ -141,65 +142,148 @@ too (`host_esp/kernels_iram.c`, SysEx `D Q`). Its cycles per call at n=32 go int
 with the median ESP/host ratio, and also print the min..max range. They are estimates: the
 cache, PSRAM and IRAM placement of the plugin differ from the kernels.
 
-## Hosting Korg logue SDK v2 units (`logue_unit` adapter)
+## Hosting Korg logue SDK v2 units
 
-`logue/logue_unit.cpp` hosts NTS-1 mkII units (osc, modfx, delfx, revfx; logue SDK v2) as
-amyx_dsp plugins. The SDK (BSD-3-Clause) is **not** vendored. Point the build at a checkout:
+NTS-1 mkII units (osc, modfx, delfx, revfx; logue SDK v2) run as amyx_dsp plugins through one
+portable adapter, `tulip/amyboard/dsp/logue/logue_adapter.c`. It is plain C99, without
+allocation or I/O, and it is shared by every build:
+
+- **compiled in** (the firmware and the host's static registry). The units in
+  `tulip/amyboard/dsp/logue/logue.list` are built from source through `logue/logue.cmake`.
+  Each instance *k* becomes a normal plugin, `amyx_dsp_plugin_<unit>_<k>`.
+- **loaded at run time** (host only, for prototyping a unit): `-p logue:PATH.so` loads a
+  unit .so (`logue/logue_unit.cpp` dlopen()s a private copy and probes it).
+
+The SDK and the units are **not** vendored. `tulip/amyboard/dsp/logue/fetch.sh` fetches them
+at pinned commits into `tulip/amyboard/dsp/logue/src/` (gitignored). Licenses are in
+`tulip/amyboard/dsp/logue/NOTICE`: Korg BSD-3 for the SDK, websim, waves and pluck;
+techno-cat MIT for the delfx/revfx templates.
+
+### Adding a logue unit (both builds)
+
+1. Make the sources available. Either add a `fetch` line with a pinned commit to `fetch.sh`,
+   or (for a local test) put the unit dir under `logue/src/`. Run `fetch.sh`, and add the
+   license to `NOTICE`.
+2. Append a line to `tulip/amyboard/dsp/logue/logue.list`:
+   `<name> <unit dir relative to src/> <instances>`. For example
+   `waves logue-sdk/platform/nts-1_mkii/waves 2` gives `waves_0` and `waves_1`. The unit dir
+   is the one with `unit.cc` and `header.c`. All `*.c/*.cc/*.cpp` in it and in its `lib/` are
+   compiled, except `wasm.cc`. Units whose `config.mk` lists sources elsewhere need a
+   `lib/` layout, or an extension of `tools/logue_prepare.py`.
+3. Host: re-run cmake. `AMYX_DSP_LOGUE_STATIC` is ON automatically when `src/` exists. The
+   instances are then in the registry and in `amyx-dsp list`, and `amyx-dsp-test` runs the
+   generic checks on them (third-party mode: block-size and subnormal findings warn). It also
+   checks that `_0` and `_1` are independent and that every instance renders bit-identically
+  after a re-init. `-DAMYX_DSP_LOGUE_LIST=<file>` points the host build at another list,
+  e.g. to test N instances.
+4. ESP: run `tools/esp_lint.sh --logue`. It cross-builds logue.list with the same
+   `logue.cmake` and the firmware flags, then lints each instance (see below). The firmware
+   picks the unit up from logue.list on its next build.
+5. Run `amyx-dsp bench -p <name>_0 --calib calib/esp32s3_32x4.txt` for the ESP estimate. On
+   the board, use `amyx-dsp compare -p <name>_0` (parity; strict FP is the default on both
+   sides).
+
+### How the build works (`logue/logue.cmake`, `amyx_logue_build()`)
 
 ```
-git clone https://github.com/korginc/logue-sdk ~/src/logue-sdk
-cmake -B build -DAMYX_DSP_LOGUE_SDK=~/src/logue-sdk \
-  "-DAMYX_DSP_LOGUE_UNITS=~/src/logue-sdk/platform/nts-1_mkii/waves;/path/to/unit/user"
-build/dsp-host/amyx-dsp offline -i in.wav -o out.wav -p logue:build/dsp-host/logue_waves.so ...
+include(<repo>/tulip/amyboard/dsp/logue/logue.cmake)
+amyx_logue_build(TARGET <lib> [IRAM] [EXTRA_FLAGS <target flags>]
+                 OUT_DESCRIPTORS descs [OUT_OBJECTS objs] [LIST ...] [SRC ...])
+# then add `extern const amyx_dsp_plugin_t <d>;` / `&<d>,` for each d in descs to the registry
 ```
 
-Mapping:
+- **configure:**
+  - `tools/logue_prepare.py` stages patched copies of the runtime and the unit (see the
+    shims below).
+  - A **host probe** (`tools/logue_probe.c` plus the unit, built with the host gcc/g++,
+    unprefixed) reports what the unit needs: header, module, the sample rate it accepts,
+    the SDRAM need (it counts `sdram_alloc` during `unit_init()`) and the callbacks it
+    defines.
+  - `tools/logue_gen.py` writes one glue file per instance: `amyx_logue_unit_t`, the param
+    table and the descriptor.
+- **build (target toolchain):**
+  - The unit sources are compiled together with websim's `osc_api.cpp`/`fx_api.cpp`, which
+    hold the noise generator state, so that state is per instance too.
+  - They are partially linked (`ld -r`) into one relocatable object.
+  - `tools/logue_prefix.py` runs once per instance. It renames every symbol the object
+    defines to `lgu_<name>_<k>_…` with `objcopy --redefine-syms`. That covers globals, C++
+    statics, COMDAT inlines and vtables. It also renames the NTS-1 placement sections
+    (`.unit_header`, `.api.*`) to `.rodata.*`. `IRAM` additionally renames `.text.*`/`.literal.*`
+    to `.iram1.*` (esp-idf IRAM placement).
+  - With `--ld`, the instance's whole mutable state (`.data`/`.bss` of the unit and its runtime
+    copy) is gathered by `ld -r -T` into one section, `.data.lgu_state_<p>`, which has a
+    same-sized snapshot twin, `.bss.lgu_snap_<p>` (`SNAP_PSRAM`: `.ext_ram.bss.*`). The adapter
+    snapshots the state at the instance's first init, i.e. the state right after the boot-time
+    static constructors, and restores it at every later init. A (re)loaded instance therefore
+    starts exactly as after boot, whatever the unit's `unit_init()` forgets to reset (pluck's
+    DC blocker and delay line, waves' filters). This also makes host/board parity independent
+    of what the instance did before. `reset()` additionally reseeds the runtime noise
+    generator. The cost is the state size twice in DRAM (pluck: 2 × 16.7 KB) and the state's
+    initial image in flash. Static destructors are never registered (`atexit` and
+    `__cxa_atexit` are redirected to no-ops), so constructors run once, at boot.
+  - This is the static answer to logue's singleton globals. Each instance has its own
+    `.bss`/`.data` and code. The const runtime tables (websim LUTs and wavetables, 69 KB
+    rodata) and the adapter are compiled once.
+- Unit flags are the logue SDK's own: `-fsingle-precision-constant` (without it, pluck's
+  `2 * M_PI / x` is soft double on the ESP), `-fno-exceptions -fno-rtti -fno-use-cxa-atexit`,
+  `-include stddef.h`. On top of those, `-ffp-contract=off` for parity.
+
+### Mapping (adapter)
 
 - `unit_runtime_desc_t`: 44100 Hz (48000 if the unit refuses; see below), `frames_per_buffer`
   = n, fx 2/2 channels and osc 2/1 (interleaved). `sdram_alloc` is a bump arena inside our
-  `mem`, sized by probing `unit_init()` once at load. `runtime_context` is an osc context
-  (pitch, shape LFO).
+  `mem`, sized by the probe. `runtime_context` is an osc context (pitch, shape LFO).
 - Busses: fx read USB 3/4 and add their output to the DAC. An osc reads the ADC, and its mono
   output × a gate envelope is added to DAC L/R (the NTS-1 applies its amp EG outside the unit).
-  The extra param `route` selects the insert or ADC routing.
+  The extra last param `route` selects 1 = insert on the DAC bus or 2 = ADC in.
 - Params: int16 `min/max/init` with `frac` (`frac_mode` decimal: /10^frac, fixed: /2^frac) map
   to floats, and `unit_get_param_str_value` backs `param_str`.
-- Events: `unit_note_on/off`, `unit_gate_on/off` (if exported), `unit_all_note_off`, and
+- Events: `unit_note_on/off`, `unit_gate_on/off` (if defined), `unit_all_note_off`,
   `unit_set_tempo` (UQ16.16). Pitch bend is baked into the osc context pitch.
-- Singletons: each load `dlopen()`s a private copy of the `.so` with `RTLD_LOCAL`, so two slots
-  of one unit are independent.
+- The adapter's only mutable global is the instance whose `unit_init()` is running
+  (`sdram_alloc` has no context argument). It is set and cleared inside `init`, and
+  esp-lint whitelists it. Probe mode (`calloc`) is host-only (`-DAMYX_LOGUE_PROBE`).
 
-Porting recipe (the shims needed for the proof units):
+### Shims and patches (build-time copies; the fetched checkouts stay untouched)
 
-1. Build with the SDK's **websim** host implementations (`websim/dsp/*.c,*.cpp`: the
-   `osc_api`/`fx_api` LUTs, wavetables and noise) instead of the hardware runtime. Link them
-   first, so their static objects are constructed before the unit's.
-2. **CMSIS**: `logue/shim/arm_math.h` replaces CMSIS for `utils/cortexm.h`, with portable C
-   for the Cortex-M scalar and SIMD intrinsics (`__SSAT`, `__QADD16`, `__SMMUL`, `__SMLAD`, ...).
-   Barriers and exclusive access are no-ops.
+1. The SDK's **websim** host implementations (`websim/dsp`: the `osc_api`/`fx_api` LUTs,
+   wavetables and noise) replace the hardware runtime. `osc_api`/`fx_api` are linked before
+   the unit, so their static objects are constructed first. The wavetables' `section(".oscapi.r0")`
+   attributes are dropped: on the ESP they would be orphan writable sections, i.e. 48 KB of DRAM.
+2. **CMSIS**: `tulip/amyboard/dsp/logue/shim/arm_math.h` (MIT, written from the ARMv7E-M
+   semantics) replaces CMSIS for `utils/cortexm.h`. It has portable C for the scalar and SIMD
+   intrinsics (`__SSAT`, `__QADD16`, `__SMMUL`, `__SMLAD`, ...). Barriers are no-ops.
 3. `-include stddef.h`: SDK `utils/buffer_ops.h` uses `size_t` without including it.
 4. websim's `osc_white()` indexes its LUT out of range for r < 0.005: `(uint32_t)` of a
-   negative float saturates on ARM but not on x86. The build compiles a patched copy that
-   clamps the argument. In general, watch for float→unsigned conversions of negative values in
-   unit code.
+   negative float saturates on ARM but not on x86/Xtensa. The patch clamps the argument and
+   reseeds a zero noise state (static-init order). Don't call websim's `osc_api_init()`: it
+   zeroes the seed.
 5. SDK samples `waves` and `pluck` (at e78b16c) never call `Processor::init()` from
-   `unit_init()`, so they render silence (only `wasm.cc` calls it). The build injects the call
-   into a copy.
-6. **48 kHz:** the NTS-1 mkII runs at 48 kHz, and most units check `samplerate == 48000`
-   (`Processor::getSampleRate()` is `constexpr 48000`). The adapter retries at 48000 and marks
-   the unit `forced_48k`:
+   `unit_init()`, so they render silence (only `wasm.cc` calls it). The call is injected.
+6. **48 kHz:** the NTS-1 mkII runs at 48 kHz, and all five proof units check
+   `samplerate == 48000`. The probe falls back to 48000 and the unit is marked `forced_48k`
+   (in its description):
    - an osc is retuned through the context pitch (+1.468 semitones; measured 440.08 Hz for
      note 69);
    - fx run 8.8 % slow (delay times, LFO rates, cutoffs).
 7. logue units have no denormal protection (the Cortex-M FPU is run with flush-to-zero). On the
    ESP, which has no FTZ, check the silence tail (`check` warns).
 
-Proof units, built and checked:
+### esp-lint for logue units (`tools/esp_lint.sh --logue`)
 
-| unit | source, license | type | helper APIs and shims | notes |
-|---|---|---|---|---|
-| `waves` | logue-sdk nts-1_mkii (Korg), BSD-3 | osc | osc_api wavetables, LUTs, `osc_white`, cortexm/CMSIS (shim 2), BiQuad; shims 1, 2, 4, 5 | hard-codes 48 kHz (retuned); block-size dependent (per-block LFO interpolation) |
-| `pluck` | logue-sdk nts-1_mkii (Korg), BSD-3 | osc | osc_api, its own dsp/ (delay line, FIR, allpass); shims 1, 2, 5 | 48 kHz; worst block ~63 µs on a note burst (excitation) |
-| `delfx-simple` | techno-cat/nts-1_mkii-my-templates, MIT | delfx | `utils/buffer_ops.h`, `float_math.h`, `sdram_alloc` (2 MB); shims 1–3 | 48 kHz; subnormal tail |
-| `delfx-filter` | techno-cat/nts-1_mkii-my-templates, MIT | delfx | as above + filters, SDRAM 514 KiB | 48 kHz; subnormal tail |
-| `revfx-tmpl` | techno-cat/nts-1_mkii-my-templates, MIT | revfx | template (pass-through) | 48 kHz |
+For each instance, the lint reads the prefixed unit object, its glue and the adapter. The
+process() roots are `amyx_logue_process` and the instance's `unit_render`, which is called
+through a pointer. Mutable globals in the instance object are the unit's singleton state,
+private by construction, so they are listed as `inst-state` (DRAM per instance), not FAIL.
+The shared runtime must have none. FAIL/WARN rules are as for native plugins.
+
+Proof units, built and checked (logue.list; host bench at n=32 on this dev host; the ESP
+estimate is from calib/esp32s3_32x4.txt, which put mi_reverb within +9 % of the board):
+
+| plugin | source, license | type | ESP code / instance state | host mean | ESP est. | esp-lint | notes |
+|---|---|---|---|---|---|---|---|
+| `waves_0`, `waves_1` | logue-sdk nts-1_mkii (Korg), BSD-3 | osc | 6.8 KB / 280 B | 1.20 µs | 10 % (4–32) | WARN: `__divsf3` in process | 48 kHz (retuned); instances independent; board parity 0 LSB, also both at once |
+| `pluck_0` | logue-sdk nts-1_mkii (Korg), BSD-3 | osc | 6.8 KB / 16.3 KB (delay line in `.bss`) | 1.17 µs | 10 % (4–31) | WARN: powf/expf/cosf, `__divsf3` per block | 48 kHz; worst block ~63 µs on a note burst; draws noise every sample (needs the state restore and reseed for parity) |
+| `delfx_simple_0` | techno-cat/nts-1_mkii-my-templates, MIT | delfx | 4.6 KB / 148 B + 2 MB SDRAM (mem) | 0.28 µs | 3 % (1–7) | WARN: `__divsf3` in render | 48 kHz; subnormal tail; 2 MB PSRAM (estimate ignores PSRAM latency) |
+| `delfx_filter_0` | techno-cat/nts-1_mkii-my-templates, MIT | delfx | 4.8 KB / 204 B + 514 KiB SDRAM | 0.75 µs | 6 % (3–20) | WARN (control path only) | 48 kHz; subnormal tail |
+| `revfx_tmpl_0` | techno-cat/nts-1_mkii-my-templates, MIT | revfx | 4.0 KB / 112 B | 0.13 µs | 1 % (0–3) | WARN (control path only) | 48 kHz; template (pass-through) |

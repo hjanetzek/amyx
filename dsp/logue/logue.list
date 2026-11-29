@@ -1,0 +1,9 @@
+# Korg logue SDK v2 units compiled into the plugin registries (host harness and native firmware)
+# through the portable adapter (logue_adapter.c) and a per-instance symbol prefix.
+# <name> <unit source dir, relative to the fetch dir (fetch.sh -> src/)> <instances>
+# Each instance k = 0..instances-1 becomes the plugin amyx_dsp_plugin_<name>_<k>.
+waves         logue-sdk/platform/nts-1_mkii/waves                                 2
+pluck         logue-sdk/platform/nts-1_mkii/pluck                                 1
+delfx_simple  nts-1_mkii-my-templates/nts-1_mkii-delfx-simple/user                1
+delfx_filter  nts-1_mkii-my-templates/nts-1_mkii-delfx-filter/user                1
+revfx_tmpl    nts-1_mkii-my-templates/nts-1_mkii-revfx-tmpl/user                  1

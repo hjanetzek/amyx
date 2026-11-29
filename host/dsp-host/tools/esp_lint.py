@@ -15,8 +15,17 @@ plugin and function:
 (relocations of each -ffunction-sections section; static helpers inlined by -O2 count as
 process itself).
 
+Logue units (--logue BUILD: an esp_logue/ cross build of tulip/amyboard/dsp/logue/logue.list,
+the same logue.cmake pipeline as the firmware): per instance <unit>_<k> the prefixed unit object
++ its glue + the adapter are analyzed; process() roots are amyx_logue_process and the instance's
+unit_render (called through a pointer). Mutable globals inside the prefixed instance object are
+the unit's singleton state, private to the instance by construction: whitelisted (listed as
+"inst-state", sizes in DRAM); the adapter's init-time pointer is whitelisted too. The shared
+runtime (websim LUTs/wavetables) must have none.
+
 Usage (inside espressif/idf:v5.4.1, see esp_lint.sh):
   esp_lint.py --dsp tulip/amyboard/dsp [--plugins-list FILE] [--extra DIR...] [--out DIR] [--strict]
+  esp_lint.py --dsp tulip/amyboard/dsp --logue BUILD [--strict]
 Exit status 1 on any FAIL.
 """
 import argparse
@@ -74,10 +83,10 @@ def read_list(path):
     return names
 
 
-def analyze(objs, name):
+def analyze(objs, name, roots=()):
     """per-object: sections, symbols, relocations -> function graph and findings"""
     funcs = {}      # function -> set(referenced symbols)
-    defined = {}    # symbol -> section
+    defined = {}    # symbol -> function key (from its .text.<key> section)
     sizes = {"text": 0, "rodata": 0, "data": 0, "bss": 0}
     globals_mut = []
     desc_targets = {}
@@ -88,12 +97,21 @@ def analyze(objs, name):
             if len(parts) == 4:
                 _, size, t, sym = parts
                 if t in "dDbBsSgG" and int(size, 16) > 0:
-                    globals_mut.append((sym, "data" if t in "dDgG" else "bss", int(size, 16)))
+                    globals_mut.append((sym, "data" if t in "dDgG" else "bss", int(size, 16), o))
+        # symbol -> section (prefixed objects: symbol names no longer match their section names)
+        for line in run([tool("objdump"), "-t", o]).splitlines():
+            m = re.match(r"^[0-9a-f]+\s.{7}\s(\S+)\s+[0-9a-f]+\s+(\S+)$", line)
+            if m:
+                sm = re.match(r"^(?:\.iram1)?\.(?:text|literal)\.(.+)$", m.group(1))
+                if sm:
+                    defined.setdefault(m.group(2), sm.group(1))
         for line in run([tool("size"), "-A", o]).splitlines():
             parts = line.split()
             if len(parts) < 2 or not parts[1].isdigit():
                 continue
             sec, sz = parts[0], int(parts[1])
+            if sec.startswith(".iram1."):
+                sec = sec[6:]
             if sec.startswith(".text") or sec.startswith(".literal"):
                 sizes["text"] += sz
             elif sec.startswith(".rodata"):
@@ -113,7 +131,7 @@ def analyze(objs, name):
             if not m or not cur:
                 continue
             off, sym = int(m.group(1), 16), m.group(3)
-            fm = re.match(r"^\.(?:text|literal)\.(.+)$", cur)
+            fm = re.match(r"^(?:\.iram1)?\.(?:text|literal)\.(.+)$", cur)
             if fm:
                 funcs.setdefault(fm.group(1), set()).add(sym)
             dm = re.match(r"^\.(?:data\.rel\.ro|rodata|data)(?:\.local)?\.(amyx_dsp_plugin_\w+)$", cur)
@@ -123,16 +141,18 @@ def analyze(objs, name):
     for f, refs in funcs.items():
         res = set()
         for r in refs:
-            mm = re.match(r"^\.(?:text|literal)\.(.+)$", r)
-            res.add(mm.group(1) if mm else r)
+            mm = re.match(r"^(?:\.iram1)?\.(?:text|literal)\.(.+)$", r)
+            res.add(mm.group(1) if mm else defined.get(r, r))
         funcs[f] = res
     proc = desc_targets.get(PROC_FIELD_OFFSET)
     if proc:
         mm = re.match(r"^\.text\.(.+)$", proc)
         proc = mm.group(1) if mm else proc
+    if proc:
+        proc = defined.get(proc, proc)
     reach = set()
     if proc:
-        stack = [proc]
+        stack = [proc] + [defined.get(r, r) for r in roots]
         while stack:
             f = stack.pop()
             if f in reach:
@@ -165,8 +185,11 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[], help="extra plugin dirs (dir name = plugin name)")
     ap.add_argument("--out", default="/tmp/amyx-esp-lint")
     ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--logue", help="esp_logue cross-build dir: lint the logue.list instances")
     a = ap.parse_args()
     dsp = os.path.abspath(a.dsp)
+    if a.logue:
+        return logue_main(a)
     names = read_list(a.plugins_list or os.path.join(dsp, "plugins.list"))
     dirs = [(n, os.path.join(dsp, "plugins", n)) for n in names] + [(os.path.basename(d.rstrip("/")), d) for d in a.extra]
     os.makedirs(a.out, exist_ok=True)
@@ -214,7 +237,7 @@ def main():
                 if c == "div64" and inproc and a.strict:
                     sev = "FAIL"
                 findings.append((sev, c, f, sym, inproc))
-        for sym, sec, size in gm:
+        for sym, sec, size, _ in gm:
             findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
         if fma and "-ffp-contract=off" not in FLAGS + sys.argv:
             findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
@@ -232,6 +255,79 @@ def main():
     for name, verdict, sizes, proc in rows:
         print("  %-14s %-4s code %5d B rodata %5d B" % (name, verdict, sizes["text"], sizes["rodata"]))
     return 1 if total_fail else 0
+
+
+def report(name, findings, sizes, proc, reach, extra=""):
+    verdict = "FAIL" if any(x[0] == "FAIL" for x in findings) else "WARN" if any(x[0] == "WARN" for x in findings) else "ok"
+    print("\n%-16s %-4s  code %5d B  rodata %5d B  data %d B  bss %d B  process=%s (%d functions reachable)%s" %
+          (name, verdict, sizes["text"], sizes["rodata"], sizes["data"], sizes["bss"], proc or "?", len(reach), extra))
+    for sev, c, f, sym, inproc in findings:
+        print("  %-4s %-14s %-34s -> %-16s %s" % (sev, c, f[:34], sym, "IN process() call graph" if inproc else ""))
+    return verdict
+
+
+def code_findings(funcs, reach, strict):
+    out = []
+    for f in sorted(funcs):
+        for sym in sorted(funcs[f]):
+            c = classify(sym)
+            if not c:
+                continue
+            inproc = f in reach
+            sev = "WARN"
+            if inproc and c in ("soft-double", "alloc/io"):
+                sev = "FAIL"
+            if c == "div64" and inproc and strict:
+                sev = "FAIL"
+            if not inproc and (f.startswith("amyx_logue_") or f == "set_osc_pitch"):
+                continue   # the adapter's control/UI paths (init, events, param_str): reviewed, not per block
+            out.append((sev, c, f, sym, inproc))
+    return out
+
+
+def logue_main(a):
+    b = os.path.abspath(a.logue)
+    lb = os.path.join(b, "amyx_logue")
+    descs = open(os.path.join(b, "descriptors.txt")).read().split(";")
+    descs = [d.strip() for d in descs if d.strip()]
+    objdir = os.path.join(b, "CMakeFiles", "amyx_logue_esp.dir")
+    allobjs = [o for o in glob.glob(os.path.join(objdir, "**", "*.o*"), recursive=True) if o.endswith((".o", ".obj"))]
+    adapter = [o for o in allobjs if re.search(r"logue_adapter\.c\.o(bj)?$", o)]
+    runtime = [o for o in allobjs if os.sep + "runtime" + os.sep in o]
+    print("esp_lint --logue: %s, %d instance(s)" % (b, len(descs)))
+    rows = []
+    # shared runtime: const tables only
+    funcs, proc, reach, sizes, gm = analyze(runtime, "runtime")
+    f = [("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False) for sym, sec, size, _ in gm]
+    rows.append(("(runtime)", report("logue runtime", f, sizes, "-", set(), "  [shared: websim LUTs/wavetables]"), sizes))
+    for d in descs:
+        inst = d[len("amyx_dsp_plugin_"):]
+        unit, k = inst.rsplit("_", 1)
+        io = os.path.join(lb, unit, "%s_%s.o" % (unit, k))
+        glue = [o for o in allobjs if re.search(r"logue_%s\.c\.o(bj)?$" % inst, o)]
+        objs = [io] + glue + adapter
+        pre = "lgu_%s_%s_" % (unit, k)
+        funcs, proc, reach, sizes, gm = analyze(objs, inst, roots=[pre + "unit_render"])
+        findings = code_findings(funcs, reach, a.strict)
+        inst_state = 0
+        for sym, sec, size, o in gm:
+            if o == io:
+                inst_state += size
+                findings.append(("info", "inst-state", sym, "%s %d B" % (sec, size), False))
+            elif (o in adapter and sym == "g_init_st") or (o in glue and sym == "snap_done"):
+                findings.append(("info", "whitelisted", sym, "%s %d B (init-time only)" % (sec, size), False))
+            else:
+                findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
+        fma = sum(len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", o]))) for o in objs)
+        if fma:
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        rows.append((inst, report(inst, findings, sizes, proc, reach,
+                                  "  [instance state %d B (+ the same as snapshot)]" % inst_state), sizes))
+    print("\nsummary:")
+    for name, verdict, sizes in rows:
+        print("  %-16s %-4s code %6d B rodata %6d B data %5d B bss %6d B" %
+              (name, verdict, sizes["text"], sizes["rodata"], sizes["data"], sizes["bss"]))
+    return 1 if any(v == "FAIL" for _, v, _ in rows) else 0
 
 
 if __name__ == "__main__":

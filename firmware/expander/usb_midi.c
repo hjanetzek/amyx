@@ -507,7 +507,7 @@ static uint8_t ctrl_rid[3];
 static bool ctrl_rid_on;
 
 static void ctrl_reply(uint8_t cmd, const char *text) {
-    static uint8_t msg[8 + 3 + 1100];  // only the usb_midi task replies
+    static uint8_t msg[8 + 3 + 2100];  // only the usb_midi task replies
     uint32_t n = 0;
     memcpy(msg, ctrl_prefix, 6); n = 6;
     if (ctrl_rid_on) {
@@ -559,7 +559,7 @@ void usb_midi_reboot_to_rom_bootloader(void) {   // e.g. the native firmware's 1
 
 static void ctrl_handle(const uint8_t *p, uint32_t n) {
     // p: bytes after the 6-byte prefix, up to (excluding) F7
-    static char txt[1100];
+    static char txt[2100];
     ctrl_rid_on = false;
     if (n >= 1 && p[0] == '@') {
         if (n < 4) {

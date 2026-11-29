@@ -579,9 +579,11 @@ static int cmd_dsp(Args &a)
     auto &ctl = *s.ctl;
     if (sub == "list") {
         amyx::KeyValues sum = ctl.dsp_summary();
-        printf("  %s slots, block %s frames, budget %s cycles/block, mem %s B/slot (%s), fast_mem %s B/slot\n",
+        printf("  %s slots, block %s frames, budget %s cycles/block; arenas: mem %s B (%s, largest free %s), "
+               "fast_mem %s B (largest free %s)\n",
                sum["slots"].c_str(), sum["block"].c_str(), sum["budget"].c_str(), sum["mem"].c_str(),
-               sum["psram"] == "1" ? "PSRAM" : "internal", sum["fast"].c_str());
+               sum["psram"] == "1" ? "PSRAM" : "internal", sum["mem_free"].c_str(), sum["fast"].c_str(),
+               sum["fast_free"].c_str());
         for (auto &n : ctl.dsp_plugins()) {
             amyx::DspPluginInfo p = ctl.dsp_plugin(n);
             printf("  %-14s %-9s %-8s %-6s %s\n", p.name.c_str(), p.category.c_str(), p.version.c_str(),
@@ -624,10 +626,10 @@ static int cmd_dsp(Args &a)
         print_kv(kv);
         return 0;
     }
-    if ((sub == "bypass" || sub == "forward" || sub == "preset") && a.pos.size() == 4) {
+    if ((sub == "bypass" || sub == "forward" || sub == "preset") && (a.pos.size() == 4 || (sub == "forward" && a.pos.size() == 5))) {
         int slot = atoi(arg(2).c_str());
         if (sub == "bypass") ctl.dsp_bypass(slot, onoff(arg(3)));
-        else if (sub == "forward") ctl.dsp_forward(slot, onoff(arg(3)));
+        else if (sub == "forward") ctl.dsp_forward(slot, onoff(arg(3)), a.pos.size() == 5 ? atoi(arg(4).c_str()) : 0);
         else ctl.dsp_preset(slot, atoi(arg(3).c_str()));
         print_dsp_status(ctl.dsp_status());
         return 0;
@@ -663,7 +665,7 @@ static int cmd_dsp(Args &a)
         return 0;
     }
     fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] |\n"
-                    "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass|forward <slot> on|off |\n"
+                    "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
                     "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain_db[,lo=,hi=,curve=]\" |\n"
                     "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] | stats-reset\n");
     return 1;

@@ -9,7 +9,7 @@
 #include "amyx_port.h"
 #include "amyx_dsp.h"
 
-#define DSP_SLOTS        4
+#define DSP_SLOTS        8
 #define DSP_MAX_PARAMS   32
 #define DSP_MAPS         32
 #define DSP_QN           64          // per-slot event queue entries (power of 2)
@@ -40,6 +40,7 @@ typedef struct {
     uint8_t core;             // 1 = inline (audio task), 0 = core-0 worker
     uint8_t par;              // inline: parallel
     uint8_t fwd;              // cable-0 notes/bend/clock/raw MIDI -> this slot
+    uint8_t fwd_ch;           // forward only this MIDI channel (1..16), 0 = all
     volatile uint8_t bypass;  // requested by control
     volatile uint8_t autob;   // auto-bypassed (overruns / misses)
     float fade;               // executing thread: 0..1 wet gain

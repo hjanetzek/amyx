@@ -70,6 +70,7 @@ static void usage()
         "           [--play in.wav] [--frames N] [--periods N] [--rt PRIO] [--seconds N]\n"
         "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
         "  compare  -p P... [--self-test] [--seconds S]    host vs board output (parity test)\n"
+        "  compare-osc -p OSC [-p OSC]  [--set I.PARAM=V]  osc parity: notes on ch I+1, k/onset fit\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
         "options:\n"
@@ -1098,6 +1099,223 @@ static int cmd_compare(const Opts &o)
     return match ? 0 : 4;
 }
 
+// ------------------------------------------------------------------------------- compare-osc
+// Oscillator parity (logue osc units): slot i gets MIDI channel i+1 (D F), note 60+7i vel 100 at
+// 0.3+0.5i s of the capture, all held to 2.3 s. The board captures the DAC (cap=dac); the host
+// renders each plugin alone from init with the note at block k, and the fit searches k (blocks
+// from the board's init to the note, which also absorbs load-time cost measurement blocks) and
+// the onset offset. Slots are fitted in order on the residual; the final check is
+// q16(sum of the host renders) vs the capture over the held window.
+struct OscInst {
+    const amyx_dsp_plugin_t *p;
+    std::vector<std::pair<uint32_t, float>> sets;
+};
+static std::vector<float> osc_render(const OscInst &x, int note, size_t k, size_t frames)
+{
+    amyx_dsp_mem_req_t r = x.p->mem_req(44100.0f, 32);
+    void *mem = aligned_zalloc(r.mem + 16), *fm = aligned_zalloc(r.fast_mem + 16);
+    std::vector<float> out;
+    if (x.p->init(mem, fm, 44100.0f, 32) == 0) {
+        for (auto &s : x.sets)
+            x.p->set_param(mem, s.first, s.second);
+        static float zin[AMYX_DSP_NUM_IN][32];
+        float ob[AMYX_DSP_NUM_OUT][32];
+        amyx_dsp_io_t io;
+        memset(&io, 0, sizeof io);
+        for (int b = 0; b < AMYX_DSP_NUM_IN; b++) io.in[b] = zin[b];
+        for (int b = 0; b < AMYX_DSP_NUM_OUT; b++) io.out[b] = ob[b];
+        io.n = 32;
+        size_t nb = k + (frames + 31) / 32;
+        for (size_t b = 0; b < nb; b++) {
+            if (b == k)
+                x.p->note_on(mem, (uint8_t)note, 100.0f / 127.0f);
+            memset(ob, 0, sizeof ob);
+            io.cv_out[0] = io.cv_out[1] = NAN;
+            io.frame = b * 32;
+            x.p->process(mem, &io);
+            if (b >= k)
+                out.insert(out.end(), ob[0], ob[0] + 32);
+        }
+        out.resize(frames);
+    }
+    aligned_free(mem);
+    aligned_free(fm);
+    return out;
+}
+
+static int cmd_compare_osc(const Opts &o)
+{
+    std::vector<OscInst> insts;
+    std::vector<std::string> inits(o.plugins.size());
+    for (size_t i = 0; i < o.plugins.size(); i++) {
+        const amyx_dsp_plugin_t *p = find_plugin(o.plugins[i]);
+        if (!p || !p->note_on) {
+            fprintf(stderr, "compare-osc: %s: not a note plugin\n", o.plugins[i].c_str());
+            return 1;
+        }
+        OscInst x{p, {}};
+        for (auto &st : o.sets) {   // "<slot>.<param>=<v>"
+            size_t dot = st.second.find('.'), eq = st.second.find('=');
+            if (dot == std::string::npos || eq == std::string::npos || (size_t)atoi(st.second.c_str()) != i)
+                continue;
+            std::string pn = st.second.substr(dot + 1, eq - dot - 1);
+            float v = (float)atof(st.second.c_str() + eq + 1);
+            for (uint32_t k = 0; k < p->num_params; k++)
+                if (pn == p->params[k].name)
+                    x.sets.push_back({k, v});
+            inits[i] += (inits[i].empty() ? "" : " ") + pn + "=" + st.second.substr(eq + 1);
+        }
+        insts.push_back(x);
+    }
+    // ---- board
+    auto board = amyx::find_board("");
+    if (!board) {
+        fprintf(stderr, "compare-osc: no AMYboard\n");
+        return 2;
+    }
+    amyx::MidiPort synth;
+    synth.open(*board, amyx::Role::Synth);
+    amyx::Control ctl(synth);
+    ctl.timeout = std::chrono::milliseconds(3000);
+    amyx::AudioSettings saved = ctl.audio();
+    std::vector<float> cap;
+    std::vector<double> t_load(insts.size()), t_note(insts.size());
+    std::vector<int> loaded;
+    bool ok = true;
+    const size_t total = (size_t)(3.0 * 44100);
+    try {
+        ctl.audio_set("mix=usb_only;ch34=off");
+        ctl.dsp_options("cap=dac");
+        std::mutex m;
+        std::atomic<size_t> pos{0};
+        amyx::AudioOptions ao;
+        ao.out_channels = 2;
+        amyx::Audio au;
+        au.open(*board, ao, [&](int16_t *out, unsigned n, unsigned ch) { memset(out, 0, sizeof(int16_t) * n * ch); },
+                [&](const int16_t *in, unsigned n, unsigned) {
+                    std::lock_guard<std::mutex> l(m);
+                    for (unsigned i = 0; i < n; i++)
+                        cap.push_back((float)in[2 * i] / 32768.0f);
+                    pos = cap.size();
+                });
+        au.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        {
+            std::lock_guard<std::mutex> l(m);
+            cap.clear();
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        auto now = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        for (size_t i = 0; i < insts.size(); i++) {
+            std::string r = ctl.dsp_load((int)i, insts[i].p->name, 1, false, true, inits[i]);
+            t_load[i] = now();
+            loaded.push_back((int)i);
+            ctl.dsp_forward((int)i, true, (int)i + 1);
+            printf("board slot %zu: %s (ch %zu)\n", i, r.c_str(), i + 1);
+        }
+        size_t base = pos;
+        // AMYX_OSC_EXTRA_NOTE=1: one more note on the next channel, which no slot listens to
+        // (checks the channel filter of D F)
+        size_t nn = insts.size() + (getenv("AMYX_OSC_EXTRA_NOTE") ? 1 : 0);
+        for (size_t i = 0; i < nn; i++) {
+            while (pos < base + (size_t)((0.3 + 0.5 * (double)i) * 44100))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const char *only = getenv("AMYX_OSC_ONLY");   // debug: notes only for this slot
+            if (!only || atoi(only) == (int)i)
+                synth.note_on((int)i + 1, 60 + 7 * (int)i, 100);
+            if (i < insts.size())
+                t_note[i] = now();
+        }
+        while (pos < base + (size_t)(2.3 * 44100))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (size_t i = 0; i < nn; i++)
+            synth.note_off((int)i + 1, 60 + 7 * (int)i);
+        while (pos < base + total)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        amyx::DspStatus st = ctl.dsp_status();
+        for (auto &s : st.slots)
+            if (s.loaded)
+                printf("board slot %d %s: mean %.1f%% max %.1f%% of the block, overruns %lu\n", s.index, s.plugin.c_str(),
+                       s.mean, s.max, s.overruns);
+        au.close();
+    } catch (const std::exception &e) {
+        fprintf(stderr, "compare-osc: %s\n", e.what());
+        ok = false;
+    }
+    for (int s : loaded)
+        try { ctl.dsp_forward(s, false, 0); ctl.dsp_unload(s); } catch (...) {}
+    try { ctl.dsp_options("cap=src"); } catch (...) {}
+    try { ctl.audio_set("mix=" + saved.mix + ";ch34=" + saved.ch34 + ";source=" + saved.source); } catch (...) {}
+    if (!ok)
+        return 2;
+    printf("captured %zu frames\n", cap.size());
+    // ---- fit
+    std::vector<float> resid = cap, model(cap.size(), 0.0f);
+    long prev = 0;
+    bool all = true;
+    long hold_end = (long)cap.size();
+    for (size_t i = 0; i < insts.size(); i++) {
+        if (getenv("AMYX_OSC_ONLY") && atoi(getenv("AMYX_OSC_ONLY")) != (int)i)
+            continue;
+        long on = -1;
+        for (size_t j = (size_t)prev; j < resid.size(); j++)
+            if (fabsf(resid[j]) > 1.5f / 32768.0f) { on = (long)j; break; }
+        if (on < 0) {
+            printf("slot %zu: no onset found in the capture\n", i);
+            all = false;
+            continue;
+        }
+        double dt = t_note[i] - t_load[i];
+        size_t kest = (size_t)(dt * 44100.0 / 32.0);
+        size_t kmax = kest + 1500;
+        const size_t W = 1024;
+        double bestE = 1e30;
+        size_t bk = 0;
+        long bd = 0;
+        for (size_t k = 0; k <= kmax; k++) {
+            std::vector<float> h = osc_render(insts[i], 60 + 7 * (int)i, k, W);
+            for (long d = -48; d <= 16; d++) {
+                double e = 0;
+                for (size_t j = 0; j < W && e < bestE; j++) {
+                    long c = on + d + (long)j;
+                    if (c < 0 || c >= (long)resid.size()) { e = 1e30; break; }
+                    // the board sums the slots in float and saturates once (S16): fit on q16(model + h)
+                    e = std::max(e, (double)fabsf(q16(model[(size_t)c] + h[j]) - cap[(size_t)c]));
+                }
+                if (e < bestE) { bestE = e; bk = k; bd = d; }
+            }
+        }
+        long start = on + bd;
+        std::vector<float> h = osc_render(insts[i], 60 + 7 * (int)i, bk, (size_t)(hold_end - start));
+        for (size_t j = 0; j < h.size(); j++) {
+            model[(size_t)start + j] += h[j];
+            resid[(size_t)start + j] -= q16(h[j]);
+        }
+        printf("slot %zu %s: onset %ld, fitted k=%zu blocks after init (load->note %.3f s = ~%zu blocks), first %zu frames max %.1f LSB\n",
+               i, insts[i].p->name, start, bk, dt, kest, W, bestE * 32768.0);
+        prev = start + 64;
+    }
+    // final: q16(model) vs capture from the first onset to 2.25 s (before the note-offs)
+    long first = -1;
+    for (size_t j = 0; j < model.size(); j++)
+        if (model[j] != 0.0f) { first = (long)j; break; }
+    long end = std::min<long>((long)cap.size(), (long)(2.25 * 44100));
+    double maxd = 0, sse = 0, ssig = 0;
+    long nd = 0, firstbad = -1;
+    for (long j = std::max(0L, first); j < end; j++) {
+        double e = fabs(q16(model[(size_t)j]) - cap[(size_t)j]);
+        if (e > 1.5 / 32768.0) { nd++; if (firstbad < 0) firstbad = j; }
+        maxd = std::max(maxd, e);
+        sse += e * e;
+        ssig += (double)cap[(size_t)j] * cap[(size_t)j];
+    }
+    printf("held window %ld..%ld: max |diff| %.1f LSB, samples > 1 LSB: %ld (first at %ld), signal/diff %.1f dB\n", first, end,
+           maxd * 32768.0, nd, firstbad, 10 * log10(ssig / (sse + 1e-30)));
+    bool match = all && maxd <= 4.0 / 32768.0;
+    printf("-> %s\n", match ? "MATCH" : "DIFFER");
+    return match ? 0 : 4;
+}
+
 // ------------------------------------------------------------------------------- check
 
 static int cmd_check(const Opts &o)
@@ -1163,6 +1381,7 @@ int main(int argc, char **argv)
         if (cmd == "realtime" || cmd == "rt") return cmd_realtime(o);
         if (cmd == "bench") return cmd_bench(o);
         if (cmd == "compare") return cmd_compare(o);
+        if (cmd == "compare-osc") return cmd_compare_osc(o);
         if (cmd == "check") return cmd_check(o);
     } catch (const std::exception &e) {
         fprintf(stderr, "error: %s\n", e.what());

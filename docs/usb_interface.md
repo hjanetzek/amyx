@@ -275,11 +275,13 @@ On the test board, the automatic fit gave gains of 1.006 / 1.008 and offsets of 
 
 ## 5b. DSP slots (native firmware)
 
-The native firmware hosts up to **4 DSP plugins** ("slots") written against the plain-C API
+The native firmware hosts up to **8 DSP plugins** ("slots") written against the plain-C API
 `tulip/amyboard/dsp/amyx_dsp.h` (API 2), the same source the Linux host harness
 (`tools/amyboard-usbif/dsp-host`) runs. Plugins are built in from
 `tulip/amyboard/dsp/plugins.list` (one directory per line, `dir == <name>` of
-`amyx_dsp_plugin_<name>`), plus the built-in test plugin `burn`. Control is SysEx `D`
+`amyx_dsp_plugin_<name>`), the Korg logue SDK v2 units of `tulip/amyboard/dsp/logue/logue.list`
+(compiled per instance with prefixed symbols, as `<unit>_<k>`; only if `logue/fetch.sh` has been
+run; each instance can be in one slot at a time), plus the built-in test plugin `burn`. Control is SysEx `D`
 (`amyx-test dsp ...`, `amyx::Control::dsp_*`).
 
 **Signal flow, per block** (32 frames at 32 × 4, 0.73 ms):
@@ -313,8 +315,10 @@ The native firmware hosts up to **4 DSP plugins** ("slots") written against the 
 - Per-slot cycles (mean/max in % of the budget), overruns and misses are in `D S` and in the
   `S` reply (`dsp=`, `dsp_total=`, `dsp_worker=`, `dsp_miss=`, `dsp_over=`), next to
   `i2s_late` and `i2s_period_max`.
-- Memory: each slot gets 1 MB of PSRAM (`mem`) and 16 KB of internal SRAM (`fast_mem`),
-  zeroed on every (re)load. The slot host's real-time code and all plugins run from IRAM.
+- Memory: a 6 MB PSRAM arena (`mem`) and a 64 KB internal-SRAM arena (`fast_mem`). Each loaded
+  slot gets one block of each, sized by its plugin's `mem_req()` (first fit, freed on unload,
+  zeroed on every (re)load); a load is refused when no free block is big enough (`D L` shows
+  the largest free block). The slot host's real-time code and all plugins run from IRAM.
 - Bypass, load, unload and auto-bypass crossfade over 5.8 ms. Loading/unloading while
   streaming is glitch-free (measured: 0 discontinuities for gain, EQ and reverb load/unload
   cycles on a 1 kHz tone).
@@ -325,7 +329,7 @@ The native firmware hosts up to **4 DSP plugins** ("slots") written against the 
   cable-0 CC (7-bit), NRPN (14-bit: CC 99/98, then 6/38), pitch bend, or CV in 1/2 (−5 … +5 V,
   sampled per block) → a parameter between `lo` and `hi` (default: the parameter's range,
   log curve for `LOG` parameters).
-- `D F <slot> 1` forwards cable 0 to the slot, parsed into the API's events: note on
+- `D F <slot> 1 [ch]` forwards cable 0 (only MIDI channel `ch`, if given) to the slot, parsed into the API's events: note on
   (velocity 0 → note off), note off, all notes off (CC 120/123), pitch bend (in semitones, after
   the `bend=` range, default ±2), tempo (from MIDI clock F8 or `D O tempo=`), and the rest as
   raw `midi()` (unmapped CC, aftertouch, program change; not SysEx). Mapped CCs are not

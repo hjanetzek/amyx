@@ -1,0 +1,23 @@
+Third-party code used by the logue unit support (tulip/amyboard/dsp/logue)
+==========================================================================
+
+None of it is vendored in this repository: fetch.sh fetches it at pinned commits into src/
+(gitignored), and the build compiles it from there (patched copies go to the build directory).
+Builds that include logue units must carry these notices.
+
+Korg logue SDK -- https://github.com/korginc/logue-sdk @ e78b16c6068b1c30fc072f2aebb8da5eef6c005c
+  BSD 3-Clause License, Copyright (c) 2018-2023, KORG INC. All rights reserved.
+  Used: platform/nts-1_mkii/common (unit/runtime headers, utils, dsp), websim/dsp (the
+  osc_api/fx_api runtime: LUTs, wavetables, noise; the files carry no own header and fall under
+  the repository's LICENSE), and the units platform/nts-1_mkii/waves and pluck.
+  Redistribution in binary form must reproduce the copyright notice, the conditions and the
+  disclaimer (src/logue-sdk/LICENSE) in the documentation and/or other materials.
+  "KORG", "logue", "NTS-1" are trademarks of KORG INC.; no endorsement implied.
+
+techno-cat/nts-1_mkii-my-templates -- https://github.com/techno-cat/nts-1_mkii-my-templates
+  @ fed8f712dc59be956b6cbe59be24cdb4aa32cf6a
+  MIT License, Copyright (c) 2024 Tomoaki Itoh.
+  Used: nts-1_mkii-delfx-simple, nts-1_mkii-delfx-filter, nts-1_mkii-revfx-tmpl.
+
+Our own files here (logue_adapter.[ch], logue.cmake, tools/*, shim/arm_math.h) are MIT.
+shim/arm_math.h is written from the ARMv7E-M intrinsic semantics (no CMSIS code).

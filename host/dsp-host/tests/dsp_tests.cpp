@@ -125,6 +125,128 @@ static void test_plugin(const amyx_dsp_plugin_t *p, bool third_party)
     }
 }
 
+// ---- compiled-in logue units: instances <unit>_0, <unit>_1 (per-instance symbol prefix) must be
+//      independent. Runs first, before any other use of the instances (units keep state across
+//      unit_init(), e.g. the runtime's noise generator): A = _0 alone, B = _1 alone (first use
+//      of each: equal only if _1 doesn't see _0's state), then C0/C1 = both interleaved block by
+//      block with the same input (equal only if neither disturbs the other).
+struct Inst {
+    const amyx_dsp_plugin_t *p;
+    std::vector<float> mem, fmem;
+};
+static bool inst_init(Inst &x, const amyx_dsp_plugin_t *p)
+{
+    x.p = p;
+    amyx_dsp_mem_req_t r = p->mem_req(44100.0f, 32);
+    x.mem.assign(r.mem / sizeof(float) + 16, 0.0f);
+    x.fmem.assign(r.fast_mem / sizeof(float) + 16, 0.0f);
+    return p->init(x.mem.data(), x.fmem.data(), 44100.0f, 32) == 0;
+}
+static void inst_block(Inst &x, uint64_t frame, float seed, std::vector<float> &l, std::vector<float> &r)
+{
+    static float in[AMYX_DSP_NUM_IN][32];
+    for (int b = 0; b < AMYX_DSP_NUM_IN; b++)
+        for (int i = 0; i < 32; i++)
+            in[b][i] = seed * sig_music((size_t)(frame + (uint64_t)i), b);
+    float out[AMYX_DSP_NUM_OUT][32] = {};
+    amyx_dsp_io_t io;
+    memset(&io, 0, sizeof io);
+    for (int b = 0; b < AMYX_DSP_NUM_IN; b++)
+        io.in[b] = in[b];
+    for (int b = 0; b < AMYX_DSP_NUM_OUT; b++)
+        io.out[b] = out[b];
+    io.cv_out[0] = io.cv_out[1] = NAN;
+    io.n = 32;
+    io.frame = frame;
+    x.p->process(x.mem.data(), &io);
+    l.insert(l.end(), out[0], out[0] + 32);
+    r.insert(r.end(), out[1], out[1] + 32);
+}
+static void test_instances(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *a : list) {
+        std::string n = a->name;
+        if (!a->license || strncmp(a->license, "see logue/", 10) || n.size() < 3 || n.substr(n.size() - 2) != "_0")
+            continue;
+        std::string base = n.substr(0, n.size() - 2);
+        const amyx_dsp_plugin_t *b = nullptr;
+        for (auto *q : list)
+            if (base + "_1" == q->name)
+                b = q;
+        if (!b)
+            continue;
+        const int blocks = 44100 / 32;   // 1 s
+        auto drive = [&](Inst &x, int blk) {
+            if (x.p->note_on && blk == 0)
+                x.p->note_on(x.mem.data(), 60, 1.0f);
+            if (x.p->note_off && blk == blocks / 2)
+                x.p->note_off(x.mem.data(), 60);
+            if (blk == 100 && x.p->num_params > 1)
+                x.p->set_param(x.mem.data(), 0, x.p->params[0].max);
+        };
+        Inst x0, x1;
+        std::vector<float> al, ar, bl, br, c0l, c0r, c1l, c1r;
+        bool ok = inst_init(x0, a) && inst_init(x1, b);
+        for (int k = 0; ok && k < blocks; k++) {
+            drive(x0, k);
+            inst_block(x0, (uint64_t)k * 32, 1.0f, al, ar);
+        }
+        for (int k = 0; ok && k < blocks; k++) {
+            drive(x1, k);
+            inst_block(x1, (uint64_t)k * 32, 1.0f, bl, br);
+        }
+        ok = ok && inst_init(x0, a) && inst_init(x1, b);
+        for (int k = 0; ok && k < blocks; k++) {
+            drive(x0, k);
+            inst_block(x0, (uint64_t)k * 32, 1.0f, c0l, c0r);
+            drive(x1, k);
+            inst_block(x1, (uint64_t)k * 32, 1.0f, c1l, c1r);
+        }
+        double dab = 0, dc = 0, e = 0;
+        for (size_t i = 0; ok && i < al.size(); i++) {
+            dab = std::max(dab, (double)std::max(std::fabs(al[i] - bl[i]), std::fabs(ar[i] - br[i])));
+            dc = std::max(dc, (double)std::max(std::fabs(c0l[i] - c1l[i]), std::fabs(c0r[i] - c1r[i])));
+            e += (double)al[i] * al[i];
+        }
+        check(ok && dab == 0.0 && dc == 0.0 && e > 0, base.c_str(), "instances _0/_1 independent",
+              "init " + std::string(ok ? "ok" : "FAILED") + ", first use _0 vs _1: max diff " + std::to_string(dab) +
+                  ", interleaved _0 vs _1: max diff " + std::to_string(dc) + ", energy " + std::to_string(e));
+    }
+}
+
+// compiled-in logue units: init + note + 1 s must render the same after any history (the
+// runtime noise generator is reseeded per instance at init). Run 1 = first use, then 1 s of
+// other activity, then run 2 from a fresh init: bit-identical.
+static void test_reinit(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *a : list) {
+        // compiled-in only: a run-time loaded logue:x.so keeps its state across re-inits (no
+        // state snapshot there; every load is a fresh copy instead)
+        if (!a->license || strncmp(a->license, "see logue/", 10) || !strncmp(a->name, "logue_", 6))
+            continue;
+        const int blocks = 44100 / 32;
+        auto runit = [&](std::vector<float> &l, std::vector<float> &r, int note) {
+            Inst x;
+            bool ok = inst_init(x, a);
+            for (int k = 0; ok && k < blocks; k++) {
+                if (x.p->note_on && k == 3)
+                    x.p->note_on(x.mem.data(), (uint8_t)note, 0.8f);
+                inst_block(x, (uint64_t)k * 32, 1.0f, l, r);
+            }
+            return ok;
+        };
+        std::vector<float> l1, r1, l2, r2, lx, rx;
+        bool ok = runit(l1, r1, 60) && runit(lx, rx, 72) && runit(l2, r2, 60);
+        double d = 0, e = 0;
+        for (size_t i = 0; ok && i < l1.size(); i++) {
+            d = std::max(d, (double)std::max(std::fabs(l1[i] - l2[i]), std::fabs(r1[i] - r2[i])));
+            e += (double)l1[i] * l1[i];
+        }
+        check(ok && d == 0.0 && e > 0, a->name, "reproducible after re-init (runtime noise reseeded)",
+              "max diff " + std::to_string(d) + ", energy " + std::to_string(e));
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<const amyx_dsp_plugin_t *> list;
@@ -149,8 +271,10 @@ int main(int argc, char **argv)
     } else {
         list = registry();
     }
-    for (auto *p : list)
-        test_plugin(p, third);
+    test_instances(list);
+    test_reinit(list);
+    for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
+        test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);
     return g_rep.fail ? 1 : 0;
 }

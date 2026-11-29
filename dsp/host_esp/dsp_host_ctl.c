@@ -68,30 +68,81 @@ const amyx_dsp_plugin_t *dsp_find_plugin(const char *name) {
 }
 
 //--------------------------------------------------------------------+
-// Arenas: one PSRAM (mem) and one internal (fast_mem) region per slot
+// Arenas: one PSRAM arena (mem) and one internal-SRAM arena (fast_mem).
+// Each loaded slot owns one block of each, sized by its plugin's mem_req()
+// (16-byte aligned, at least 16 bytes), placed first-fit in the gaps left by
+// the other slots and freed on unload. A load is refused when no gap is big
+// enough (budget exhausted). Blocks are zeroed on every (re)load.
 //--------------------------------------------------------------------+
-#define MEM_TOTAL   (4u * 1024 * 1024)   // PSRAM
+#define MEM_TOTAL   (6u * 1024 * 1024)   // PSRAM (8 MB chip; 2 MB left for the rest)
 #define FAST_TOTAL  (64u * 1024)         // internal SRAM
 static uint8_t *arena_mem, *arena_fast;
-static size_t region_mem, region_fast;
+static size_t mem_total, fast_total;
 static bool mem_in_psram;
+static size_t slot_mem_off[DSP_SLOTS], slot_mem_len[DSP_SLOTS];
+static size_t slot_fast_off[DSP_SLOTS], slot_fast_len[DSP_SLOTS];
 
 void amyx_dsp_host_init(void) {
-    arena_mem = heap_caps_aligned_alloc(16, MEM_TOTAL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    mem_total = MEM_TOTAL;
+    arena_mem = heap_caps_aligned_alloc(16, mem_total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     mem_in_psram = arena_mem != NULL;
-    size_t mem_total = MEM_TOTAL;
     if (!arena_mem) {   // no PSRAM: a small internal arena instead
         mem_total = 128 * 1024;
         arena_mem = heap_caps_aligned_alloc(16, mem_total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
-    arena_fast = heap_caps_aligned_alloc(16, FAST_TOTAL, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    region_mem = arena_mem ? (mem_total / DSP_SLOTS) & ~(size_t)15 : 0;
-    region_fast = arena_fast ? (FAST_TOTAL / DSP_SLOTS) & ~(size_t)15 : 0;
-    ESP_LOGI(TAG, "slots %d, mem %u KB/slot (%s), fast_mem %u KB/slot, block %d = %lu cycles, %u plugins",
-             DSP_SLOTS, (unsigned)(region_mem / 1024), mem_in_psram ? "PSRAM" : "internal",
-             (unsigned)(region_fast / 1024), DSP_B, (unsigned long)DSP_BLOCK_CYCLES,
+    if (!arena_mem) mem_total = 0;
+    fast_total = FAST_TOTAL;
+    arena_fast = heap_caps_aligned_alloc(16, fast_total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!arena_fast) fast_total = 0;
+    ESP_LOGI(TAG, "slots %d, mem arena %u KB (%s), fast_mem arena %u KB, block %d = %lu cycles, %u plugins",
+             DSP_SLOTS, (unsigned)(mem_total / 1024), mem_in_psram ? "PSRAM" : "internal",
+             (unsigned)(fast_total / 1024), DSP_B, (unsigned long)DSP_BLOCK_CYCLES,
              (unsigned)(amyx_dsp_registry_n + N_BUILTINS));
     dsp_rt_init();
+}
+
+// First fit of len bytes in [0, total), avoiding the blocks of the other slots.
+// Returns the offset, or (size_t)-1.
+static size_t arena_fit(const size_t *off, const size_t *len, int except, size_t total, size_t want) {
+    size_t at = 0;
+    for (;;) {
+        bool moved = false;
+        for (int j = 0; j < DSP_SLOTS; j++) {
+            if (j == except || !len[j]) continue;
+            if (at < off[j] + len[j] && off[j] < at + want) {   // overlap: skip past it
+                at = (off[j] + len[j] + 15) & ~(size_t)15;
+                moved = true;
+            }
+        }
+        if (!moved) break;
+    }
+    return at + want <= total ? at : (size_t)-1;
+}
+
+static size_t arena_free_largest(const size_t *off, const size_t *len, size_t total) {
+    // largest gap: try the starts of all gaps
+    size_t best = 0, starts[DSP_SLOTS + 1];
+    int n = 0;
+    starts[n++] = 0;
+    for (int j = 0; j < DSP_SLOTS; j++)
+        if (len[j]) starts[n++] = (off[j] + len[j] + 15) & ~(size_t)15;
+    for (int k = 0; k < n; k++) {
+        size_t a = starts[k], end = total;
+        bool inside = false;
+        for (int j = 0; j < DSP_SLOTS; j++) {
+            if (!len[j]) continue;
+            if (a >= off[j] && a < off[j] + len[j]) inside = true;
+            if (off[j] >= a && off[j] < end) end = off[j];
+        }
+        if (!inside && end > a && end - a > best) best = end - a;
+    }
+    return best;
+}
+
+static size_t arena_used(const size_t *len) {
+    size_t u = 0;
+    for (int j = 0; j < DSP_SLOTS; j++) u += len[j];
+    return u;
 }
 
 //--------------------------------------------------------------------+
@@ -112,6 +163,7 @@ static void unload(int i) {
     }
     s->state = SL_EMPTY;
     s->pl = NULL;
+    slot_mem_len[i] = slot_fast_len[i] = 0;   // free its arena blocks
 }
 
 // Initial parameter values from the 'A' command ("<param>=<value>" tokens),
@@ -141,8 +193,9 @@ static void apply_load_opts(dsp_slot_t *s) {
 
 static int instance_init(dsp_slot_t *s) {
     const amyx_dsp_plugin_t *p = s->pl;
-    memset(s->mem, 0, region_mem);
-    if (region_fast) memset(s->fast, 0, region_fast);
+    int i = (int)(s - dsp_slot);
+    memset(s->mem, 0, slot_mem_len[i]);
+    if (s->fast && slot_fast_len[i]) memset(s->fast, 0, slot_fast_len[i]);
     if (p->init(s->mem, s->fast, DSP_SR, DSP_B) != 0) return -1;
     for (uint32_t k = 0; k < p->num_params; k++) {
         if (p->set_param) p->set_param(s->mem, k, p->params[k].def);
@@ -195,20 +248,43 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     }
     if (!arena_mem) { snprintf(out, outlen, "error: no arena"); return -1; }
     amyx_dsp_mem_req_t req = p->mem_req ? p->mem_req(DSP_SR, DSP_B) : (amyx_dsp_mem_req_t){ 0, 0 };
-    if (req.mem > region_mem || req.fast_mem > region_fast) {
-        snprintf(out, outlen, "error: '%s' needs mem %u / fast %u bytes, a slot has %u / %u", name,
-                 (unsigned)req.mem, (unsigned)req.fast_mem, (unsigned)region_mem, (unsigned)region_fast);
-        return -1;
+    // logue units are global singletons: each compiled instance (amyx_dsp_plugin_<unit>_<k>,
+    // prefixed globals) may be in one slot only. amyx_dsp plugins keep all state in mem.
+    if (p->description && !strncmp(p->description, "logue unit", 10)) {
+        for (int j = 0; j < DSP_SLOTS; j++) {
+            if (j != i && dsp_slot[j].state != SL_EMPTY && dsp_slot[j].pl == p) {
+                snprintf(out, outlen, "error: '%s' is a single-instance logue unit, already in slot %d (use another instance)",
+                         name, j);
+                return -1;
+            }
+        }
     }
     unload(i);
+    size_t want_mem = (req.mem + 15) & ~(size_t)15, want_fast = (req.fast_mem + 15) & ~(size_t)15;
+    if (!want_mem) want_mem = 16;
+    size_t mo = arena_fit(slot_mem_off, slot_mem_len, i, mem_total, want_mem);
+    size_t fo = want_fast ? arena_fit(slot_fast_off, slot_fast_len, i, fast_total, want_fast) : 0;
+    if (mo == (size_t)-1 || fo == (size_t)-1) {
+        snprintf(out, outlen, "error: '%s' needs mem %u / fast_mem %u bytes; largest free %u / %u (arenas %u / %u)",
+                 name, (unsigned)req.mem, (unsigned)req.fast_mem,
+                 (unsigned)arena_free_largest(slot_mem_off, slot_mem_len, mem_total),
+                 (unsigned)arena_free_largest(slot_fast_off, slot_fast_len, fast_total),
+                 (unsigned)mem_total, (unsigned)fast_total);
+        return -1;
+    }
+    slot_mem_off[i] = mo;
+    slot_mem_len[i] = want_mem;
+    slot_fast_off[i] = fo;
+    slot_fast_len[i] = want_fast;
     dsp_slot_t *s = &dsp_slot[i];
     s->state = SL_LOADING;
     s->pl = p;
-    s->mem = arena_mem + (size_t)i * region_mem;
-    s->fast = arena_fast ? arena_fast + (size_t)i * region_fast : NULL;
+    s->mem = arena_mem + mo;
+    s->fast = want_fast ? arena_fast + fo : NULL;
     s->core = core ? 1 : 0;
     s->par = par && core;
     s->fwd = fwd;
+    s->fwd_ch = 0;
     s->bypass = s->autob = 0;
     s->qh = s->qt = s->qdrop = 0;
     s->last = s->max = s->overs = s->consec = s->misses = s->autocount = 0;
@@ -216,6 +292,8 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     s->fade = 0;
     if (instance_init(s) != 0) {
         s->state = SL_EMPTY;
+        s->pl = NULL;
+        slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: '%s' init failed", name);
         return -1;
     }
@@ -225,6 +303,7 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     if (sum > limit) {
         s->state = SL_EMPTY;
         s->pl = NULL;
+        slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: over budget: %s needs %.1f %%, core %d would be at %.1f %% (limit %d %%)",
                  name, (double)pct(s->est), s->core ? 1 : 0, (double)pct(sum),
                  s->core ? DSP_INLINE_PCT : DSP_WORKER_PCT);
@@ -232,6 +311,8 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     }
     if (instance_init(s) != 0) {   // fresh state after the measurement
         s->state = SL_EMPTY;
+        s->pl = NULL;
+        slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: '%s' init failed", name);
         return -1;
     }
@@ -297,11 +378,13 @@ static bool apply_maps(uint8_t src, uint8_t ch, uint16_t num, float x) {
     return hit;
 }
 
+static uint8_t fwd_cur_ch;   // channel of the event being forwarded (0 = system message)
+
 static bool fwd_ev(dsp_ev_t *e) {
     bool any = false;
     for (int i = 0; i < DSP_SLOTS; i++) {
         dsp_slot_t *s = &dsp_slot[i];
-        if (s->state == SL_ACTIVE && s->fwd) {
+        if (s->state == SL_ACTIVE && s->fwd && (!s->fwd_ch || !fwd_cur_ch || s->fwd_ch == fwd_cur_ch)) {
             dsp_push_ev(s, e);
             any = true;
         }
@@ -312,6 +395,7 @@ static bool fwd_ev(dsp_ev_t *e) {
 bool amyx_dsp_midi_in(const uint8_t ev[4]) {
     uint8_t cin = ev[0] & 0x0F, st = ev[1];
     static const uint8_t len[16] = { 0, 0, 2, 3, 3, 1, 2, 3, 3, 3, 3, 3, 2, 2, 3, 1 };
+    fwd_cur_ch = 0;
     if (st == 0xF8) {   // MIDI clock -> tempo, every 24 ticks (a quarter note)
         int64_t now = esp_timer_get_time();
         if (clock_ticks == 0) clock_t0 = now;
@@ -328,6 +412,7 @@ bool amyx_dsp_midi_in(const uint8_t ev[4]) {
         clock_ticks = 0;
     }
     uint8_t ch = (st & 0x0F) + 1, type = st & 0xF0;
+    fwd_cur_ch = st < 0xF0 ? ch : 0;
     if (type == 0xB0) {
         uint8_t num = ev[2], val = ev[3];
         int c = ch - 1;
@@ -403,11 +488,12 @@ static void slot_text(int i, char *out, size_t outlen) {
         return;
     }
     static const char *const stn[] = { "empty", "loading", "on", "retiring", "retired" };
-    APPEND("s%d=%s,cat=%s,core=%d,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f",
+    APPEND("s%d=%s,cat=%s,core=%d,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u",
            i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0, s->par ? "par" : "ser",
-           stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, (double)pct(s->est),
+           stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch, (double)pct(s->est),
            (double)pct((uint32_t)s->mean), (double)pct(s->max), (unsigned long)s->overs, (unsigned long)s->misses,
-           (unsigned long)s->autocount, (unsigned long)s->qdrop, (double)s->fade);
+           (unsigned long)s->autocount, (unsigned long)s->qdrop, (double)s->fade,
+           (unsigned)slot_mem_len[i], (unsigned)slot_fast_len[i]);
 }
 
 void amyx_dsp_stats_text(char *out, size_t outlen) {
@@ -455,8 +541,10 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                        (unsigned long)(p->version >> 16), (unsigned long)((p->version >> 8) & 0xFF),
                        (unsigned long)(p->version & 0xFF));
             }
-            APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;fast=%u;psram=%d", DSP_SLOTS, DSP_B,
-                   (unsigned long)DSP_BLOCK_CYCLES, (unsigned)region_mem, (unsigned)region_fast, mem_in_psram);
+            APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;mem_free=%u;fast=%u;fast_free=%u;psram=%d", DSP_SLOTS, DSP_B,
+                   (unsigned long)DSP_BLOCK_CYCLES, (unsigned)mem_total,
+                   (unsigned)arena_free_largest(slot_mem_off, slot_mem_len, mem_total), (unsigned)fast_total,
+                   (unsigned)arena_free_largest(slot_fast_off, slot_fast_len, fast_total), mem_in_psram);
             return 0;
         }
         case 'P': {   // plugin info + params: pN=name,unit,min,max,def,flags
@@ -551,7 +639,12 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             if (s->state != SL_ACTIVE) { snprintf(out, outlen, "error: slot %d empty", i); return -1; }
             int v = atoi(t);
             if (cmd == 'B') { s->bypass = v ? 1 : 0; if (!v) { s->autob = 0; s->consec = 0; } }
-            else if (cmd == 'F') s->fwd = v ? 1 : 0;
+            else if (cmd == 'F') {   // F <slot> <0|1> [channel 1..16]
+                s->fwd = v ? 1 : 0;
+                const char *c2 = strchr(t, ' ');
+                s->fwd_ch = c2 ? (uint8_t)atoi(c2 + 1) : 0;
+                if (s->fwd_ch > 16) s->fwd_ch = 0;
+            }
             else if (cmd == 'K') {
                 if (v < 0 || (uint32_t)v >= s->pl->num_presets || !s->pl->load_preset) {
                     snprintf(out, outlen, "error: preset 0..%ld", (long)s->pl->num_presets - 1);
