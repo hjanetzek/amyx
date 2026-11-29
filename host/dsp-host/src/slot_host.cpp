@@ -278,7 +278,7 @@ void SlotHost::after_control()
         return;
     if (bg_async_.load())
         bg_wake_.store(true, std::memory_order_release);
-    else
+    else if (!bg_manual)
         run_background_sync();
 }
 

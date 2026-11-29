@@ -177,18 +177,32 @@ conditions, then derives their defaults.
 - **Stats:** the runner reads the slot's cycle stats (`D H`: mean/p99/max cycles per block,
   misses) and the D S overruns.
 - **Script length:** `--seconds` shorter than the script time-compresses the whole script.
-- **Defaults:** max ≤ 50 % → inline; worker with wdelay=1 if max ≤ 70 % and no misses; otherwise
-  wdelay=2. `heavy` means over 90 % or misses even with wdelay=2.
+- **Two phases** per script (`phase typical` at 0 s, `phase stress` at 30 s); the stats are read
+  and reset at the boundary:
+  - **typical:** occasional tweaks, presets every 10 s, notes and chords at normal density. Its
+    mean and p99 decide **placement**: p99 ≤ 50 % → inline (no overruns), ≤ 70 % → worker with
+    wdelay=1 (no misses), else wdelay=2.
+  - **stress:** full sweeps, every mode/model, fast triggers. Its p99 is `sp99`, the
+    **admission** budget.
+  - `max` is the overall max. `heavy` means sp99 > 90 % or misses at wdelay=2; `spike` means
+    max > 100 % of the block.
+- **Line format:**
+  `<plugin> mean= p99= sp99= max= core= wdelay= [heavy] [spike=<cyc> spike]`.
+- **Per run** it prints both phases, the host xruns, and the background stats (swaps, late,
+  bg_max). Afterwards it restores the global options (cap, bend, tempo, delay, wdelay incl.
+  `auto`) and the audio settings.
 - **Output:**
-  - `--write` merges the lines into `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`
-    (taken from the board's `I` reply), which is compiled into the firmware registry.
-  - `--check` warns at > 15 % on mean/max and > 25 % on p99 (~9 % bucket resolution), and when
-    the defaults change.
+  - `--write` **merges**: comments, hand-written findings and unmeasured plugins stay in place,
+    measured lines are replaced where they are, new plugins are appended, and the `# measured`
+    and format lines are updated.
+  - `--check` warns at > 15 % on mean/max, > 25 % on p99/sp99 (~9 % bucket resolution), and
+    when the defaults change.
 
 **Stimulus scripts** use the script format plus three generic forms, so one script fits every
 plugin of a category: `sweep <slot>.<param|*> <from> <to> <s>` (normalized 0..1),
 `steps <slot>.<param|*stepped> <interval>` (every integer value, e.g. all macro_osc models), and
-`presets <slot> <interval>`.
+`presets <slot> <interval>`, `wiggle <slot> <interval> <count>` (occasional tweaks: one
+param at a time, ±10 % and back) and `phase <name>`.
 - fx: param sweeps, presets, stepped modes, chords for note-aware fx.
 - osc: chords, fast 16ths with changing velocities, every model, sweeps with bend and CC 1.
 - CV inputs can't be driven from the host. To modulate a param with CV, patch a CV out to a CV

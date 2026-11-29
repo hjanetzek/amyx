@@ -55,6 +55,10 @@ function(amyx_logue_build)
   set(cxx_flags -fno-exceptions -fno-rtti -fno-use-cxa-atexit)
 
   # shared runtime (once)
+  # the staging/probe/glue generation run at configure time: re-configure when they change
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AMYX_LOGUE_DIR}/tools/logue_prepare.py
+               ${AMYX_LOGUE_DIR}/tools/logue_gen.py ${AMYX_LOGUE_DIR}/tools/logue_probe.c ${AMYX_LOGUE_DIR}/logue_adapter.c
+               ${AMYX_LOGUE_DIR}/logue_adapter.h ${sdk}/websim/dsp/osc_api.cpp)
   execute_process(COMMAND ${Python3_EXECUTABLE} ${AMYX_LOGUE_DIR}/tools/logue_prepare.py runtime --sdk ${sdk} --out ${bdir}/runtime
                   OUTPUT_VARIABLE rt_srcs RESULT_VARIABLE rc)
   if(rc)

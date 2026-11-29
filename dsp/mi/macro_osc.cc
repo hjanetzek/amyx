@@ -33,12 +33,12 @@ const size_t kSharedRam = 16384;            // the module's shared_buffer; two o
 // API v4 background preparation: a model change is prepared off the audio thread (the new
 // engine's Init + LoadUserData + Reset, ~230k cycles on the ESP) into the shared-RAM half the
 // playing engine doesn't use, and swapped in exactly kSwapBlocks blocks after the request.
-// 8 blocks (5.3 ms at 48k/32): ~230k cycles fit in ~4 blocks of the background task's share of
-// core 0 (~40 % of 160k cycles left beside a 60 % worker), so 8 leaves 2x margin; a model
-// change 5 ms later is inaudible. Engines 2..4 (the three six-op banks) are ONE engine object:
-// switching among them can't be prepared while it plays, so it resets at the swap (the
-// module's own behaviour, a spike as before).
-const uint32_t kSwapBlocks = 8;
+// kSwapBlocks 32 (21 ms at 48k/32): the preparation costs ~230k cycles on the board (+ the
+// warm-up, ~270k in all), and the background task only gets core 0's leftover: with a heavy
+// worker slot (~92 %) that is ~13k cycles/block, so 270k needs ~21 blocks; 32 blocks need only
+// ~8.4k/block (5 % of core 0). A model switch 21 ms later is not perceptible as a delay.
+// (Board, 4g v4 run: 8 blocks gave 1 late swap in 4 with modal_res on the worker.)
+const uint32_t kSwapBlocks = 32;
 
 enum { P_MODEL, P_COARSE, P_HARMONICS, P_TIMBRE, P_MORPH, P_FM_AMT, P_TIMBRE_AMT, P_MORPH_AMT, P_DECAY, P_COLOUR,
        P_LEVEL, P_ENV, P_CV1, P_CV2, P_ROUTE, P_N };

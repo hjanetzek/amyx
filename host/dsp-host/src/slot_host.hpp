@@ -119,6 +119,8 @@ class SlotHost {
     void start_background();
     void stop_background();
     void run_background_sync();   // all slots, until idle (synchronous mode)
+    bool bg_manual = false;       // synchronous mode, but the caller runs run_background_sync() itself
+                                  // (checks: to time control calls without the background work)
     std::atomic<uint64_t> bg_calls{0};   // background() calls
     std::atomic<uint64_t> bg_in_process{0};   // background() invoked while process() runs on the same thread (must stay 0)
     uint32_t swaps(size_t slot, uint32_t *late) const;   // the plugin's swap_stats (0 if not reported)

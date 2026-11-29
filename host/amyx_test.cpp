@@ -568,6 +568,11 @@ static void print_dsp_status(const amyx::DspStatus &st)
                s.index, s.plugin.c_str(), s.category.c_str(), s.core, s.mode.c_str(), s.state.c_str(),
                s.bypass ? " bypass" : "", s.auto_bypassed ? " AUTO-BYPASSED" : "", s.forward ? " fwd" : "", s.est,
                s.mean, s.max, s.overruns, s.misses, s.auto_count);
+        auto f = [&](const char *k) { auto it = s.raw.find(k); return it == s.raw.end() ? std::string() : it->second; };
+        if (!f("swap_blocks").empty() && f("swap_blocks") != "0")   // API v4 background preparation
+            printf("          background %s  swap_blocks %s  calls %s  mean %s  max %s cycles  swaps %s  late %s\n",
+                   f("bg").c_str(), f("swap_blocks").c_str(), f("bg_calls").c_str(), f("bg_mean").c_str(), f("bg_max").c_str(),
+                   f("swaps").c_str(), f("late").c_str());
     }
     printf("  inline %.2f%% (max %.2f%%)  worker %.2f%% (max %.2f%%)  worker misses %lu  overrun blocks %lu  cap=%s  bend=%g\n",
            st.total, st.total_max, st.worker, st.worker_max, st.worker_misses, st.overrun_blocks, st.capture.c_str(),
@@ -578,7 +583,7 @@ static int cmd_dsp(Args &a)
 {
     Common c(a);
     int core = a.geti("core", -1);   // -1: the plugin's profile
-    bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset");
+    bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset"), meas = a.has("measure");
     if (!a.check("dsp") || !c.ok)
         return 1;
     std::string sub = a.pos.size() > 1 ? a.pos[1] : "status";
@@ -621,7 +626,7 @@ static int cmd_dsp(Args &a)
         std::string init;   // further positionals: <param>=<value>
         for (size_t i = 4; i < a.pos.size(); i++)
             init += (init.empty() ? "" : " ") + a.pos[i];
-        printf("  %s\n", ctl.dsp_load(atoi(arg(2).c_str()), arg(3), core, par, fwd, init).c_str());
+        printf("  %s\n", ctl.dsp_load(atoi(arg(2).c_str()), arg(3), core, par, fwd, init, meas).c_str());
         return 0;
     }
     if (sub == "unload" && a.pos.size() == 3) {
@@ -687,7 +692,7 @@ static int cmd_dsp(Args &a)
         printf("  ok\n");
         return 0;
     }
-    fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] |\n"
+    fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
                     "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
                     "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain_db[,lo=,hi=,curve=]\" |\n"
                     "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] | stats-reset |\n"
@@ -1805,7 +1810,7 @@ static void usage()
         "            calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] | read [--seconds N]\n"
         "  midi-route [din_to_synth=0|1] [amy_to_din=0|1]   TRS MIDI routing (SysEx M; not stored)\n"
         "  dsp       profile <plugin>|--all [--write|--check] [--seconds N]   (runs amyx-dsp profile: 4g)\n"
-        "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] |\n"
+        "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
         "            unload | set <slot> <param> <v> | get | bypass|forward <slot> on|off | preset | reset |\n"
         "            map \"<kv>\" | maps | unmap <i|all> | opt [cap=src|dac bend= tempo=] | stats-reset   (native firmware)\n"
         "  ctl-stress [--clients N] [--seconds N]            concurrent control clients (request ids)\n"
@@ -1861,7 +1866,7 @@ int main(int argc, char **argv)
     Args a(argc - 1, argv + 1,
            {"all", "no-query", "no-sdl", "rtaudio", "rtmidi", "reset", "raw", "cv", "save", "wait", "tone", "silence34",
             "no-capture", "no-playback", "no-control", "duplex", "split", "digital", "keep-config", "plain", "verbose",
-            "parallel", "fwd",
+            "parallel", "fwd", "measure",
             "help"});
     try {
         if (cmd == "list") return cmd_list(a);

@@ -41,6 +41,8 @@ struct CheckOpts {
     std::vector<double> esp_ratios;    // ESP ns / host ns per reference kernel (sorted), empty = none
     double settle_s = 2.0;             // steady cost must be reached within this time
     bool quick = false;                // shorter runs
+    bool strict_timing = true;         // false (amyx-dsp-test/ctest): the control-event spike check warns
+                                       // instead of failing (host load, e.g. VMs, makes it flaky)
 };
 
 // ESP/host speed ratios from a "<kernel> <cycles per block at n=32>" file (240 MHz), sorted

@@ -1,16 +1,18 @@
 # AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): 48000 Hz, block 32 x 4 DMA, budget 160000 cycles/block (240 MHz)
-# measured 2026-11-29 by amyx-dsp profile, fw amyboard-native v5.4.1 (Nov 29 2026 17:55:45), part ota_0
-# <plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   (cycles per block; placement on p99: <= 50 % inline, <= 70 % worker wdelay=1, else wdelay=2; heavy: > 90 % or misses at wdelay=2; spike: max > 100 % of the block, i.e. a reconfiguration spike)
-# finding: macro_osc_0 reconfiguration spike 165940 cycles (103 % of the block) -- see spike notes
-# finding: modal_res_0 reconfiguration spike 186262 cycles (116 % of the block) -- see spike notes
-biquad_eq        mean=42207 p99=81086 max=81086 core=0 wdelay=1
-delfx_filter_0   mean=12460 p99=18432 max=21408 core=1 wdelay=1
-delfx_simple_0   mean=4771 p99=10240 max=12644 core=1 wdelay=1
-gain             mean=1139 p99=1536 max=7225 core=1 wdelay=1
-macro_osc_0      mean=41161 p99=65536 max=165940 core=0 wdelay=2 spike=165940 spike
-mi_reverb        mean=37932 p99=73728 max=77751 core=1 wdelay=1
-modal_res_0      mean=81145 p99=163840 max=186262 core=0 wdelay=2 heavy spike=186262 spike
-pluck_0          mean=20916 p99=26624 max=27679 core=1 wdelay=1
-revfx_tmpl_0     mean=1385 p99=4608 max=7331 core=1 wdelay=1
-waves_0          mean=15099 p99=20480 max=26397 core=1 wdelay=1
-waves_1          mean=15119 p99=20480 max=21886 core=1 wdelay=1
+# measured 2026-11-29 by amyx-dsp profile (1 plugins this run), fw amyboard-native v5.4.1 (Nov 29 2026 19:19:15), part ota_0
+# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   (cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline, <= 70 % worker wdelay=1, else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max > 100 % of the block)
+# finding (resolved in the v2 run): macro_osc_0 reconfiguration spike 165940 cycles (six-op bank switch); now max 86920 (54 %) with background preparation
+# finding: modal_res_0 stress-phase cost: sp99 102 %, max 114 % of the block (its heavy models/polyphony under full sweeps); background prep (bg_max ~190M cycles incl. preemption) can be late under load
+biquad_eq        mean=37278 p99=65536 sp99=90112 max=93554 core=1 wdelay=1
+delfx_filter_0   mean=12394 p99=18432 sp99=18432 max=24529 core=1 wdelay=1
+delfx_simple_0   mean=4832 p99=11264 sp99=11264 max=11354 core=1 wdelay=1
+gain             mean=1004 p99=3328 sp99=4096 max=7226 core=1 wdelay=1
+macro_osc_0      mean=45252 p99=53248 sp99=61440 max=86920 core=1 wdelay=1
+mi_reverb        mean=30970 p99=61440 sp99=73728 max=76408 core=1 wdelay=1
+# accepted: late swaps under overload (decision 2026-11-29). A late swap only delays the prepared change until background() finishes; process() keeps the old state, no audio damage. Host/board parity differs only at that moment (counted as late in D S / D H). A CPU guarantee for the bg task would cost audio headroom; not worth it for plugins already marked heavy.
+# note: modal_res_0 re-measured with measure=1 (inline refused at 75 %): placed on wdelay=2 since its wdelay=1 sp99 (92 %) exceeds the 85 % worker limit; wdelay=2 sp99 102 % -> heavy; stress-phase misses 4 (wdelay=2) / 22 (wdelay=1), late swaps 3/29 and 4/30
+modal_res_0      mean=93783 p99=105268 sp99=163840 max=182902 core=0 wdelay=2 heavy spike=182902 spike
+pluck_0          mean=19735 p99=26624 sp99=26624 max=82693 core=1 wdelay=1
+revfx_tmpl_0     mean=1571 p99=4608 sp99=4608 max=7325 core=1 wdelay=1
+waves_0          mean=14974 p99=20480 sp99=20480 max=26873 core=1 wdelay=1
+waves_1          mean=15034 p99=20480 sp99=20480 max=25828 core=1 wdelay=1

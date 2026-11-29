@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -372,72 +373,156 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                     settled_at >= 0 ? fmt("settled at %.1f s", settled_at).c_str() : "NOT settled"));
         (void)best_after;
     }
-    // ---- reconfiguration spikes: every stepped param through its values (models, modes); the
-    //      worst process() block in the swap window after each change vs the steady median.
-    //      With background() (API v4) the preparation runs outside process() (synchronously,
-    //      between blocks), so process() must not spike: FAIL; without it: WARN (the spike is
-    //      real on the board: a glitch at every mode change)
+    // ---- control-event spikes: every kind of control event the stimulus scripts send --
+    //      stepped params (models, modes), continuous params jumping min <-> max, presets, notes
+    //      (single, chords, fast retriggers, note-off), pitch bend, reset. The cost that counts
+    //      is the control call itself (the board's slot host drains events in the audio task,
+    //      inside the slot's cycle count) plus the process() blocks in the swap window after
+    //      it; background() runs outside the timing (synchronously, between blocks). Three
+    //      repetitions (5), the smallest per event counts (a real spike is in all
+    //      three, a host preemption is not). With background() (API v4): FAIL on a spike or a
+    //      late swap; without: WARN (the spike is real on the board: a glitch at that event).
     {
-        // three repetitions, the smallest worst block counts: a reconfiguration spike is in all
-        // three, a host preemption is not
-        double worst_min = 1e300, steady = 0;
-        std::string at;
-        int changes = 0;
+        struct Kind {
+            explicit Kind(const char *n) : name(n) {}
+            const char *name;
+            double worst = 0;
+            std::string at;
+            int events = 0;
+            std::map<std::string, double> ev;   // per event: the minimum over the repetitions
+        };
+        std::vector<Kind> kinds = {Kind("stepped params"), Kind("param jumps"), Kind("presets"),
+                                   Kind("notes"),          Kind("bend"),        Kind("reset")};
+        double steady = 0;
         uint32_t late = 0, sw = 0;
         uint64_t bgc = 0, bgin = 0;
-        for (int rep = 0; rep < 3; rep++) {
+        uint32_t window = (p->swap_blocks ? p->swap_blocks : 0) + 8;
+        for (int rep = 0; rep < 5; rep++) {
             Driver d(p);
+            d.h.bg_manual = true;
             d.run(0.3);
-            double st = d.median(500), worst = 0;
-            std::string at1;
-            uint32_t window = (p->swap_blocks ? p->swap_blocks : 0) + 8;
-            changes = 0;
+            d.h.run_background_sync();
+            double st = d.median(500);
+            if (rep == 0 || st < steady)
+                steady = st;
+            // one event: time the control call + the following `window` blocks
+            auto event = [&](Kind &k, const std::string &what, const std::function<void()> &fn) {
+                auto a0 = std::chrono::steady_clock::now();
+                fn();
+                double tc = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a0).count();
+                d.h.run_background_sync();   // outside the timing (between blocks)
+                double w = 0;
+                for (uint32_t b = 0; b < window; b++) {
+                    double t = d.block() + (b == 0 ? tc : 0.0);
+                    if (t > w)
+                        w = t;
+                }
+                k.events++;
+                return std::make_pair(w, what);
+            };
+            auto rec = [&](size_t ki, std::pair<double, std::string> r) {
+                auto it = kinds[ki].ev.find(r.second);
+                if (it == kinds[ki].ev.end() || r.first < it->second)
+                    kinds[ki].ev[r.second] = r.first;
+            };
             for (uint32_t i = 0; i < p->num_params; i++) {
                 const amyx_dsp_param_t &q = p->params[i];
-                if (!(q.flags & AMYX_DSP_PARAM_STEPPED))
-                    continue;
-                for (int v = (int)ceilf(q.min); v <= (int)floorf(q.max) && changes < 200; v++) {
-                    d.h.set_param_now(0, i, (float)v);
-                    changes++;
-                    for (uint32_t b = 0; b < window; b++) {
-                        double t = d.block();
-                        if (t > worst) {
-                            worst = t;
-                            at1 = fmt("%s=%d (+%u blocks)", q.name, v, b);
-                        }
-                    }
+                if (q.flags & AMYX_DSP_PARAM_STEPPED) {
+                    for (int v = (int)ceilf(q.min); v <= (int)floorf(q.max) && v - (int)ceilf(q.min) < 64; v++)
+                        rec(0, event(kinds[0], fmt("%s=%d", q.name, v), [&] { d.h.set_param_now(0, i, (float)v); }));
+                } else {
+                    for (float v : {q.min, q.max, q.def})
+                        rec(1, event(kinds[1], fmt("%s=%g", q.name, (double)v), [&] { d.h.set_param_now(0, i, v); }));
                 }
                 d.h.set_param_now(0, i, q.def);
-                d.run(0.05);
+                d.h.run_background_sync();
+                d.run(0.02);
             }
+            for (uint32_t k = 0; k < p->num_presets; k++) {
+                Event e{};
+                e.type = Event::Preset;
+                e.slot = 0;
+                e.index = (uint16_t)k;
+                rec(2, event(kinds[2], fmt("preset %u", k), [&] { d.h.apply(e); }));
+            }
+            auto midi = [&](std::initializer_list<int> m) {
+                Event e{};
+                e.type = Event::Midi;
+                e.slot = -1;
+                for (int x : m)
+                    e.msg[e.len++] = (uint8_t)x;
+                d.h.apply(e);
+            };
+            rec(3, event(kinds[3], "note on", [&] { midi({0x90, 60, 100}); }));
+            rec(3, event(kinds[3], "chord (4 notes)", [&] { midi({0x90, 48, 90}); midi({0x90, 55, 80}); midi({0x90, 64, 70}); midi({0x90, 67, 60}); }));
+            for (int k = 0; k < 8; k++)
+                rec(3, event(kinds[3], fmt("fast retrigger %d", k), [&] { midi({0x90, 60 + k, 30 + 12 * k}); }));
+            rec(3, event(kinds[3], "note off (all)", [&] {
+                for (int n : {48, 55, 60, 61, 62, 63, 64, 65, 66, 67})
+                    midi({0x80, n, 0});
+            }));
+            rec(4, event(kinds[4], "bend +max", [&] { midi({0xE0, 0x7F, 0x7F}); }));
+            rec(4, event(kinds[4], "bend 0", [&] { midi({0xE0, 0x00, 0x40}); }));
+            {
+                Event e{};
+                e.type = Event::Reset;
+                e.slot = 0;
+                rec(5, event(kinds[5], "reset", [&] { d.h.apply(e); }));
+            }
+
             uint32_t l = 0;
             sw = d.h.swaps(0, &l);
             late += l;
             bgc += d.h.bg_calls.load();
             bgin += d.h.bg_in_process.load();
-            if (worst < worst_min) {
-                worst_min = worst;
-                steady = st;
-                at = at1;
+        }
+        // a spike: the event adds more than half a block on the ESP (host ns x the calibration
+        // ratio, default 67x, the median of calib/esp32s3_32x4.txt). For plugins with
+        // background(): stepped params and presets (what the background preparation covers)
+        // FAIL; other kinds (notes, param jumps: per-block work the plugin can't defer) WARN.
+        for (auto &k : kinds)   // the worst event (each at its best repetition)
+            for (auto &e : k.ev)
+                if (e.second > k.worst) {
+                    k.worst = e.second;
+                    k.at = e.first;
+                }
+        double ratio = o.esp_ratios.empty() ? 67.0 : o.esp_ratios[o.esp_ratios.size() / 2];
+        double block_ns = 32.0 / (double)g_sr * 1e9, lim = steady + 0.5 * block_ns / ratio;
+        // the noise floor of this host right now: the same measurement after a trivial event
+        // (pitch bend); a spike has to stand out of it (loaded hosts, e.g. VMs, inflate all kinds)
+        for (auto &k : kinds)
+            if (!strcmp(k.name, "bend") && k.events)
+                lim = std::max(lim, 1.5 * k.worst);
+        std::string det, bad_bg, bad_other;
+        for (auto &k : kinds) {
+            if (!k.events)
+                continue;
+            bool sp = k.worst > lim;
+            det += fmt("%s%s %.0f ns (%.1fx, ~%.0f %% ESP, %s)", det.empty() ? "" : "; ", k.name, k.worst, k.worst / steady,
+                       100.0 * k.worst * ratio / block_ns, k.at.c_str());
+            if (sp) {
+                bool covered = !strcmp(k.name, "stepped params") || !strcmp(k.name, "presets");
+                std::string &b = covered && p->background ? bad_bg : bad_other;
+                b += fmt("%s%s at %s", b.empty() ? "" : ", ", k.name, k.at.c_str());
             }
         }
-        double worst = worst_min;
-        if (changes) {
-            bool spike = worst > 5.0 * steady + 20000.0;
-            std::string det = fmt("%d changes (x3), steady %.0f ns, worst %.0f ns (%.1fx) at %s; swaps %u, late %u", changes,
-                                  steady, worst, worst / steady, at.c_str(), sw, late);
+        det = fmt("steady %.0f ns (~%.0f %% ESP), spike limit %.0f ns; ", steady, 100.0 * steady * ratio / block_ns, lim) + det +
+              fmt("; swaps %u, late %u", sw, late);
 #ifdef AMYX_DSP_SANITIZED
-            r.info(nm, "reconfiguration: no spike in process() after mode changes", det);
+        r.info(nm, "control events: no spike in the control call + process() after any event", det);
 #else
-            if (p->background)
-                r.check(!spike && late == 0, nm, "reconfiguration: no spike in process() after mode changes "
-                                                 "(background preparation)", det);
-            else if (spike)
-                r.warning(nm, "reconfiguration spike in process() after a mode change (no background preparation)", det);
-            else
-                r.check(true, nm, "reconfiguration: no spike in process() after mode changes", det);
+        if (p->background && !o.strict_timing && !bad_bg.empty() && late == 0)
+            r.warning(nm, "control events: spike after mode changes/presets (timing; ctest: warning only) -- " + bad_bg, det);
+        else if (p->background)
+            r.check(bad_bg.empty() && late == 0, nm,
+                    "control events: no spike after mode changes/presets (background preparation)" +
+                        std::string(bad_bg.empty() ? "" : " -- spikes: " + bad_bg),
+                    det);
+        if (!bad_other.empty())
+            r.warning(nm, "control-event cost burst (> 1/2 ESP block): " + bad_other, det);
+        else if (!p->background)
+            r.check(true, nm, "control events: no spike in the control call + process() after any event", det);
 #endif
-        }
         if (p->background)
             r.check(bgin == 0, nm, "background() never runs inside process()",
                     fmt("%llu background calls, %llu inside process()", (unsigned long long)bgc, (unsigned long long)bgin));

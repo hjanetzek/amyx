@@ -199,7 +199,7 @@ static void apply_load_opts(dsp_slot_t *s) {
         int k = -1;
         for (uint32_t i = 0; i < s->pl->num_params; i++)
             if (!strcmp(s->pl->params[i].name, kv)) k = (int)i;
-        if (k < 0) continue;   // core=, mode=, fwd= and unknown names
+        if (k < 0) continue;   // core=, mode=, fwd=, measure= and unknown names
         float v = clamp_param(&s->pl->params[k], strtof(e, NULL));
         if (s->pl->set_param) s->pl->set_param(s->mem, (uint32_t)k, v);
         if (k < DSP_MAX_PARAMS) s->values[k] = v;
@@ -260,7 +260,7 @@ static uint32_t admitted(int core, int except) {
     return sum;
 }
 
-static int load(int i, const char *name, int core, int par, int fwd, char *out, size_t outlen) {
+static int load(int i, const char *name, int core, int par, int fwd, int meas, char *out, size_t outlen) {
     const amyx_dsp_plugin_t *p = dsp_find_plugin(name);
     if (!p) { snprintf(out, outlen, "error: no plugin '%s'", name); return -1; }
     if (p->api_version != AMYX_DSP_API_VERSION) {
@@ -308,6 +308,7 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     s->core = core ? 1 : 0;
     s->par = par && core;
     s->fwd = fwd;
+    s->measure = meas ? 1 : 0;
     s->fwd_ch = 0;
     s->bypass = s->autob = 0;
     s->qh = s->qt = s->qdrop = 0;
@@ -325,11 +326,13 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     }
     s->est = measure(s);
     s->est_noise = s->est;
-    if (pr && pr->p99 > s->est) s->est = pr->p99;   // admission: max(profile p99, noise estimate)
+    // admission: max(profile sp99 or p99, noise estimate); measure=1 (profiling runs): the noise estimate only
+    if (pr && !meas && dsp_prof_adm(pr) > s->est) s->est = dsp_prof_adm(pr);
     // worker limit: 85 % with a one-block deadline; with two blocks (wdelay=2, from the
     // profile or manual) the bound is throughput, 100 % of a block on average
     uint32_t wpct = DSP_WORKER_PCT;
     if (!s->core && ((pr && pr->wdelay >= 2 && !dsp_wdelay_manual) || dsp_wdelay_manual >= 2)) wpct = 100;
+    if (!s->core && meas) wpct = 100;   // profiling: the worker may be loaded up to a full block
     uint32_t limit = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * (s->core ? DSP_INLINE_PCT : wpct) / 100);
     uint32_t sum = admitted(s->core, i) + s->est;
     if (sum > limit) {
@@ -359,7 +362,7 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     static const char *const csrc[] = { "default", "profile", "manual" };
     snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s", i, name, s->core ? 1 : 0,
              csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est),
-             pr && pr->p99 >= s->est_noise ? " (profile p99)" : " (noise measurement)",
+             meas ? " (noise measurement, measure=1)" : pr && dsp_prof_adm(pr) >= s->est_noise ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : " (noise measurement)",
              s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block",
              pr && pr->heavy ? " warning: heavy plugin (see its profile)" : "");
     if (pr && pr->spike) {
@@ -568,7 +571,7 @@ static void slot_text(int i, char *out, size_t outlen) {
         return;
     }
     static const char *const stn[] = { "empty", "loading", "on", "retiring", "retired" };
-    APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu",
+    APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu,profiling=%d",
            i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0,
            s->core_src == 2 ? "manual" : s->core_src == 1 ? "profile" : "default", s->par ? "par" : "ser",
            stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch, (double)pct(s->est),
@@ -577,7 +580,7 @@ static void slot_text(int i, char *out, size_t outlen) {
            (unsigned)slot_mem_len[i], (unsigned)slot_fast_len[i], s->pl->background ? "yes" : "no",
            (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
            (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
-           (unsigned long)sw, (unsigned long)late);
+           (unsigned long)sw, (unsigned long)late, s->measure);
 }
 
 void amyx_dsp_stats_text(char *out, size_t outlen) {
@@ -626,10 +629,10 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                        (unsigned long)(p->version & 0xFF));
                 const amyx_dsp_profile_t *pr = dsp_find_profile(p->name);
                 if (p->background) APPEND(":bg=%lu", (unsigned long)p->swap_blocks);   // background prep, swap after N blocks
-                if (pr)   // :prof=<mean>/<p99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block)
-                {
-                    APPEND(":prof=%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
-                           (unsigned long)pr->max, pr->core, pr->wdelay, pr->heavy ? "/heavy" : "");
+                if (pr)   // :prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block;
+                {         //  sp99 = the admission value: the stress-phase p99, or p99 when the profile has none)
+                    APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
+                           (unsigned long)dsp_prof_adm(pr), (unsigned long)pr->max, pr->core, pr->wdelay, pr->heavy ? "/heavy" : "");
                     if (pr->spike) APPEND("/spike=%lu", (unsigned long)pr->spike_cyc);
                 }
             }
@@ -678,7 +681,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                    (double)dsp_bend_range);
             return 0;
         }
-        case 'A': {   // A <slot> <plugin> [core=0|1] [mode=ser|par] [fwd=0|1] [<param>=<value> ...]
+        case 'A': {   // A <slot> <plugin> [core=0|1] [mode=ser|par] [fwd=0|1] [measure=0|1] [<param>=<value> ...]
             int i = slot_arg(&t, out, outlen);
             if (i < 0) return -1;
             char name[32];
@@ -688,7 +691,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             int core = opt_int(t, "core=", -1), fwd = opt_int(t, "fwd=", 0);   // no core= -> the profile's
             int par = strstr(t, "mode=par") != NULL;
             load_opts = t + k;
-            int r = load(i, name, core, par, fwd, out, outlen);
+            int meas = opt_int(t, "measure=", 0);   // profiling: ignore the profile for admission
+            int r = load(i, name, core, par, fwd, meas, out, outlen);
             load_opts = NULL;
             return r;
         }
@@ -913,7 +917,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             snprintf(out, outlen, "ok");
             return 0;
         default:
-            snprintf(out, outlen, "error: D L|P <plugin>|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1]|U|V|G|B|F|K|Z|M|X|O|R");
+            snprintf(out, outlen, "error: D L|P <plugin>|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|U|V|G|B|F|K|Z|M|X|O|R");
             return -1;
     }
 }

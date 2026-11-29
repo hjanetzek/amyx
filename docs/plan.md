@@ -786,7 +786,14 @@ without a display (no video subsystem).
 - **Big caches (32 KB I + 64 KB D) are now the native default** ("until we run out of heap"; heap about 104 → 52 KB free), and each build dir gets its own sdkconfig.
 - The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
 - Host estimates are about 2× low for MI (flash/PSRAM effects). |
-| **4g. Per-plugin cost profiles and defaults** (first profile written 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate. **Status:**
+| **4g. Per-plugin cost profiles and defaults** (profile v2 written 2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate. **Status: done.**
+- Runner, stimulus scripts (typical 0–30 s / stress 30–60 s phases), D H stats, compiled-in profile `tulip/amyboard/dsp/profiles/esp32s3_48000_32x4.txt`.
+- **Placement policy (option B, user decision):** core/wdelay from the typical-phase p99 (≤ 50 % inline, ≤ 70 % wdelay=1, else wdelay=2), and each placement must also pass admission on its stress p99 (`sp99`: inline ≤ 70 %, wdelay=1 ≤ 85 %, wdelay=2 ≤ 100 %). Firmware admission = max(sp99 or p99, noise estimate); `heavy` if sp99 > 90 % or misses at wdelay=2; `spike` if max > 100 %.
+- **Result v2:** every plugin inline except modal_res_0 (worker wdelay=2, heavy). biquad_eq 41/56 %, mi_reverb 38/46 %, macro_osc 33/38 % (max 54 %, no spike), pluck max 52 %.
+- **API v4 background preparation:** macro_osc (three six-op objects, warm-up chunks, swap 32 blocks), modal_res (shadow Part, swap 96 blocks, 32-frame fade). logue adapter coalesces note-ons per block. Profiling loads use `D A … measure=1` (ignores the profile for admission).
+- **Accepted:** late swaps under overload (modal_res stress: 3–4 of ~30; the bg task can be starved ~0.8 s). A late swap only delays the change; parity differs only then. No CPU guarantee for the bg task (it would cost audio headroom).
+- **Board reset fix:** an overloaded worker starved cv_read_task → I2C timeout → FSM-reset ISR storm → interrupt WDT. The worker yields after 4 ms busy; I2C timeouts are 50 ms.
+- **Open:** CV modulation in the osc stimulus. |
 - Runner, stimulus scripts, D H stats, compiled-in profile, p99-based placement and `spike` fields work; first `esp32s3_48000_32x4.txt` written.
 - **API v4 background preparation:** model swaps are clean (macro_osc spike 177k → 166k, modal_res 693k → 186k), but preset loads/note-on resets still spike, and late swaps occur when core 0 is busy.
 - **Board reset bug fixed:** an overloaded worker starved cv_read_task → I2C timeout → FSM reset ISR storm → interrupt WDT. The worker now yields after 4 ms busy; I2C timeouts are 50 ms.

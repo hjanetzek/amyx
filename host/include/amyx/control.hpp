@@ -200,8 +200,10 @@ class Control {
     // Throws if the plugin is unknown, needs too much memory or the core's cycle budget is exceeded.
     // init: initial parameter values "<param>=<value> ..." (applied before the cost measurement).
     // core: 1 inline, 0 worker, -1 = the plugin's profile (inline without one)
+    // measure: profiling load (D A measure=1): admission ignores the profile and uses only the
+    // load-time noise estimate; worker limit 100 % of a block. The slot shows profiling=1 in D S.
     std::string dsp_load(int slot, const std::string &plugin, int core = -1, bool parallel = false, bool forward = false,
-                         const std::string &init = "");
+                         const std::string &init = "", bool measure = false);
     void dsp_unload(int slot);
     KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
     KeyValues dsp_params(int slot);

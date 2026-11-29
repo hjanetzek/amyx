@@ -33,9 +33,15 @@ typedef struct {
     uint8_t notes[16];
     int nnotes;
     float vel, env, env_att, env_rel, bend;
+    int pend_note;           /* a note-on deferred to the next process() (-1 = none): several in one
+                              * block are coalesced to the last (logue units are mono; e.g. pluck's
+                              * note-on fills its string with noise, 4 at once = >1 ESP block) */
+    uint8_t pend_vel;
     float retune;            /* osc: context pitch offset (1/256 semitone) when the unit runs at
                               * another rate than the host (forced_48k on a 44.1 kHz host) */
 } st_t;
+
+static void flush_note_on(st_t *s);
 
 #define ST_SIZE ((sizeof(st_t) + 15u) & ~(size_t)15u)
 
@@ -114,6 +120,7 @@ int amyx_logue_init(const amyx_logue_unit_t *u, void *mem, void *fast_mem, float
     (void)fast_mem;
     st_t *s = (st_t *)mem;
     memset(s, 0, sizeof *s);
+    s->pend_note = -1;
     s->u = u;
     s->max_block = max_block;
     uint8_t *p = (uint8_t *)mem + ST_SIZE;
@@ -193,6 +200,7 @@ static void set_osc_pitch(st_t *s)
 void amyx_logue_process(void *mem, amyx_dsp_io_t *io)
 {
     st_t *s = (st_t *)mem;
+    flush_note_on(s);
     const amyx_logue_unit_t *u = s->u;
     uint32_t n = io->n;
     int osc = u->module == k_unit_module_osc;
@@ -291,6 +299,17 @@ void amyx_logue_param_str(void *mem, uint32_t i, float v, char *buf, uint32_t le
         snprintf(buf, len, "%g", (double)v);
 }
 
+static void flush_note_on(st_t *s)
+{
+    if (s->pend_note < 0)
+        return;
+    if (s->u->note_on)
+        s->u->note_on((uint8_t)s->pend_note, s->pend_vel);
+    if (s->u->gate_on)
+        s->u->gate_on(s->pend_vel);
+    s->pend_note = -1;
+}
+
 void amyx_logue_note_on(void *mem, uint8_t note, float vel)
 {
     st_t *s = (st_t *)mem;
@@ -298,15 +317,14 @@ void amyx_logue_note_on(void *mem, uint8_t note, float vel)
         s->notes[s->nnotes++] = note;
     s->vel = vel;
     set_osc_pitch(s);
-    if (s->u->note_on)
-        s->u->note_on(note, (uint8_t)lrintf(vel * 127.0f));
-    if (s->u->gate_on)
-        s->u->gate_on((uint8_t)lrintf(vel * 127.0f));
+    s->pend_note = note;   /* unit_note_on at the next process(): coalesced */
+    s->pend_vel = (uint8_t)lrintf(vel * 127.0f);
 }
 
 void amyx_logue_note_off(void *mem, uint8_t note)
 {
     st_t *s = (st_t *)mem;
+    flush_note_on(s);   /* on + off in one block: the unit still sees both, in order */
     for (int i = 0; i < s->nnotes; i++)
         if (s->notes[i] == note) {
             memmove(&s->notes[i], &s->notes[i + 1], (size_t)(s->nnotes - i - 1));
@@ -323,6 +341,7 @@ void amyx_logue_note_off(void *mem, uint8_t note)
 void amyx_logue_all_notes_off(void *mem)
 {
     st_t *s = (st_t *)mem;
+    s->pend_note = -1;
     s->nnotes = 0;
     if (s->u->all_note_off)
         s->u->all_note_off();

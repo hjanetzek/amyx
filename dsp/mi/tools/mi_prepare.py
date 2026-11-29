@@ -16,7 +16,7 @@ the user-data/bootloader receiver, and (rings) the string-synth easter-egg part.
 Patches (copies under DIR/inc; the fetched checkout stays untouched):
   rings/resources.{h,cc}  the table-of-tables pointer arrays (lookup_table_table[] etc.) become
                     "* const": they are never written, but as declared they'd be mutable .data
-  plaits/dsp/voice.{h,cc}  API v4 background preparation: Voice::PrepareEngine() (an engine's
+  plaits/dsp/voice.{h,cc}  the six-op banks (models 2..4) as three engine objects; API v4 background preparation: Voice::PrepareEngine() (an engine's
                     Init + LoadUserData + Reset off the audio thread, into a given allocator) and
                     Render() skipping its own reset for the prepared engine
   plaits/dsp/dsp.h  kCorrectedSampleRate 47872.34 (the module's STM32 I2S clock divider error)
@@ -93,6 +93,11 @@ def main():
   void PrepareEngine(int index, stmlib::BufferAllocator* allocator);
   bool SameEngine(int a, int b) { return engines_.get(a) == engines_.get(b); }
   int prepared_index_ = -1;""")
+        # the three six-op banks (models 2..4) as three engine objects instead of one registered 3x,
+        # so a switch among them can be prepared in the background as well
+        if "  SixOpEngine six_op_engine_;" not in vh:
+            sys.exit("mi_prepare: plaits/dsp/voice.h changed upstream (six_op_engine_); update the patch")
+        vh = vh.replace("  SixOpEngine six_op_engine_;", "  SixOpEngine six_op_engine_;\n  SixOpEngine six_op_engine_b_;  // amyx\n  SixOpEngine six_op_engine_c_;  // amyx")
         write_if_changed(os.path.join(a.out, "inc", "plaits", "dsp", "voice.h"), vh)
         vc = open(os.path.join(er, "plaits", "dsp", "voice.cc")).read()
         old = "  if (engine_index != previous_engine_index_ || reload_user_data_) {\n    UserData user_data;"
@@ -116,10 +121,26 @@ def main():
   }
   e->LoadUserData(data);
   e->Reset();
+  // warm-up: a few chunks of silence-level rendering here, so that work engines defer to
+  // their first Render() after a Reset (lazy table/filter setup) is done off the audio thread too
+  float o[kMaxBlockSize], x[kMaxBlockSize];
+  bool enveloped = false;
+  EngineParameters p;
+  p.trigger = TRIGGER_LOW;
+  p.note = 48.0f;
+  p.timbre = p.morph = p.harmonics = 0.5f;
+  p.accent = 0.8f;
+  for (int i = 0; i < 4; ++i) {
+    e->Render(p, o, x, kMaxBlockSize, &enveloped);
+  }
   prepared_index_ = index;
 }
 
 }  // namespace plaits""")
+        six = "  engines_.RegisterInstance(&six_op_engine_, true, 1.0f, 1.0f);\n"
+        if vc.count(six) != 3:
+            sys.exit("mi_prepare: plaits/dsp/voice.cc changed upstream (six-op registration); update the patch")
+        vc = vc.replace(six * 3, six + six.replace("six_op_engine_,", "six_op_engine_b_,") + six.replace("six_op_engine_,", "six_op_engine_c_,"))
         vcp = os.path.join(a.out, "inc", "plaits", "dsp", "voice.cc")
         write_if_changed(vcp, vc)
         out = [("instance " + vcp) if l.endswith("plaits/dsp/voice.cc") else l for l in out]

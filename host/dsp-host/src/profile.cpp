@@ -108,12 +108,14 @@ float stim_audio(uint32_t cat, uint64_t i, int bus, unsigned sr)
 
 // ------------------------------------------------------------------- profile file
 
+// <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]
+//   mean/p99: the "typical" phase (placement), sp99: the "stress" phase p99 (admission), max: overall
 struct ProfileLine {
     std::string plugin;
-    double mean = 0, p99 = 0, max = 0;   // cycles per block
+    double mean = 0, p99 = 0, sp99 = 0, max = 0;   // cycles per block
     int core = 1, wdelay = 1;
     bool heavy = false;
-    bool spike = false;   // max > 100 % of the block (a reconfiguration spike): "spike=<max> spike"
+    bool spike = false;   // max > 100 % of the block
 };
 
 std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned block, unsigned dma)
@@ -123,33 +125,38 @@ std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned blo
     return dsp_dir + b;
 }
 
-static std::map<std::string, ProfileLine> read_profile(const std::string &path, std::vector<std::string> *header)
+static bool parse_line(const std::string &line, ProfileLine *p)
+{
+    if (line.empty() || line[0] == '#')
+        return false;
+    std::istringstream s(line);
+    s >> p->plugin;
+    std::string kv;
+    while (s >> kv) {
+        size_t eq = kv.find('=');
+        std::string k = kv.substr(0, eq), v = eq == std::string::npos ? "" : kv.substr(eq + 1);
+        if (k == "mean") p->mean = atof(v.c_str());
+        else if (k == "p99") p->p99 = atof(v.c_str());
+        else if (k == "sp99") p->sp99 = atof(v.c_str());
+        else if (k == "max") p->max = atof(v.c_str());
+        else if (k == "core") p->core = atoi(v.c_str());
+        else if (k == "wdelay") p->wdelay = atoi(v.c_str());
+        else if (k == "heavy") p->heavy = true;
+        else if (k == "spike" && v.empty()) p->spike = true;
+    }
+    if (p->sp99 == 0)
+        p->sp99 = p->p99;
+    return !p->plugin.empty();
+}
+
+static std::map<std::string, ProfileLine> read_profile(const std::string &path)
 {
     std::map<std::string, ProfileLine> m;
     std::ifstream f(path);
     std::string line;
     while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') {
-            if (header && !line.empty())
-                header->push_back(line);
-            continue;
-        }
-        std::istringstream s(line);
         ProfileLine p;
-        s >> p.plugin;
-        std::string kv;
-        while (s >> kv) {
-            size_t eq = kv.find('=');
-            std::string k = kv.substr(0, eq), v = eq == std::string::npos ? "" : kv.substr(eq + 1);
-            if (k == "mean") p.mean = atof(v.c_str());
-            else if (k == "p99") p.p99 = atof(v.c_str());
-            else if (k == "max") p.max = atof(v.c_str());
-            else if (k == "core") p.core = atoi(v.c_str());
-            else if (k == "wdelay") p.wdelay = atoi(v.c_str());
-            else if (k == "heavy") p.heavy = true;
-            else if (k == "spike" && v.empty()) p.spike = true;
-        }
-        if (!p.plugin.empty())
+        if (parse_line(line, &p))
             m[p.plugin] = p;
     }
     return m;
@@ -157,13 +164,55 @@ static std::map<std::string, ProfileLine> read_profile(const std::string &path, 
 
 static std::string fmt_line(const ProfileLine &p)
 {
-    char b[256];
+    char b[300];
     char sp[48] = "";
     if (p.spike)
         snprintf(sp, sizeof sp, " spike=%.0f spike", p.max);
-    snprintf(b, sizeof b, "%-16s mean=%.0f p99=%.0f max=%.0f core=%d wdelay=%d%s%s", p.plugin.c_str(), p.mean, p.p99, p.max,
-             p.core, p.wdelay, p.heavy ? " heavy" : "", sp);
+    snprintf(b, sizeof b, "%-16s mean=%.0f p99=%.0f sp99=%.0f max=%.0f core=%d wdelay=%d%s%s", p.plugin.c_str(), p.mean,
+             p.p99, p.sp99, p.max, p.core, p.wdelay, p.heavy ? " heavy" : "", sp);
     return b;
+}
+
+// --write: merge. Every existing line is kept in place (comments, hand-written findings, other
+// plugins); the measured plugins' lines are replaced where they are, new ones appended; the
+// generated "# measured ..." line is updated (or added after the first header line).
+static void write_merged(const std::string &path, const std::map<std::string, ProfileLine> &measured,
+                         const std::vector<std::string> &new_header, const std::string &measured_line)
+{
+    std::vector<std::string> lines;
+    {
+        std::ifstream f(path);
+        std::string l;
+        while (std::getline(f, l))
+            lines.push_back(l);
+    }
+    if (lines.empty())
+        lines = new_header;
+    bool have_measured = false;
+    for (auto &l : lines) {
+        if (l.rfind("# measured ", 0) == 0) {
+            l = measured_line;
+            have_measured = true;
+        }
+        if (l.rfind("# <plugin> mean=", 0) == 0 && new_header.size() > 1)
+            l = new_header[1];   // the format line: current
+    }
+    if (!have_measured)
+        lines.insert(lines.begin() + (lines.empty() ? 0 : 1), measured_line);
+    std::map<std::string, bool> done;
+    for (auto &l : lines) {
+        ProfileLine p;
+        if (parse_line(l, &p) && measured.count(p.plugin)) {
+            l = fmt_line(measured.at(p.plugin));
+            done[p.plugin] = true;
+        }
+    }
+    for (auto &e : measured)
+        if (!done.count(e.first))
+            lines.push_back(fmt_line(e.second));
+    std::ofstream f(path);
+    for (auto &l : lines)
+        f << l << "\n";
 }
 
 // ------------------------------------------------------------------- board side
@@ -171,12 +220,9 @@ static std::string fmt_line(const ProfileLine &p)
 struct Cycles {
     bool ok = false;
     double mean = 0, p99 = 0, max = 0, budget = 0;
-    unsigned long blocks = 0, misses = 0, overruns = 0;
-    bool p99_known = false;
+    unsigned long blocks = 0, misses = 0, overruns = 0, swaps = 0, late = 0, bg_max = 0;
 };
 
-// D H <slot> via libamyx (dsp_cycles: mean/p99/max cycles, misses since the reset); D S for
-// the overruns
 static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
 {
     Cycles c;
@@ -190,9 +236,11 @@ static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
             c.mean = (double)s.mean;
             c.p99 = (double)s.p99;
             c.max = (double)s.max;
-            c.p99_known = true;
             c.blocks = s.blocks;
             c.misses = s.misses;
+            c.swaps = s.swaps;
+            c.late = s.late_swaps;
+            c.bg_max = s.bg_max;
         }
     amyx::DspStatus st = ctl.dsp_status();
     for (auto &s : st.slots)
@@ -214,8 +262,17 @@ struct RunResult {
     std::string config;   // "inline", "worker/1", "worker/2"
     bool admitted = false;
     std::string why;
-    Cycles c;
+    Cycles typ, stress;   // per phase (no phases in the script: everything in typ, stress = typ)
+    double max() const { return std::max(typ.max, stress.max); }
 };
+
+static void print_cycles(const char *phase, const Cycles &c, double budget)
+{
+    printf("    %-8s mean %6.1f %%  p99 %6.1f %%  max %6.1f %%  (%.0f / %.0f / %.0f cyc)  misses %lu  overruns %lu  "
+           "blocks %lu  bg: swaps %lu late %lu bg_max %lu\n",
+           phase, 100 * c.mean / budget, 100 * c.p99 / budget, 100 * c.max / budget, c.mean, c.p99, c.max, c.misses,
+           c.overruns, c.blocks, c.swaps, c.late, c.bg_max);
+}
 
 // one plugin, one configuration, one stimulus run on the board
 static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx::Board &board, const amyx_dsp_plugin_t *p,
@@ -234,11 +291,14 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
     double secs = o.seconds > 0 ? o.seconds : std::max(10.0, sc.end_time() + 1.0);
     if (sc.end_time() + 1.0 > secs)
         sc.scale_time((secs - 1.0) / sc.end_time());
-    if (!core)
-        ctl.dsp_options("wdelay=" + std::to_string(wdelay));
+    double t_stress = secs + 1.0;   // the "stress" phase start (none: never)
+    for (auto &ph : sc.phases())
+        if (ph.second == "stress")
+            t_stress = ph.first;
+    ctl.dsp_options("wdelay=" + std::to_string(core ? 1 : wdelay));
     try {
         // the core explicitly (0 or 1): the profile being measured must not choose it
-        std::string rep = ctl.dsp_load(0, p->name, core, false, true, "");
+        std::string rep = ctl.dsp_load(0, p->name, core, false, true, "", /*measure=*/true);   // admission ignores the profile
         r.admitted = true;
         r.why = rep;
     } catch (const std::exception &e) {
@@ -275,10 +335,16 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
     std::vector<float> last(p->num_params, NAN), pend(p->num_params, NAN);
     auto t0 = std::chrono::steady_clock::now();
     uint64_t sent = 0, lagged = 0;
+    bool in_stress = false;
     for (;;) {
         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (el >= secs)
             break;
+        if (!in_stress && el >= t_stress) {   // phase boundary: the typical phase's stats, then reset
+            r.typ = read_cycles(ctl, 0, budget);
+            reset_cycles(ctl, 0);
+            in_stress = true;
+        }
         sc.run_until(probe, (uint64_t)(el * g_sr), [&](const Event &e) {
             try {
                 if (e.type == Event::SetParam && e.index < p->num_params) {
@@ -336,19 +402,27 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
         else
             lagged++;
     }
-    r.c = read_cycles(ctl, 0, budget);
+    Cycles last_phase = read_cycles(ctl, 0, budget);
+    if (in_stress)
+        r.stress = last_phase;
+    else
+        r.typ = r.stress = last_phase;   // no stress phase in the script
+    amyx::XrunStats xr = au.xruns();
     au.close();
     for (int ch = 0; ch < 16; ch++)
         synth.send({(uint8_t)(0xB0 | ch), 123, 0});
     try { ctl.dsp_forward(0, false, 0); } catch (...) {}
     try { ctl.dsp_unload(0); } catch (...) {}
-    if (o.verbose || lagged > 10)
-        printf("    (%llu events sent, %llu late ticks)\n", (unsigned long long)sent, (unsigned long long)lagged);
+    if (o.verbose || lagged > 10 || xr.playback || xr.capture)
+        printf("    (%llu events sent, %llu late ticks, host xruns %llu/%llu)\n", (unsigned long long)sent,
+               (unsigned long long)lagged, (unsigned long long)xr.playback, (unsigned long long)xr.capture);
     return r;
 }
 
-// the defaults: max <= 50 % -> inline; else worker, wdelay 1 if max <= 70 % (and no misses),
-// else wdelay 2; heavy if the worker's max is > 90 % even with wdelay 2 (or it misses)
+// the defaults (option B): placement from the typical phase's p99 -- <= 50 % inline (no
+// overruns), <= 70 % worker wdelay=1 (no misses), else wdelay=2; admission from the stress
+// phase's p99 (sp99, the firmware's budget); heavy: stress p99 > 90 % or misses at wdelay=2;
+// spike: the overall max > 100 % of the block
 static ProfileLine derive(const std::string &name, const std::vector<RunResult> &runs, double budget, std::string *why,
                           const std::string &rule)
 {
@@ -356,44 +430,56 @@ static ProfileLine derive(const std::string &name, const std::vector<RunResult> 
     L.plugin = name;
     const RunResult *in = nullptr, *w1 = nullptr, *w2 = nullptr;
     for (auto &r : runs)
-        if (r.admitted && r.c.ok) {
+        if (r.admitted && r.typ.ok) {
             if (r.config == "inline") in = &r;
             else if (r.config == "worker/1") w1 = &r;
             else w2 = &r;
         }
-    // the statistic the thresholds apply to: max (default) or p99 (reconfiguration spikes --
-    // a model/mode change costing several blocks once -- are then reported, not decisive)
-    auto pct = [&](const RunResult *r) { return 100.0 * (rule == "p99" ? r->c.p99 : r->c.max) / budget; };
+    auto pct = [&](const RunResult *r) { return 100.0 * (rule == "max" ? r->max() : r->typ.p99) / budget; };
     auto take = [&](const RunResult *r, int core, int wd) {
-        L.mean = r->c.mean;
-        L.p99 = r->c.p99;
-        L.max = r->c.max;
+        L.mean = r->typ.mean;
+        L.p99 = r->typ.p99;
+        L.sp99 = r->stress.p99;
+        L.max = r->max();
         L.core = core;
         L.wdelay = wd;
     };
-    if (in && pct(in) <= 50.0 && !in->c.overruns) {
+    // a placement must also be admissible with its own stress p99 (the firmware's admission
+    // uses sp99): inline <= 70 %, worker wdelay=1 <= 85 %, wdelay=2 <= 100 %
+    auto sp = [&](const RunResult *r) { return 100.0 * r->stress.p99 / budget; };
+    if (in && pct(in) <= 50.0 && !in->typ.overruns && sp(in) <= 70.0) {
         take(in, 1, 1);
-        *why = "inline: max " + std::to_string((int)pct(in)) + " % <= 50 %";
-    } else if (w1 && pct(w1) <= 70.0 && !w1->c.misses) {
+        *why = "inline: typical p99 " + std::to_string((int)pct(in)) + " % <= 50 %";
+    } else if (w1 && pct(w1) <= 70.0 && !w1->typ.misses && sp(w1) <= 85.0) {
         take(w1, 0, 1);
-        *why = "worker wdelay=1: max " + std::to_string((int)pct(w1)) + " % <= 70 %, no misses";
+        *why = "worker wdelay=1: typical p99 " + std::to_string((int)pct(w1)) + " % <= 70 %, no misses, sp99 " +
+               std::to_string((int)sp(w1)) + " % <= 85 %";
     } else if (w2) {
         take(w2, 0, 2);
-        L.heavy = pct(w2) > 90.0 || w2->c.misses > 0;
-        *why = "worker wdelay=2: max " + std::to_string((int)pct(w2)) + " %, misses " + std::to_string(w2->c.misses) +
-               (L.heavy ? " -> heavy" : "");
+        *why = "worker wdelay=2: typical p99 " + std::to_string((int)pct(w2)) + " %, sp99 " + std::to_string((int)sp(w2)) + " %";
+        if (sp(w2) > 100.0) {
+            L.heavy = true;
+            *why += " > 100 %: not admissible without measure=1 -> heavy";
+        }
     } else if (w1) {
         take(w1, 0, 1);
         L.heavy = true;
         *why = "only worker wdelay=1 admitted -> heavy";
     } else if (in) {
         take(in, 1, 1);
-        L.heavy = pct(in) > 90.0;
         *why = "only inline admitted";
     } else {
         L.heavy = true;
         *why = "not admitted anywhere";
+        return L;
     }
+    const RunResult *chosen = L.core ? in : L.wdelay == 1 ? w1 : w2;
+    if (L.core == 0 && L.wdelay == 2 && (L.sp99 > 0.9 * budget || chosen->typ.misses + chosen->stress.misses > 0)) {
+        L.heavy = true;
+        *why += ", heavy (stress p99 " + std::to_string((int)(100 * L.sp99 / budget)) + " %, misses " +
+                std::to_string(chosen->typ.misses + chosen->stress.misses) + ")";
+    }
+    L.spike = L.max > budget;
     return L;
 }
 
@@ -418,22 +504,26 @@ int cmd_profile(const ProfileOpts &o)
         throw std::runtime_error(std::string("profile: firmware without D H (cycle stats): ") + e.what());
     }
     std::string path = o.out.empty() ? profile_path(o.dsp_dir, rate, block, dma) : o.out;
-    // the plugin list: the board's registry, intersected with ours (stimulus needs the descriptor)
     std::vector<std::string> names = o.plugins;
     if (o.all) {
         names.clear();
         for (auto &n : ctl.dsp_plugins())
             names.push_back(n);
     }
+    // the global settings to restore afterwards
     amyx::AudioSettings saved = ctl.audio();
-    amyx::KeyValues saved_opts = ctl.dsp_options();
-    std::string saved_wdelay = saved_opts.count("wdelay") ? saved_opts["wdelay"] : "1";
+    amyx::KeyValues so = ctl.dsp_options();
+    auto opt = [&](const char *k, const char *d) { return so.count(k) ? so[k] : std::string(d); };
+    std::string restore = "cap=" + opt("cap", "src") + " bend=" + opt("bend", "2") + " tempo=" + opt("tempo", "120") +
+                          " delay=" + opt("delay", "auto") + " wdelay=" +
+                          (opt("wdelay_src", "profile") == "manual" ? opt("wdelay", "1") : std::string("auto"));
     ctl.audio_set("mix=usb_only;ch34=off");
     printf("profile: %s fw %s (%s), %u Hz, block %u x %u DMA, budget %.0f cycles/block -> %s\n", board->id.c_str(),
            bi.firmware.c_str(), bi.date.c_str(), rate, block, dma, budget, path.c_str());
-    std::vector<std::string> hdr;
-    std::map<std::string, ProfileLine> existing = read_profile(path, &hdr);
-    std::map<std::string, ProfileLine> out = existing;
+    printf("  (restores afterwards: %s; mix=%s ch34=%s source=%s)\n", restore.c_str(), saved.mix.c_str(), saved.ch34.c_str(),
+           saved.source.c_str());
+    std::map<std::string, ProfileLine> existing = read_profile(path), measured;
+    std::vector<std::string> findings;
     int regress = 0;
     for (auto &nm : names) {
         const amyx_dsp_plugin_t *p = nullptr;
@@ -452,21 +542,22 @@ int cmd_profile(const ProfileOpts &o)
             if (!o.configs.empty() && std::find(o.configs.begin(), o.configs.end(), ci + 1) == o.configs.end())
                 continue;
             RunResult r = board_run(ctl, synth, *board, p, c[0], c[1], o, budget);
-            if (!r.admitted)
+            if (!r.admitted) {
                 printf("  %-9s refused: %s\n", r.config.c_str(), r.why.c_str());
-            else
-                printf("  %-9s mean %6.1f %%  p99 %6.1f %%%s  max %6.1f %%  (%.0f / %.0f / %.0f cyc)  misses %lu  overruns %lu  "
-                       "blocks %lu\n",
-                       r.config.c_str(), 100 * r.c.mean / budget, 100 * r.c.p99 / budget, r.c.p99_known ? "" : "?",
-                       100 * r.c.max / budget, r.c.mean, r.c.p99, r.c.max, r.c.misses, r.c.overruns, r.c.blocks);
+            } else {
+                printf("  %s\n", r.config.c_str());
+                print_cycles("typical", r.typ, budget);
+                print_cycles("stress", r.stress, budget);
+            }
             runs.push_back(r);
         }
         std::string why;
         ProfileLine L = derive(nm, runs, budget, &why, o.rule);
-        L.spike = L.max > budget;
-        if (L.spike)
-            printf("  note: reconfiguration/worst-case spike: max %.0f %% of the block (%.1f blocks)\n", 100 * L.max / budget,
-                   L.max / budget);
+        if (L.spike) {
+            printf("  note: spike: max %.0f %% of the block (%.1f blocks)\n", 100 * L.max / budget, L.max / budget);
+            findings.push_back(nm + " spike " + std::to_string((long)L.max) + " cycles (" +
+                               std::to_string((int)(100 * L.max / budget)) + " % of the block)");
+        }
         printf("  -> %s   (%s)\n", fmt_line(L).c_str(), why.c_str());
         if (o.check) {
             auto it = existing.find(nm);
@@ -475,40 +566,45 @@ int cmd_profile(const ProfileOpts &o)
             } else {
                 const ProfileLine &E = it->second;
                 auto rel = [](double a, double b) { return b > 0 ? (a - b) / b : 0.0; };
-                double dm = rel(L.mean, E.mean), dx = rel(L.max, E.max), dp = rel(L.p99, E.p99);
-                bool bad = dm > 0.15 || dx > 0.15 || dp > 0.25 || L.core != E.core || L.wdelay != E.wdelay;
-                printf("  check: mean %+.0f %%, p99 %+.0f %%, max %+.0f %% vs the profile; defaults %s%s\n", 100 * dm, 100 * dp,
-                       100 * dx, (L.core == E.core && L.wdelay == E.wdelay) ? "unchanged" : "CHANGED",
-                       bad ? "  -> WARN regression" : "");
+                double dm = rel(L.mean, E.mean), dx = rel(L.max, E.max), dp = rel(L.p99, E.p99), ds = rel(L.sp99, E.sp99);
+                bool bad = dm > 0.15 || dx > 0.15 || dp > 0.25 || ds > 0.25 || L.core != E.core || L.wdelay != E.wdelay;
+                printf("  check: mean %+.0f %%, p99 %+.0f %%, sp99 %+.0f %%, max %+.0f %% vs the profile; defaults %s%s\n",
+                       100 * dm, 100 * dp, 100 * ds, 100 * dx,
+                       (L.core == E.core && L.wdelay == E.wdelay) ? "unchanged" : "CHANGED", bad ? "  -> WARN regression" : "");
                 regress += bad;
             }
         }
-        out[nm] = L;
+        bool any = false;
+        for (auto &r : runs)
+            any |= r.admitted && r.typ.ok;
+        if (any)
+            measured[nm] = L;
+        else
+            printf("  (not measured: the existing line, if any, is kept)\n");
     }
-    // restore
-    try { ctl.dsp_options("wdelay=" + saved_wdelay); } catch (...) {}
+    // restore the global settings
+    try { ctl.dsp_options(restore); } catch (const std::exception &e) { fprintf(stderr, "restore: %s\n", e.what()); }
     try { ctl.audio_set("mix=" + saved.mix + ";ch34=" + saved.ch34 + ";source=" + saved.source); } catch (...) {}
     if (o.write) {
         time_t now = time(nullptr);
         char date[32];
         strftime(date, sizeof date, "%Y-%m-%d", localtime(&now));
-        std::ofstream f(path);
-        f << "# AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): " << rate << " Hz, block " << block << " x "
-          << dma << " DMA, budget " << (long)budget << " cycles/block (240 MHz)\n";
-        f << "# measured " << date << " by amyx-dsp profile, fw " << bi.firmware << " (" << bi.date << "), part "
-          << bi.partition << "\n";
-        f << "# <plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   (cycles "
-             "per block; placement on " << o.rule << ": <= 50 % inline, <= 70 % worker wdelay=1, else wdelay=2; heavy: "
-             "> 90 % or misses at wdelay=2; spike: max > 100 % of the block, i.e. a reconfiguration spike)\n";
-        for (auto &e : out)
-            if (e.second.spike)
-                f << "# finding: " << e.second.plugin << " reconfiguration spike " << (long)e.second.max << " cycles ("
-                  << (int)(100 * e.second.max / budget) << " % of the block) -- see spike notes\n";
+        std::vector<std::string> hdr = {
+            "# AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): " + std::to_string(rate) + " Hz, block " +
+                std::to_string(block) + " x " + std::to_string(dma) + " DMA, budget " + std::to_string((long)budget) +
+                " cycles/block (240 MHz)",
+            "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "
+            "(cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline, <= 70 % worker wdelay=1, "
+            "else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max "
+            "> 100 % of the block)"};
         for (auto &n : o.notes)
-            f << "# finding: " << n << "\n";
-        for (auto &e : out)
-            f << fmt_line(e.second) << "\n";
-        printf("wrote %s (%zu plugins)\n", path.c_str(), out.size());
+            hdr.push_back("# finding: " + n);
+        std::string ml = "# measured " + std::string(date) + " by amyx-dsp profile (" + std::to_string(measured.size()) +
+                         " plugins this run), fw " + bi.firmware + " (" + bi.date + "), part " + bi.partition;
+        write_merged(path, measured, hdr, ml);
+        printf("wrote %s (merged: %zu plugins measured)\n", path.c_str(), measured.size());
+        for (auto &f : findings)
+            printf("  finding (not written automatically; add as '# finding:' if it stays): %s\n", f.c_str());
     }
     return regress ? 5 : 0;
 }
@@ -528,7 +624,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
     for (unsigned dma : {4u, 3u, 2u, 6u}) {
         std::string pth = profile_path(o.dsp_dir, g_sr, o.n, dma);
         if (std::ifstream(pth)) {
-            prof = read_profile(pth, nullptr);
+            prof = read_profile(pth);
             ppath = pth;
             break;
         }
@@ -572,25 +668,43 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             h.process_block(ip, op, o.n);
             t[b] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count();
         }
-        std::vector<double> s = t;
-        std::sort(s.begin(), s.end());
-        double mean = 0;
-        for (double x : t)
-            mean += x;
-        mean /= (double)blocks;
-        double p99 = s[(size_t)(0.99 * (double)blocks)], mx = s.back();
-        printf("  %-16s host  mean %7.0f ns  p99 %7.0f  max %8.0f  (%4.1f %% of the block)\n", nm.c_str(), mean, p99, mx,
-               100 * mean / budget_ns);
+        double t_stress = secs + 1.0;
+        for (auto &ph : sc.phases())
+            if (ph.second == "stress")
+                t_stress = ph.first;
+        size_t bs = std::min(blocks, (size_t)(t_stress * g_sr / o.n));
+        struct St3 {
+            double mean = 0, p99 = 0, max = 0;
+        };
+        auto stats = [&](size_t b0, size_t b1) {
+            St3 r;
+            if (b1 <= b0)
+                return r;
+            std::vector<double> v(t.begin() + (long)b0, t.begin() + (long)b1);
+            for (double x : v)
+                r.mean += x;
+            r.mean /= (double)v.size();
+            std::sort(v.begin(), v.end());
+            r.p99 = v[(size_t)(0.99 * (double)(v.size() - 1))];
+            r.max = v.back();
+            return r;
+        };
+        St3 ty = stats(0, bs), stz = bs < blocks ? stats(bs, blocks) : ty;
+        double mx = std::max(ty.max, stz.max);
+        printf("  %-16s host  typical mean %7.0f ns  p99 %7.0f | stress p99 %7.0f | max %8.0f  (%4.1f %% of the block)\n",
+               nm.c_str(), ty.mean, ty.p99, stz.p99, mx, 100 * ty.mean / budget_ns);
         if (med > 0)
-            printf("  %-16s ESP est mean %6.0f  p99 %6.0f cyc  (%4.1f / %4.1f %%, ratio %.1fx)\n", "", mean * med * 0.24,
-                   p99 * med * 0.24, 100 * mean * med / budget_ns, 100 * p99 * med / budget_ns, med);
+            printf("  %-16s ESP est mean %6.0f  p99 %6.0f  sp99 %6.0f cyc  (%4.1f / %4.1f / %4.1f %%, ratio %.1fx)\n", "",
+                   ty.mean * med * 0.24, ty.p99 * med * 0.24, stz.p99 * med * 0.24, 100 * ty.mean * med / budget_ns,
+                   100 * ty.p99 * med / budget_ns, 100 * stz.p99 * med / budget_ns, med);
         auto it = prof.find(nm);
         if (it != prof.end()) {
             const ProfileLine &L = it->second;
-            printf("  %-16s board mean %6.0f  p99 %6.0f  max %6.0f cyc  (%4.1f / %4.1f / %4.1f %%)  core=%d wdelay=%d%s;  "
-                   "board/host: %.1fx (mean), the calibration's %.1fx\n",
-                   "", L.mean, L.p99, L.max, 100 * L.mean / budget_cyc, 100 * L.p99 / budget_cyc, 100 * L.max / budget_cyc,
-                   L.core, L.wdelay, L.heavy ? " heavy" : "", L.mean / 0.24 / mean, med);
+            printf("  %-16s board mean %6.0f  p99 %6.0f  sp99 %6.0f  max %6.0f cyc  (%4.1f / %4.1f / %4.1f / %4.1f %%)  "
+                   "core=%d wdelay=%d%s;  board/host: %.1fx (mean), the calibration's %.1fx\n",
+                   "", L.mean, L.p99, L.sp99, L.max, 100 * L.mean / budget_cyc, 100 * L.p99 / budget_cyc,
+                   100 * L.sp99 / budget_cyc, 100 * L.max / budget_cyc, L.core, L.wdelay, L.heavy ? " heavy" : "",
+                   L.mean / 0.24 / ty.mean, med);
         }
     }
     return 0;

@@ -61,6 +61,7 @@ typedef struct {
     volatile uint8_t h_reset;   // set by control, applied by the executing thread
     volatile uint32_t h_miss;   // worker misses since the last D H R
     uint8_t core_src;           // 0 default, 1 profile, 2 manual (D A core=)
+    uint8_t measure;            // loaded with D A measure=1 (profiling: admission ignored the profile)
     uint32_t est_noise;         // the load-time noise measurement (est = max(this, profile max))
     // background preparation (API v4): served by the dsp_bg task (core 0, lowest priority)
     volatile uint32_t bg_busy;  // the bg task is inside background() for this slot
@@ -103,13 +104,17 @@ uint32_t dsp_hist_edge(int bucket);                     // upper edge (cycles) o
 // Profile table (generated from dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt)
 typedef struct {
     const char *name;
-    uint32_t mean, p99, max;
+    uint32_t mean, p99;     // p99: typical use (placement came from it)
+    uint32_t sp99;          // stress-phase p99, 0 = not in the profile
+    uint32_t max;
     uint8_t core, wdelay, heavy;
     uint8_t spike;          // reconfiguration (model/engine change) spikes above max
     uint32_t spike_cyc;     // their size, cycles (0 = unknown)
 } amyx_dsp_profile_t;
 extern const amyx_dsp_profile_t amyx_dsp_profiles[];
 extern const uint32_t amyx_dsp_profiles_n;
+// the profile cost used for admission: sp99 if present, else p99
+static inline uint32_t dsp_prof_adm(const amyx_dsp_profile_t *pr) { return pr->sp99 ? pr->sp99 : pr->p99; }
 extern const char *const amyx_dsp_profile_file;   // "" if none
 const amyx_dsp_profile_t *dsp_find_profile(const char *name);
 extern volatile uint8_t dsp_wdelay_manual;   // 0 = from the loaded worker slots' profiles

@@ -340,11 +340,13 @@ run; each instance can be in one slot at a time), plus the built-in test plugin 
 
 **Per-plugin profiles** (`tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, compiled
 in for the matching build; written by `amyx-test dsp profile`): one line per plugin,
-`<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]` (cycles per
-block; `spike`: reconfigurations such as model/engine changes cost more than a block; other
+`<plugin> mean=<cyc> p99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [sp99=<cyc>] [heavy] [spike=<cyc> spike]` (cycles per
+block; `p99`: typical use, from which the runner derives `core`/`wdelay`; `sp99`: the p99 of the
+stress phase; `spike`: reconfigurations such as model/engine changes cost more than a block; other
 `name[=n]` tokens are ignored).
 - `D A` without `core=` takes the profile's core (inline without a profile); `core=` overrides.
-- Admission uses max(profile p99, the load-time noise measurement); placement is decided on p99,
+- Admission uses max(profile sp99, or p99 without one, the load-time noise measurement); placement
+  (`core`/`wdelay`) is decided on the typical p99,
   since reconfiguration spikes make max meaningless. `spike` plugins get a warning on load.
 - The worker deadline is the largest profile `wdelay` of the loaded worker slots (re-evaluated
   on load and unload, a one-block time step if it changes); `D O wdelay=1|2` overrides it,
@@ -405,8 +407,8 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `C` `X` | `o<ch>` \| `i<ch>` | clear one calibration (RAM): the `C L` text |
 | `D` `L` | | `n=;plugins=<name>:<category>:<ver>,...;slots=4;block=;budget=<cycles>;mem=;fast=;psram=` (native) |
 | `D` `P` | `<plugin>` | `name=;cat=;ver=;license=;desc=;api=;events=<nbtmsr>;presets=<n>[:a\|b];p<i>=<name>,<unit>,<min>,<max>,<def>,<flags>` |
-| `D` `S` | | per slot `s<i>=<plugin>,cat=,core=,mode=ser\|par,state=,bypass=,auto=,fwd=,est=,mean=,max=,over=,miss=,autocount=,qdrop=,fade=` (or `s<i>=-`); `total=;worker=;miss=;over=;cap=;bend=` |
-| `D` `A` | `<slot> <plugin> [core=0\|1] [mode=par] [fwd=1] [<param>=<value>...]` | `ok slot=.. est=<%>` or `error: over budget ...` / `needs mem ...` |
+| `D` `S` | | per slot `s<i>=<plugin>,cat=,core=,mode=ser\|par,state=,bypass=,auto=,fwd=,est=,mean=,max=,over=,miss=,autocount=,qdrop=,fade=,...,profiling=0\|1` (or `s<i>=-`); `total=;worker=;miss=;over=;cap=;bend=` |
+| `D` `A` | `<slot> <plugin> [core=0\|1] [mode=par] [fwd=1] [measure=1] [<param>=<value>...]` | `ok slot=.. est=<%>` or `error: over budget ...` / `needs mem ...`; `measure=1` (profiling runs): admission ignores the profile (noise estimate only), worker limit 100 % |
 | `D` `U` / `Z` | `<slot>` | unload / reset the plugin's state (tails) |
 | `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` |
 | `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |

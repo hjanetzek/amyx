@@ -135,6 +135,20 @@ void Schedule::add_script_line(const std::string &raw, int ln)
         x.gen = Timed::Steps;
         x.e.type = Event::SetParam;
         x.slot_param = sp;
+    } else if (cmd == "phase") {
+        std::string nm;
+        if (!(s >> nm))
+            throw std::runtime_error("line " + std::to_string(ln) + ": phase <name>");
+        phases_.push_back({t, nm});
+        std::stable_sort(phases_.begin(), phases_.end());
+        return;
+    } else if (cmd == "wiggle") {
+        std::string sl;
+        if (!(s >> sl >> x.interval >> x.count) || x.interval <= 0)
+            throw std::runtime_error("line " + std::to_string(ln) + ": wiggle <slot> <interval> <count>");
+        x.gen = Timed::Wiggle;
+        x.e.type = Event::SetParam;
+        x.slot_param = sl + ".*";
     } else if (cmd == "presets") {
         std::string sl;
         if (!(s >> sl >> x.interval) || x.interval <= 0)
@@ -257,6 +271,15 @@ void Schedule::add_midi_file(const std::string &path)
     sorted_ = false;
 }
 
+static Timed b_copy(const Timed &x, int slot)
+{
+    Timed b = x;
+    b.e.slot = (int16_t)slot;
+    b.slot_param.clear();
+    b.gen = Timed::None;
+    return b;
+}
+
 void Schedule::resolve(SlotHost &h)
 {
     std::vector<Timed> out;
@@ -300,6 +323,32 @@ void Schedule::resolve(SlotHost &h)
             idx.push_back((uint32_t)k);
         }
         double t = x.t;
+        if (x.gen == Timed::Wiggle) {
+            std::vector<uint32_t> cont;
+            for (uint32_t k : idx)
+                if (!(p->params[k].flags & AMYX_DSP_PARAM_STEPPED))
+                    cont.push_back(k);
+            for (int c = 0; c < x.count && !cont.empty(); c++) {
+                uint32_t k = cont[(size_t)c % cont.size()];
+                const amyx_dsp_param_t &q = p->params[k];
+                float d = 0.1f * (q.max - q.min) * ((c / (int)cont.size()) % 2 ? -1.0f : 1.0f);
+                float a = q.def, b = q.def + d;
+                b = b < q.min ? q.min : b > q.max ? q.max : b;
+                Timed y = b_copy(x, s);
+                y.e.index = (uint16_t)k;
+                y.ramp = true;
+                y.t = x.t + c * x.interval;
+                y.from = a;
+                y.to = b;
+                y.dur = 1.0;
+                out.push_back(y);
+                y.t += 1.5;
+                y.from = b;
+                y.to = a;
+                out.push_back(y);
+            }
+            continue;
+        }
         for (uint32_t k : idx) {
             const amyx_dsp_param_t &q = p->params[k];
             Timed y = b;
@@ -309,6 +358,8 @@ void Schedule::resolve(SlotHost &h)
                 y.from = q.min + (q.max - q.min) * x.from;
                 y.to = q.min + (q.max - q.min) * x.to;
                 out.push_back(y);
+            } else if (x.gen == Timed::Wiggle) {
+                // handled below (round robin over the continuous params)
             } else if (x.gen == Timed::Steps) {
                 int lo = (int)ceilf(q.min), hi = (int)floorf(q.max);
                 for (int v = lo; v <= hi && v - lo < 256; v++) {
@@ -373,6 +424,8 @@ void Schedule::run_until(SlotHost &h, uint64_t frame, const std::function<void(c
 
 void Schedule::scale_time(double f)
 {
+    for (auto &ph : phases_)
+        ph.first *= f;
     for (auto &x : ev_) {
         x.t *= f;
         x.dur *= f;

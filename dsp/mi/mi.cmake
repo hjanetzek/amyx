@@ -64,6 +64,11 @@ function(amyx_mi_build)
     endif()
     execute_process(COMMAND ${Python3_EXECUTABLE} ${AMYX_MI_DIR}/tools/mi_prepare.py --src ${M_SRC} --family ${family} --out ${ub}
                     OUTPUT_VARIABLE out RESULT_VARIABLE rc)
+    # the staging runs at configure time: re-configure when the script or a patched source changes
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AMYX_MI_DIR}/tools/mi_prepare.py
+                 ${M_SRC}/eurorack/${family}/test/makefile ${M_SRC}/eurorack/plaits/dsp/dsp.h
+                 ${M_SRC}/eurorack/plaits/dsp/voice.h ${M_SRC}/eurorack/plaits/dsp/voice.cc
+                 ${M_SRC}/eurorack/rings/resources.h ${M_SRC}/eurorack/rings/resources.cc)
     if(rc)
       message(FATAL_ERROR "mi: ${name}: staging failed")
     endif()

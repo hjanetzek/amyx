@@ -18,6 +18,11 @@
 //                                                         (*stepped: all stepped params, one
 //                                                         after another), then back to the default
 //   1.0  presets <slot> <interval>                       every preset in turn
+//   1.0  wiggle <slot> <interval> <count>                 "occasional tweaks": every interval one
+//                                                         continuous param (round robin) ramps over
+//                                                         1 s to a +-10 % offset and back
+//  30.0  phase <name>                                     a phase boundary (profile runner: the
+//                                                         stats of each phase separately)
 // <slot> is a slot label (the plugin name unless renamed with -p name@label) or its index.
 #pragma once
 
@@ -38,8 +43,9 @@ struct Timed {
     float from = 0, to = 0;
     double dur = 0;
     // generic forms (expanded by resolve())
-    enum Gen : uint8_t { None, Sweep, Steps, Presets } gen = None;
+    enum Gen : uint8_t { None, Sweep, Steps, Presets, Wiggle } gen = None;
     double interval = 0;
+    int count = 0;
 };
 
 class Schedule {
@@ -56,10 +62,13 @@ class Schedule {
     void run_until(SlotHost &h, uint64_t frame, const std::function<void(const Event &)> &sink);
     double end_time() const;
     void scale_time(double f);   // all times and durations x f (compress a stimulus script)
+    // "phase" lines: (start time, name), in order
+    const std::vector<std::pair<double, std::string>> &phases() const { return phases_; }
     size_t size() const { return ev_.size(); }
 
   private:
     std::vector<Timed> ev_;
+    std::vector<std::pair<double, std::string>> phases_;
     std::vector<Timed> active_ramps_;
     size_t next_ = 0;
     bool sorted_ = false;

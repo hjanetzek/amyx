@@ -35,10 +35,13 @@ const size_t kReverbWords = 32768;            // the module's reverb_buffer (one
 // Part is configured off the audio thread instead; at the swap block the playing Part fades out
 // over kFadeChunks chunks (2 x 16 frames) and the shadow takes over (it starts silent: a
 // resonator bank of another structure can't inherit the old one's ringing).
-// kSwapBlocks 32 (21 ms at 48k/32): ~700k cycles + the Part::Init (reverb RAM clear) need ~11
-// blocks of the background task's ~40 % share of core 0 beside a 60 % worker; 32 gives ~3x
-// margin, and 21 ms is still well below a perceptible delay for a model switch.
-const uint32_t kSwapBlocks = 32;
+// kSwapBlocks 96 (64 ms at 48k/32): Part::Init (64 KiB reverb RAM clear in PSRAM) + the resonator
+// configuration cost ~750k cycles on the board, and the background task only gets core 0's
+// leftover -- with modal_res itself on the worker (~92 %) ~13k cycles/block, so ~58 blocks;
+// 96 blocks need only ~7.8k/block (5 % of core 0), 1.6x margin at the worst load. 64 ms is the
+// price of a glitch-free model/polyphony switch (the module itself re-initializes in place,
+// silencing the strings). (Board, 4g v4 run: 32 blocks gave 2 late swaps in 5.)
+const uint32_t kSwapBlocks = 96;
 const int kFadeChunks = 2;
 
 enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_COARSE, P_MODEL, P_POLY, P_CHORD, P_EXCITER, P_STRUM,

@@ -578,7 +578,7 @@ DspStatus Control::dsp_status()
 }
 
 std::string Control::dsp_load(int slot, const std::string &plugin, int core, bool parallel, bool forward,
-                              const std::string &init)
+                              const std::string &init, bool measure)
 {
     std::string a = "A" + std::to_string(slot) + " " + plugin;
     if (core >= 0)
@@ -587,6 +587,8 @@ std::string Control::dsp_load(int slot, const std::string &plugin, int core, boo
         a += " mode=par";
     if (forward)
         a += " fwd=1";
+    if (measure)
+        a += " measure=1";
     if (!init.empty())
         a += " " + init;
     return dsp_req(*this, a, std::chrono::milliseconds(5000));
