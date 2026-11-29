@@ -345,12 +345,16 @@ static void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
         break;
     }
     case P_TIME: {
-        // RT60 estimate: the loop (2 x (2 AP + delay)) is ~0.53 s at any rate; gain krt per loop
+        // RT60 estimate: the loop (2 x (2 AP + delay)) is ~0.49 s at any rate and both halves
+        // apply krt, so the gain per loop is krt^2: RT60 = -3 loop_s / log10(krt^2). Measured
+        // (noise burst, lowpass 1, -5..-25 dB slope): time 0.5 2.40 s (est. 2.41), 0.7 4.35 s
+        // (4.68), 0.85 8.9 s (10.3), 0.95 24 s (33) -- longer tails lose more in the int16
+        // tanks and the interpolated reads
         float loop_s = 0.0f;
         for (int k = 4; k < 10; k++)
             loop_s += (float)s->len[k];
         loop_s /= s->sr;
-        float t = v > 0.001f ? -3.0f * loop_s / log10f(v) : 0.0f;
+        float t = v > 0.001f ? -1.5f * loop_s / log10f(v) : 0.0f;
         snprintf(buf, len, "%.2f (RT60 ~%.1f s)", (double)v, (double)t);
         break;
     }

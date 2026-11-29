@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: MIT
  *
  * Ports, in index order (stable as long as the plugin only appends params):
- *   1. one control input per input param, in param order -- except "route": the LV2 wrapper
- *      always runs the plugin as an insert (stereo in -> stereo out), so route is fixed to the
- *      plugin's insert value and not a port
+ *   1. one control input per input param, in param order -- except
+ *      - "route": the LV2 wrapper always runs the plugin as an insert (stereo in -> stereo
+ *        out), so route is fixed to the plugin's insert value and not a port
+ *      - board-CV-only params (amyx_lv2_board_only): the wrapper has no CV inputs; the plugin
+ *        keeps their default
  *   2. "midi_in": atom sequence (MIDI, time:Position), if the plugin takes notes, MIDI or tempo
  *   3. "in_l", "in_r": audio inputs, unless bus_in is AMYX_DSP_BUS_NONE (oscillators)
  *   4. "out_l", "out_r": audio outputs
@@ -44,6 +46,19 @@ static inline int amyx_lv2_has_audio_in(const amyx_dsp_plugin_t *p)
     return !(p->bus_in & AMYX_DSP_BUS_NONE);
 }
 
+/* params that only mean something with the board's CV inputs (cv1_dest, cv2_dest): no port,
+ * the plugin keeps the default. AMYX_DSP_PARAM_CV; the name rule cv<digit>_* is the fallback for
+ * older plugins */
+static inline int amyx_lv2_board_only(const amyx_dsp_param_t *q)
+{
+#ifdef AMYX_DSP_PARAM_CV
+    if (q->flags & AMYX_DSP_PARAM_CV)
+        return 1;
+#endif
+    return q->name && q->name[0] == 'c' && q->name[1] == 'v' && isdigit((unsigned char)q->name[2]) &&
+           q->name[3] == '_';
+}
+
 /* the route value whose label contains "insert" (case-insensitive), else 0. mem: an
  * initialized instance (param_str may look at its state) */
 static inline int32_t amyx_lv2_insert_route(const amyx_dsp_plugin_t *p, uint32_t ri, void *mem)
@@ -76,6 +91,8 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, amyx_l
             L->route_param = (int32_t)i;
             continue;
         }
+        if (amyx_lv2_board_only(&p->params[i]))
+            continue;
         L->param_port[i] = (int32_t)k++;
     }
     L->midi_in = amyx_lv2_has_midi(p) ? (int32_t)k++ : -1;

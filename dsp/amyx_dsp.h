@@ -84,6 +84,9 @@ typedef struct {
                                             // in presets/state). Requires get_param. Output params
                                             // come after all input params, in their own group
                                             // ("Monitor").
+#define AMYX_DSP_PARAM_CV       (1u << 3)   // only meaningful with the board's CV inputs (e.g. a
+                                            // CV destination); hosts without CV (LV2) give it no
+                                            // control and leave it at its default
 
 // ---- Memory -----------------------------------------------------------------
 // A plugin never allocates. The host asks for sizes, then provides two zeroed,

@@ -300,9 +300,10 @@ static int cmd_list(const Opts &o)
                p->description);
         for (uint32_t i = 0; i < p->num_params; i++) {
             const amyx_dsp_param_t &q = p->params[i];
-            printf("    %2u %-12s %10g .. %-10g def %-8g %-3s%s%s%s  %s\n", i, q.name, (double)q.min, (double)q.max,
+            printf("    %2u %-12s %10g .. %-10g def %-8g %-3s%s%s%s%s  %s\n", i, q.name, (double)q.min, (double)q.max,
                    (double)q.def, q.unit, q.flags & AMYX_DSP_PARAM_LOG ? " log" : "",
                    q.flags & AMYX_DSP_PARAM_STEPPED ? " stepped" : "", q.flags & AMYX_DSP_PARAM_OUTPUT ? " OUTPUT" : "",
+                   q.flags & AMYX_DSP_PARAM_CV ? " cv-only" : "",
                    q.group ? q.group : "");
         }
         std::string ev;

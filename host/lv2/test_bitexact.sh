@@ -47,5 +47,53 @@ for sr in 48000 44100; do
         check "macro_osc $sr $m" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
             --script osc_$sr.txt --ref ref_osc_$sr.wav
     done
+    grep -v ' set ' osc_$sr.txt > oscn_$sr.txt   # events only: any period
+    "$D" offline -i sil_$sr.wav -o ref_oscn_$sr.wav -p macro_osc_0 --rate $sr -n 32 --script oscn_$sr.txt >/dev/null 2>&1
+    for m in "-n 7" "-n 300 --var"; do
+        check "macro_osc $sr $m (events only)" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
+            --script oscn_$sr.txt --ref ref_oscn_$sr.wav
+    done
+done
+# modal_res: audio in (exciter In L / In L+R / internal), notes, bend, strum, chord, and model /
+# polyphony changes (background preparation, swap 96 blocks later + crossfade). Control changes on
+# 4096-frame boundaries (every tested period sees them at a period start). Without a worker and
+# with a synchronous one the output is bit-exact; with a worker thread (realtime hosts) the swap
+# timing depends on the thread, so that run checks that every change arrives (mon_model_active).
+for sr in 48000 44100; do
+    "$H" --gen in3_$sr.wav $sr dup3   # L, R, L: usb3 = In L, usb4 = In R, adc_l = In L
+    "$H" --gen in_$sr.wav $sr
+    awk -v sr=$sr 'function t(k) { return k * 4096 / sr - 1e-8 }
+        BEGIN { printf "0.0503 note 48 100 0.3\n%.10f set 0.model 1\n0.4507 note 55 90 0.3\n", t(4);
+                printf "%.10f set 0.polyphony 2\n0.8011 note 60 100 0.4\n0.9013 note 64 100 0.4\n", t(8);
+                printf "1.0001 midi e0 00 50\n%.10f set 0.strum 1\n%.10f set 0.exciter 0\n", t(12), t(14);
+                printf "%.10f set 0.model 3\n%.10f set 0.exciter 2\n%.10f set 0.strum 0\n", t(17), t(20), t(20);
+                printf "1.7803 note 52 120 0.3\n%.10f set 0.chord 3\n%.10f set 0.model 4\n", t(23), t(23);
+                printf "2.1009 note 59 100 0.2\n" }' > mr_$sr.txt
+    "$D" offline -i in3_$sr.wav -o ref_mr_$sr.wav -p modal_res_0 --rate $sr -n 32 --in-map usb3,usb4,adc_l \
+        --set 0.route=1 --script mr_$sr.txt >/dev/null 2>&1
+    for m in "-n 32" "-n 256" "-n 4096 --max-block 4096" "-n 256 --worker sync" "-n 4096 --max-block 4096 --worker sync"; do
+        check "modal_res $sr $m" "$U/modal_res" --rate $sr -i in_$sr.wav -o o.wav --quant 1 $m \
+            --script mr_$sr.txt --ref ref_mr_$sr.wav
+    done
+    # events only (no control changes): bit-exact at any period, odd and variable ones too (MIDI
+    # after a period's last block start is carried to the next period)
+    grep -v ' set ' mr_$sr.txt > mrn_$sr.txt
+    "$D" offline -i in3_$sr.wav -o ref_mrn_$sr.wav -p modal_res_0 --rate $sr -n 32 --in-map usb3,usb4,adc_l \
+        --set 0.route=1 --set 0.exciter=2 --script mrn_$sr.txt >/dev/null 2>&1
+    for m in "-n 7" "-n 300 --var" "-n 33 --var"; do
+        check "modal_res $sr $m (events only)" "$U/modal_res" --rate $sr -i in_$sr.wav -o o.wav --quant 1 $m \
+            --set exciter=2 --script mrn_$sr.txt --ref ref_mrn_$sr.wav
+    done
+    for m in "-n 32" "-n 300 --var" "-n 4096 --max-block 4096"; do
+        out=$("$H" "$U/modal_res" --rate $sr -i in_$sr.wav -o o.wav --quant 1 $m --worker thread \
+              --script mr_$sr.txt --trace mon_model_active 2>&1)
+        seen=$(echo "$out" | sed -n 's/.*mon_model_active = \([0-9]*\) at.*/\1/p' | paste -sd' ')
+        if [ "$seen" = "0 1 3 4" ]; then
+            printf '  ok    modal_res %s %s --worker thread (models %s)\n' $sr "$m" "$seen"
+        else
+            printf '  FAIL  modal_res %s %s --worker thread: models seen "%s", want "0 1 3 4"\n' $sr "$m" "$seen"
+            fail=1
+        fi
+    done
 done
 exit $fail

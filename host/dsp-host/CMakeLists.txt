@@ -2,6 +2,9 @@
 # Included from ../CMakeLists.txt (add_subdirectory), or standalone: cmake -S dsp-host -B build-dsp
 #   -DAMYX_DSP_SANITIZE=ON   ASan + UBSan for plugins, harness and tests
 #   -DAMYX_DSP_REALTIME=OFF  no RtAudio/RtMidi/libamyx (offline, bench, tests only)
+#   -DAMYX_LV2_ONLY=ON       only the LV2 bundles (amyx-lv2gen + the wrapper modules) against the
+#                            core DSP library: no RtAudio/RtMidi/ALSA/libamyx, no tests; needs lv2.
+#                            `cmake --install` puts the bundles in <prefix>/lib/lv2 (AMYX_LV2_INSTALL_DIR)
 cmake_minimum_required(VERSION 3.16)
 if(NOT DEFINED PROJECT_NAME)
   project(amyx_dsp C CXX)
@@ -11,6 +14,11 @@ if(NOT DEFINED PROJECT_NAME)
 endif()
 option(AMYX_DSP_SANITIZE "Build plugins, harness and tests with ASan/UBSan" OFF)
 option(AMYX_DSP_REALTIME "Real-time mode (RtAudio/RtMidi, libamyx)" ON)
+option(AMYX_LV2_ONLY "Only the LV2 bundles, no RtAudio/RtMidi/ALSA/libamyx, no tests" OFF)
+if(AMYX_LV2_ONLY)
+  set(AMYX_DSP_REALTIME OFF CACHE BOOL "" FORCE)
+endif()
+include(GNUInstallDirs)
 
 # position-independent everywhere (host only): the plugins also link into LV2 modules (4h)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -208,6 +216,7 @@ if(AMYX_DSP_REALTIME)
   install(TARGETS amyx-dsp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+if(NOT AMYX_LV2_ONLY)
 add_executable(amyx-dsp-test tests/dsp_tests.cpp tests/whitebox_biquad_eq.c tests/whitebox_am_reverb.c)
 set_source_files_properties(tests/whitebox_biquad_eq.c tests/whitebox_am_reverb.c PROPERTIES
   COMPILE_OPTIONS "-std=c99;-Wno-unused-function" INCLUDE_DIRECTORIES "${DSP_DIR}")
@@ -231,17 +240,25 @@ add_custom_target(esp-lint COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/esp_lint.sh
 foreach(t ${AMYX_DSP_LOGUE_TARGETS})
   add_test(NAME dsp_${t} COMMAND amyx-dsp-test --so logue:$<TARGET_FILE:${t}> --third-party)
 endforeach()
+endif()   # NOT AMYX_LV2_ONLY
 
 # --- LV2 bundles (4h): one module per plugin = tools/amyboard-usbif/lv2/amyx_lv2.c + the plugin
 #     (pulled from amyx_dsp_host by its descriptor symbol), in ${CMAKE_BINARY_DIR}/lv2/<name>.lv2/;
-#     the TTL comes from `amyx-dsp lv2` (target lv2).
+#     the TTL comes from amyx-lv2gen (target lv2), which needs only the core DSP library.
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
   pkg_check_modules(LV2 QUIET lv2)
 endif()
-set(AMYX_DSP_LV2_PLUGINS "biquad_eq;am_reverb;macro_osc_0" CACHE STRING "plugins built as LV2 bundles")
-if(LV2_FOUND AND TARGET amyx-dsp)
+set(AMYX_DSP_LV2_PLUGINS "biquad_eq;am_reverb;macro_osc_0;modal_res_0" CACHE STRING "plugins built as LV2 bundles")
+if(AMYX_LV2_ONLY AND NOT LV2_FOUND)
+  message(FATAL_ERROR "AMYX_LV2_ONLY: the lv2 headers (pkg-config lv2) are required")
+endif()
+if(LV2_FOUND)
   set(_lv2_out ${CMAKE_BINARY_DIR}/lv2)
+  add_executable(amyx-lv2gen src/lv2gen_main.cpp src/lv2gen.cpp)
+  target_include_directories(amyx-lv2gen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2)
+  find_package(Threads REQUIRED)
+  target_link_libraries(amyx-lv2gen PRIVATE amyx_dsp_host Threads::Threads)
   set(_lv2_mods "")
   foreach(p ${AMYX_DSP_LV2_PLUGINS})
     string(REGEX REPLACE "_[0-9]+$" "" n ${p})
@@ -262,11 +279,13 @@ if(LV2_FOUND AND TARGET amyx-dsp)
     add_executable(lv2_offline ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/lv2_offline.cpp)
     target_include_directories(lv2_offline PRIVATE ${LILV_INCLUDE_DIRS} ${SNDFILE_INCLUDE_DIRS} ${LV2_INCLUDE_DIRS})
     target_link_libraries(lv2_offline PRIVATE ${LILV_LIBRARIES} ${SNDFILE_LIBRARIES})
-    if(BUILD_TESTING OR NOT DEFINED BUILD_TESTING)
+    if(TARGET amyx-dsp AND (BUILD_TESTING OR NOT DEFINED BUILD_TESTING))
       add_test(NAME lv2_bitexact COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/test_bitexact.sh $<TARGET_FILE:amyx-dsp>
                $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact)
     endif()
   endif()
-  add_custom_target(lv2 ALL COMMAND amyx-dsp lv2 --out ${_lv2_out} ${AMYX_DSP_LV2_PLUGINS}
-                    DEPENDS amyx-dsp ${_lv2_mods} COMMENT "LV2 bundles in ${_lv2_out}" VERBATIM)
+  add_custom_target(lv2 ALL COMMAND amyx-lv2gen --out ${_lv2_out} ${AMYX_DSP_LV2_PLUGINS}
+                    DEPENDS amyx-lv2gen ${_lv2_mods} COMMENT "LV2 bundles in ${_lv2_out}" VERBATIM)
+  set(AMYX_LV2_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/lv2 CACHE PATH "where cmake --install puts the LV2 bundles")
+  install(DIRECTORY ${_lv2_out}/ DESTINATION ${AMYX_LV2_INSTALL_DIR})
 endif()

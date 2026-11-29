@@ -46,9 +46,9 @@ const int kFadeChunks = 2;
 
 // Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
 // of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
-// coarse), Input (exciter, strum, input_gain, level), Setup (route).
+// coarse), Input (exciter, strum, input_gain, level), Setup (route, stereo).
 enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHORD, P_COARSE, P_EXCITER, P_STRUM,
-       P_IN_GAIN, P_LEVEL, P_ROUTE, P_MODEL_ACTIVE, P_N };   // P_MODEL_ACTIVE: output (v5)
+       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_N };   // P_MODEL_ACTIVE: output (v5)
 
 const amyx_dsp_param_t kParams[P_N] = {
     {"structure", "", 0.0f, 1.0f, 0.4f, 0, "Resonator"},
@@ -64,6 +64,12 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"input_gain", "", 0.0f, 4.0f, 1.0f, 0, "Input"},
     {"level", "", 0.0f, 1.0f, 1.0f, 0, "Input"},
     {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},       // 0 add to DAC, 1 insert on DAC, 2 USB IN 1/2
+    // the module's two outputs are odd/even partials (one voice) or odd/even voices; the even
+    // partials vanish with the excitation at the middle (position 0.5: the modal resonator's
+    // weights are exactly 1, 0, 1, 0 there), so one voice of Modal/FM Voice is lopsided as L/R.
+    // 0 odd -> L, even -> R (as the module with both outputs patched); 1 mono: their sum on both
+    // (as one output patched); 2 auto: mono for polyphony 1 of Modal and FM Voice, else odd/even
+    {"stereo", "", 0.0f, 2.0f, 2.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},
     // output (read-only, API v5): the resonator model actually playing (follows `model` and
     // `polyphony` kSwapBlocks blocks later: the shadow Part)
     {"model_active", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_OUTPUT, "Monitor"},
@@ -74,6 +80,12 @@ const char *const kModels[6] = {"Modal", "Sympathet.", "String", "FM Voice", "Sy
 const char *const kExc[3] = {"ADC L", "USB 3+4", "Internal"};
 const char *const kStrum[2] = {"Notes", "Onsets"};
 const char *const kRoute[3] = {"DAC Add", "DAC Insert", "USB IN"};
+const char *const kStereo[3] = {"Odd/Even", "Mono", "Auto"};
+// chord names (performance_state.chord -> the BRYAN_CHORDS table of rings/dsp/part.cc, which
+// rings/dsp/dsp.h enables): polyphony 1 and 2 play these chords; with 4 voices the table holds
+// two-note intervals instead
+const char *const kChords[11] = {"Oct", "5th", "sus4", "m", "m7", "m9", "m11", "6/9", "M9", "M7", "M"};
+const char *const kIntervals[11] = {"-Oct", "M2", "m3", "M3", "4th", "5th", "M6", "m7", "M7", "Oct", "+-Oct"};
 
 struct St {
     rings::Part part[2];
@@ -211,6 +223,11 @@ void render_chunk(St *s)
         s->in[i] += (i & 1) ? -1e-20f : 1e-20f;
     s->part[s->active].Process(ps, pa, s->in, s->out, s->aux, kChunk);
     float g = s->p[P_LEVEL];
+    int sm = (int)s->p[P_STEREO];
+    if (sm == 1 || (sm == 2 && s->active_poly == 0 &&
+                    (s->active_model == rings::RESONATOR_MODEL_MODAL || s->active_model == rings::RESONATOR_MODEL_FM_VOICE)))
+        for (size_t i = 0; i < kChunk; i++)
+            s->out[i] = s->aux[i] = s->out[i] + s->aux[i];
     if (s->fading) {   // fade-out of the playing Part before the swap
         float g0 = g * (float)s->fading / kFadeChunks, g1 = g * (float)(s->fading - 1) / kFadeChunks;
         for (size_t i = 0; i < kChunk; i++) {
@@ -340,7 +357,7 @@ uint32_t swap_stats(void *mem, uint32_t *late)
     return s->swaps.load(std::memory_order_relaxed);
 }
 
-void param_str(void *, uint32_t i, float v, char *buf, uint32_t len)
+void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
 {
     if (!buf || !len)
         return;
@@ -352,6 +369,8 @@ void param_str(void *, uint32_t i, float v, char *buf, uint32_t len)
     else if (i == P_EXCITER && k >= 0 && k < 3) t = kExc[k];
     else if (i == P_STRUM && k >= 0 && k < 2) t = kStrum[k];
     else if (i == P_ROUTE && k >= 0 && k < 3) t = kRoute[k];
+    else if (i == P_STEREO && k >= 0 && k < 3) t = kStereo[k];
+    else if (i == P_CHORD && k >= 0 && k < 11) t = (mem && (int)st(mem)->p[P_POLY] == 2) ? kIntervals[k] : kChords[k];
     if (t) {
         strncpy(buf, t, len - 1);
         buf[len - 1] = 0;

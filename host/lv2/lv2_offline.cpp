@@ -5,7 +5,12 @@
 //
 //   lv2_offline URI [-i in.wav] -o out.wav [--rate 48000] [-n HOSTBLOCK] [--max-block N]
 //               [--seconds S] [--set SYMBOL=V]... [--script FILE] [--var] [--quant N] [--ref REF.wav]
-//   lv2_offline --gen test.wav [RATE [silence]]   a deterministic 2.5 s stereo test signal (PCM16)
+//   lv2_offline --gen test.wav [RATE [silence|dup3]]   a deterministic 2.5 s test signal (PCM16;
+//               dup3: 3 channels L, R, L -- for `amyx-dsp offline --in-map usb3,usb4,adc_l`)
+//
+// --worker sync|thread: provide the LV2 worker (sync: work() inside schedule_work, as offline
+// hosts may; thread: a worker thread, as jalv). Without it the wrapper runs background() itself.
+// --trace SYMBOL: print the frames where that output port changes.
 //
 // --ref: compare the output with REF.wav sample by sample; exit 1 unless bit-identical.
 //
@@ -23,9 +28,15 @@
 #include <lv2/midi/midi.h>
 #include <lv2/options/options.h>
 #include <lv2/urid/urid.h>
+#include <lv2/worker/worker.h>
 #include <sndfile.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +72,72 @@ struct Ev {
     float v;
 };
 
+// the LV2 worker (--worker)
+struct Worker {
+    int mode = 0;   // 1 sync, 2 thread
+    LV2_Handle handle = nullptr;
+    const LV2_Worker_Interface *iface = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::vector<uint8_t>> jobs, responses;
+    std::thread th;
+    bool quit = false;
+    uint64_t done = 0;
+};
+
+static LV2_Worker_Status w_respond(LV2_Worker_Respond_Handle h, uint32_t size, const void *data)
+{
+    Worker *w = (Worker *)h;
+    std::lock_guard<std::mutex> g(w->mu);
+    w->responses.emplace_back((const uint8_t *)data, (const uint8_t *)data + size);
+    return LV2_WORKER_SUCCESS;
+}
+
+static LV2_Worker_Status w_schedule(LV2_Worker_Schedule_Handle h, uint32_t size, const void *data)
+{
+    Worker *w = (Worker *)h;
+    if (w->mode == 1) {
+        w->iface->work(w->handle, w_respond, w, size, data);
+        w->done++;
+        return LV2_WORKER_SUCCESS;
+    }
+    {
+        std::lock_guard<std::mutex> g(w->mu);
+        w->jobs.emplace_back((const uint8_t *)data, (const uint8_t *)data + size);
+    }
+    w->cv.notify_one();
+    return LV2_WORKER_SUCCESS;
+}
+
+static void w_thread(Worker *w)
+{
+    std::unique_lock<std::mutex> lk(w->mu);
+    for (;;) {
+        w->cv.wait(lk, [w] { return w->quit || !w->jobs.empty(); });
+        if (w->jobs.empty())
+            return;
+        std::vector<uint8_t> j = std::move(w->jobs.front());
+        w->jobs.pop_front();
+        lk.unlock();
+        w->iface->work(w->handle, w_respond, w, (uint32_t)j.size(), j.data());
+        lk.lock();
+        w->done++;
+    }
+}
+
+static void w_after_run(Worker *w)
+{
+    std::deque<std::vector<uint8_t>> r;
+    {
+        std::lock_guard<std::mutex> g(w->mu);
+        r.swap(w->responses);
+    }
+    for (auto &x : r)
+        w->iface->work_response(w->handle, (uint32_t)x.size(), x.data());
+    if (w->iface->end_run)
+        w->iface->end_run(w->handle);
+}
+
 static int die(const std::string &m)
 {
     fprintf(stderr, "lv2_offline: %s\n", m.c_str());
@@ -88,10 +165,11 @@ static bool read_wav(const std::string &p, std::vector<float> &l, std::vector<fl
 }
 
 // sine + noise, an impulse after 0.1 s of silence on L, a louder stretch on R
-static int gen(const std::string &p, int sr, bool silent)
+static int gen(const std::string &p, int sr, const std::string &mode)
 {
-    const int n = sr * 5 / 2;
-    std::vector<short> x((size_t)n * 2);
+    const int n = sr * 5 / 2, ch = mode == "dup3" ? 3 : 2;
+    const bool silent = mode == "silence";
+    std::vector<short> x((size_t)n * (size_t)ch);
     uint32_t rnd = 1;
     auto noise = [&]() {
         rnd = rnd * 1664525u + 1013904223u;
@@ -105,12 +183,14 @@ static int gen(const std::string &p, int sr, bool silent)
         if (i == 4800) l = 0.9;
         if (i >= 24000 && i < 30000) r *= 3;
         if (silent) l = r = 0;
-        x[(size_t)i * 2] = (short)std::lround(std::max(-1.0, std::min(1.0, l)) * 32767);
-        x[(size_t)i * 2 + 1] = (short)std::lround(std::max(-1.0, std::min(1.0, r)) * 32767);
+        x[(size_t)i * (size_t)ch] = (short)std::lround(std::max(-1.0, std::min(1.0, l)) * 32767);
+        x[(size_t)i * (size_t)ch + 1] = (short)std::lround(std::max(-1.0, std::min(1.0, r)) * 32767);
+        if (ch == 3)
+            x[(size_t)i * 3 + 2] = x[(size_t)i * 3];
     }
     SF_INFO so{};
     so.samplerate = sr;
-    so.channels = 2;
+    so.channels = ch;
     so.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16;
     SNDFILE *sf = sf_open(p.c_str(), SFM_WRITE, &so);
     if (!sf)
@@ -125,9 +205,10 @@ int main(int argc, char **argv)
     if (argc < 2)
         return die("usage: lv2_offline URI [-i in.wav] -o out.wav [--rate R] [-n N] [--max-block N] [--set S=V] [--script F] [--var]");
     if (!strcmp(argv[1], "--gen"))
-        return argc > 2 ? gen(argv[2], argc > 3 ? atoi(argv[3]) : 48000, argc > 4 && !strcmp(argv[4], "silence"))
-                        : die("--gen FILE [RATE [silence]]");
-    std::string uri = argv[1], in_path, out_path, script, ref;
+        return argc > 2 ? gen(argv[2], argc > 3 ? atoi(argv[3]) : 48000, argc > 4 ? argv[4] : "")
+                        : die("--gen FILE [RATE [silence|dup3]]");
+    std::string uri = argv[1], in_path, out_path, script, ref, trace;
+    Worker worker;
     double rate = 48000, seconds = 2.0;
     uint32_t hb = 32, maxb = 32, quant = 32;
     bool var = false;
@@ -149,6 +230,13 @@ int main(int argc, char **argv)
         else if (a == "--script") script = val();
         else if (a == "--var") var = true;
         else if (a == "--ref") ref = val();
+        else if (a == "--trace") trace = val();
+        else if (a == "--worker") {
+            std::string m = val();
+            worker.mode = m == "sync" ? 1 : m == "thread" ? 2 : 0;
+            if (!worker.mode)
+                return die("--worker sync|thread");
+        }
         else if (a == "--set") {
             std::string s = val();
             size_t eq = s.find('=');
@@ -232,10 +320,23 @@ int main(int argc, char **argv)
          map_uri(nullptr, LV2_ATOM__Int), &maxb_i},
         {LV2_OPTIONS_INSTANCE, 0, 0, 0, 0, nullptr}};
     LV2_Feature fmap = {LV2_URID__map, &map}, funmap = {LV2_URID__unmap, &unmap}, fopt = {LV2_OPTIONS__options, opts};
-    const LV2_Feature *feats[] = {&fmap, &funmap, &fopt, nullptr};
+    LV2_Worker_Schedule sched = {&worker, w_schedule};
+    LV2_Feature fwork = {LV2_WORKER__schedule, &sched};
+    const LV2_Feature *feats[] = {&fmap, &funmap, &fopt, worker.mode ? &fwork : nullptr, nullptr};
+    auto t0 = std::chrono::steady_clock::now();
     LilvInstance *inst = lilv_plugin_instantiate(pl, rate, feats);
+    double inst_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!inst)
         return die("instantiate failed");
+    fprintf(stderr, "instantiate: %.2f ms\n", inst_ms);
+    if (worker.mode) {
+        worker.handle = lilv_instance_get_handle(inst);
+        worker.iface = (const LV2_Worker_Interface *)lilv_instance_get_extension_data(inst, LV2_WORKER__interface);
+        if (!worker.iface)
+            worker.mode = 0;   // the plugin has no background work
+        else if (worker.mode == 2)
+            worker.th = std::thread(w_thread, &worker);
+    }
     uint32_t np = lilv_plugin_get_num_ports(pl);
     std::vector<float> ctl(np, 0.0f), mins(np), maxs(np), defs(np);
     lilv_plugin_get_port_ranges_float(pl, mins.data(), maxs.data(), defs.data());
@@ -320,10 +421,30 @@ int main(int argc, char **argv)
         std::copy(inl.begin() + (long)pos, inl.begin() + (long)(pos + n), bil.begin());
         std::copy(inr.begin() + (long)pos, inr.begin() + (long)(pos + n), bir.begin());
         lilv_instance_run(inst, n);
+        if (worker.mode)
+            w_after_run(&worker);
+        if (!trace.empty()) {
+            static float last = NAN;
+            auto it = sym2port.find(trace);
+            if (it != sym2port.end() && ctl[it->second] != last) {
+                printf("  trace %s = %g at frame %zu\n", trace.c_str(), ctl[it->second], pos + n);
+                last = ctl[it->second];
+            }
+        }
         std::copy(bol.begin(), bol.begin() + n, outl.begin() + (long)pos);
         std::copy(bor.begin(), bor.begin() + n, outr.begin() + (long)pos);
         pos += n;
     }
+    if (worker.mode == 2) {
+        {
+            std::lock_guard<std::mutex> g(worker.mu);
+            worker.quit = true;
+        }
+        worker.cv.notify_one();
+        worker.th.join();
+    }
+    if (worker.mode)
+        fprintf(stderr, "worker: %llu jobs\n", (unsigned long long)worker.done);
     lilv_instance_deactivate(inst);
     // monitor/meter outputs at the end
     for (auto &kv : sym2port)

@@ -5,9 +5,10 @@ The same plugin code that runs in the AMYboard DSP slots (`tulip/amyboard/dsp/`,
 
 - `amyx_lv2.c`: the wrapper, compiled once per plugin together with the plugin's objects.
 - `amyx_lv2_layout.h`: the port layout, shared by the wrapper and the TTL generator.
-- `amyx-dsp lv2 --out DIR [PLUGIN...]` (in `dsp-host/src/lv2gen.cpp`): writes each bundle's
-  `manifest.ttl`, `<name>.ttl`, `presets.ttl` (if the plugin has presets) and `models.json`
-  (macro_osc, modal_res).
+- `amyx-lv2gen --out DIR [PLUGIN...]` (`dsp-host/src/lv2gen.cpp`; also `amyx-dsp lv2`): writes
+  each bundle's `manifest.ttl`, `<name>.ttl`, `presets.ttl` (if the plugin has presets) and
+  `models.json` (macro_osc, modal_res). The `rdfs:comment` texts per param, the plugin names and
+  the models.json tables are side tables in `lv2gen.cpp`.
 - `lv2_offline.cpp`: a minimal lilv offline host, used for testing.
 - `test_bitexact.sh`: the ctest `lv2_bitexact`.
 
@@ -18,11 +19,21 @@ pkg-config package; `lv2_offline` and the test also need `lilv-0` and `sndfile`.
 
 ```
 cmake -B build tools/amyboard-usbif && cmake --build build
-ls build/lv2/            # biquad_eq.lv2  am_reverb.lv2  macro_osc.lv2
+ls build/lv2/            # biquad_eq.lv2  am_reverb.lv2  macro_osc.lv2  modal_res.lv2
 LV2_PATH=$PWD/build/lv2:/usr/lib/lv2 lv2lint https://github.com/hjanetzek/amyboard/dsp/biquad_eq
 ```
 
-`-DAMYX_DSP_LV2_PLUGINS="biquad_eq;am_reverb;macro_osc_0"` selects the plugins. Use registry
+For packaging the plugins alone, `-DAMYX_LV2_ONLY=ON` builds only the generator and the
+bundles against the core DSP library. It needs nothing but the lv2 headers: no RtAudio,
+RtMidi, ALSA or libamyx, and no tests. It works on the top-level or on `dsp-host/` directly.
+`cmake --install` puts the bundles in `<prefix>/<libdir>/lv2` (`AMYX_LV2_INSTALL_DIR`):
+
+```
+cmake -S tools/amyboard-usbif -B build-lv2 -DAMYX_LV2_ONLY=ON && cmake --build build-lv2
+DESTDIR=$pkgdir cmake --install build-lv2 --prefix /usr
+```
+
+`-DAMYX_DSP_LV2_PLUGINS="biquad_eq;am_reverb;macro_osc_0;modal_res_0"` selects the plugins. Use registry
 names; an instance suffix such as `_0` is dropped from the bundle name.
 
 ## URIs
@@ -32,8 +43,13 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
 
 ## Ports (in index order)
 
-1. One control input per input param, in param order. `route` is the exception: the wrapper
-   always runs a plugin as an insert, so `route` is fixed to its insert value and has no port.
+1. One control input per input param, in param order, with two exceptions:
+   - `route`: the wrapper always runs a plugin as an insert, so `route` is fixed to its insert
+     value and has no port.
+   - Board-CV-only params, such as macro_osc's `cv1_dest`/`cv2_dest`: the wrapper has no CV
+     inputs, so these have no port and the plugin keeps their default. The rule is
+     `amyx_lv2_board_only()`: params named flagged `AMYX_DSP_PARAM_CV` (API v5, flags bit 8; set on
+     macro_osc's `cv1_dest`/`cv2_dest`), or, for older plugins, named `cv<digit>_*`.
 2. `midi_in`: an atom sequence carrying MIDI and `time:Position` (for bpm). It exists if the
    plugin takes notes, MIDI, bend or tempo.
 3. `in_l`, `in_r`: present unless the plugin has no audio input (oscillators).
@@ -56,7 +72,9 @@ The wrapper behaves like the board's slot host:
   host's `bufsz:maxBlockLength` is smaller). The blocks lie on a 32-frame grid that runs
   across `run()` calls.
 - MIDI and time events apply at the start of the first block at or after their frame. That
-  is the board's MIDI timing: at most 0.67 ms late at 48 kHz.
+  is the board's MIDI timing: at most 0.67 ms late at 48 kHz. Control port changes apply at
+  the first block start in the period. Events after a period's last block start are queued
+  for the next block start, in the next `run()`.
 - Things that count in blocks therefore mean the same time as on the board: `swap_blocks`
   for macro_osc's model changes, and per-block smoothing.
 - `background()` runs on the host's LV2 worker if there is one, concurrent with `run()`.
@@ -64,6 +82,21 @@ The wrapper behaves like the board's slot host:
 - Inputs are copied before processing, so in-place buffers are safe. The input feeds every
   input bus. The DAC busses, which become the outputs, are pre-filled with the input (the
   board's dry insert route), or with silence for oscillators.
+
+## modal_res
+
+- **Plugin class.** It is `lv2:SimulatorPlugin`, which zynthian lists as Audio Effect >
+  Simulator. It is not an instrument, because zynthian makes an `InstrumentPlugin` a
+  "MIDI Synth", and a synth slot never gets the chain's audio input.
+- **Use in zynthian.** As an audio effect it resonates the chain's audio: an audio input
+  chain, or a synth placed before it. With `strum` = onsets and `coarse` setting the pitch,
+  it plays without MIDI. Notes reach an audio effect only through a MIDI tool in the chain.
+- **Ports and labels.** In L and R feed the exciter. The `exciter` labels are "In L",
+  "In L+R" and "Internal".
+- **Output.** `route` is fixed to the board's "DAC Insert", so the output is the resonator
+  only, with no dry signal.
+- **Model and polyphony changes** are prepared in the background and crossfade in after
+  96 blocks (64 ms).
 
 As a result, the output is bit-identical with `amyx-dsp offline -n 32` at any host period
 (fixed, variable, 7 frames, 4096 frames) and at both 48 kHz and 44.1 kHz. The one condition
@@ -87,9 +120,15 @@ The band filters are RBJ cookbook biquads in series. The header of
 
 ```
 {"plugin": "macro_osc", "port": "model", "macros": ["harmonics", "timbre", "morph"],
- "models": [{"value": 0, "name": "...", "short": "<= 10 chars, the scale point label",
-             "desc": "...", "params": {"harmonics": "...", "timbre": "...", "morph": "..."}}, ...]}
+ "banks": [{"id": "extended", "name": "Extended", "first": 0, "count": 8}, ...],
+ "models": [{"value": 0, "bank": "extended", "name": "...",
+             "short": "<= 10 chars, the scale point label", "desc": "...",
+             "params": {"harmonics": {"short": "<= 12 chars", "text": "..."}, ...}}, ...]}
 ```
+
+The macro_osc banks are `extended` (0-7), `classic` (8-15) and `noise_drums` (16-23).
+modal_res uses `basic` (0-2) and `extended` (3-5), and its macros are `structure`, `brightness`,
+`damping` and `position`.
 
 The model in use is `mon_model_active`. It follows `model` after the prepared swap, 32 blocks
 (about 21 ms) later.

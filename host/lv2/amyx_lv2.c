@@ -13,7 +13,8 @@
  *   - host buffers are processed in chunks on a global 32-frame grid (held across run() calls),
  *     so swap_blocks and per-block smoothing (counted in blocks) mean the same time as on the
  *     board; MIDI/time events apply at the start of the first block at or after their frame
- *     (the board's MIDI timing, <= 0.67 ms at 48 kHz).
+ *     (the board's MIDI timing, <= 0.67 ms at 48 kHz), control port changes at the first block
+ *     start in the period; events after a period's last block start wait (queued) for the next.
  *   - audio: the LV2 inputs are copied to scratch first (in-place safe), then feed every input
  *     bus (ADC, USB OUT 1..4); the DAC busses are pre-filled with the input (the board's dry
  *     route, insert) for plugins with audio input, with silence for oscillators; the plugin's
@@ -27,11 +28,13 @@
  *     (deterministic: offline hosts).
  *   - output params -> their mon_ ports (get_param); meters are computed here.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <lv2/atom/atom.h>
 #include <lv2/atom/util.h>
@@ -55,6 +58,12 @@
 extern const amyx_dsp_plugin_t AMYX_LV2_DESC;
 #define P (&AMYX_LV2_DESC)
 #define AMYX_LV2_BLOCK 32u   /* the board's block */
+
+#define AMYX_LV2_QUEUE 256   /* events carried to the next block boundary */
+typedef struct {
+    uint8_t msg[15], len;   /* MIDI (len > 0), else a tempo */
+    float tempo;
+} pend_t;
 
 typedef struct {
     float level;   /* dBFS */
@@ -81,6 +90,8 @@ typedef struct {
     atomic_int bg_pending;             /* a worker request is queued/running */
     int bg_dirty;                      /* a control call happened since the last background pass */
     uint64_t frame;
+    pend_t q[AMYX_LV2_QUEUE];
+    uint32_t nq;
 } inst_t;
 
 static void *amem(size_t n)
@@ -332,11 +343,10 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
     s->frame += n;
 }
 
-static void run(LV2_Handle h, uint32_t nframes)
+/* control ports -> set_param (at a block boundary) */
+static void apply_controls(inst_t *s)
 {
-    inst_t *s = (inst_t *)h;
     const amyx_lv2_layout_t *L = &s->L;
-    /* control ports -> set_param */
     for (uint32_t i = 0; i < P->num_params && i < AMYX_LV2_MAX_PARAMS; i++) {
         int32_t pi = L->param_port[i];
         if (pi < 0 || (P->params[i].flags & AMYX_DSP_PARAM_OUTPUT) || !s->port[pi])
@@ -351,30 +361,87 @@ static void run(LV2_Handle h, uint32_t nframes)
         s->last[i] = v;
     }
     s->first_run = 0;
-    /* events and audio: chunks on the global grid of max_block frames (the board's blocks, held
-     * across run() calls by s->frame); an event applies before the first chunk that starts at
-     * or after its frame -- as the board, which applies MIDI at block boundaries, and as
-     * `amyx-dsp offline` */
+}
+
+/* an event after the period's last block boundary: kept for the next boundary (next run) */
+static void queue_event(inst_t *s, const LV2_Atom_Event *ev)
+{
+    if (s->nq >= AMYX_LV2_QUEUE) {
+        apply_event(s, ev);   /* full: apply now (early by < 1 block) */
+        return;
+    }
+    pend_t *q = &s->q[s->nq];
+    q->tempo = 0.0f;
+    q->len = 0;
+    if (ev->body.type == s->midi_event) {
+        uint32_t n = ev->body.size < sizeof q->msg ? ev->body.size : (uint32_t)sizeof q->msg;
+        memcpy(q->msg, LV2_ATOM_BODY_CONST(&ev->body), n);
+        q->len = (uint8_t)n;
+    } else if (ev->body.type == s->atom_object || ev->body.type == s->atom_blank) {
+        const LV2_Atom_Object *obj = (const LV2_Atom_Object *)&ev->body;
+        const LV2_Atom *bpm = NULL;
+        if (obj->body.otype != s->time_position)
+            return;
+        lv2_atom_object_get(obj, s->time_bpm, &bpm, 0);
+        if (!bpm)
+            return;
+        q->tempo = bpm->type == s->atom_float    ? ((const LV2_Atom_Float *)bpm)->body
+                   : bpm->type == s->atom_double ? (float)((const LV2_Atom_Double *)bpm)->body
+                                                 : 0.0f;
+        if (q->tempo <= 0.0f)
+            return;
+    } else {
+        return;
+    }
+    s->nq++;
+}
+
+static void apply_queue(inst_t *s)
+{
+    for (uint32_t k = 0; k < s->nq; k++) {
+        if (s->q[k].len)
+            midi(s, s->q[k].msg, s->q[k].len);
+        else if (s->q[k].tempo > 0.0f && P->tempo)
+            P->tempo(s->mem, s->q[k].tempo);
+    }
+    s->nq = 0;
+}
+
+static void run(LV2_Handle h, uint32_t nframes)
+{
+    inst_t *s = (inst_t *)h;
+    const amyx_lv2_layout_t *L = &s->L;
+    /* chunks on the global grid of max_block frames (the board's blocks, held across run()
+     * calls by s->frame). Control changes, MIDI and time events apply at a block boundary: the
+     * first one at or after their frame (events) or after the period start (controls) -- as the
+     * board, which applies them per block, and as `amyx-dsp offline`. Events after the period's
+     * last boundary wait for the next one, in the next run */
     const LV2_Atom_Sequence *seq = L->midi_in >= 0 ? (const LV2_Atom_Sequence *)s->port[L->midi_in] : NULL;
     const LV2_Atom_Event *ev = seq ? lv2_atom_sequence_begin(&seq->body) : NULL;
     uint32_t pos = 0;
+    int ctl_done = 0;
     while (pos < nframes) {
-        while (ev && !lv2_atom_sequence_is_end(&seq->body, seq->atom.size, ev) &&
-               ev->time.frames <= (int64_t)pos) {
-            apply_event(s, ev);
-            ev = lv2_atom_sequence_next(ev);
+        if (s->frame % s->max_block == 0) {
+            if (!ctl_done) {
+                apply_controls(s);
+                ctl_done = 1;
+            }
+            apply_queue(s);
+            while (ev && !lv2_atom_sequence_is_end(&seq->body, seq->atom.size, ev) &&
+                   ev->time.frames <= (int64_t)pos) {
+                apply_event(s, ev);
+                ev = lv2_atom_sequence_next(ev);
+            }
+            kick_background(s);
         }
-        kick_background(s);
         uint32_t n = s->max_block - (uint32_t)(s->frame % s->max_block);
         if (n > nframes - pos)
             n = nframes - pos;
         process_chunk(s, pos, n);
         pos += n;
     }
-    /* events inside the last chunk: they belong to the next boundary, which is the next run's
-     * first chunk -- apply them now */
     while (ev && !lv2_atom_sequence_is_end(&seq->body, seq->atom.size, ev)) {
-        apply_event(s, ev);
+        queue_event(s, ev);
         ev = lv2_atom_sequence_next(ev);
     }
     /* outputs */
@@ -394,8 +461,10 @@ static void deactivate(LV2_Handle h) { (void)h; }
 static void cleanup(LV2_Handle h)
 {
     inst_t *s = (inst_t *)h;
-    while (atomic_load(&s->bg_pending)) {
-    }
+    /* the host doesn't call cleanup concurrently with work(); a request it never ran stays
+     * pending -- don't wait for it forever */
+    for (int i = 0; i < 2000 && atomic_load(&s->bg_pending); i++)
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
     free(s->mem);
     free(s->fast);
     free(s->in_l);

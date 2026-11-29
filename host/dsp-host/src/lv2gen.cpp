@@ -104,10 +104,96 @@ static std::string pretty(const std::string &n)
     return "AMYboard " + (it != fixed.end() ? it->second : label_of(n));
 }
 
+// rdfs:comment per param (4h; a generator side table: LV2/UI text, no descriptor field).
+// Keys: "<lv2 name>.<param>", '#' in the param matches one digit (band#_q).
+static const char *param_comment(const std::string &n, const std::string &param)
+{
+    static const std::pair<const char *, const char *> tab[] = {
+        {"am_reverb.mix", "Dry/wet balance: 0 = dry, 1 = only the reverb."},
+        {"am_reverb.time", "Tank feedback gain, applied in both halves of the loop (gain per loop = time^2). "
+                           "The value label shows the RT60 estimate; long tails come out somewhat shorter."},
+        {"am_reverb.diffusion", "Allpass gain of the input and tank diffusers: higher = denser, smoother onsets."},
+        {"am_reverb.lowpass", "Damping: a one-pole low pass inside the tank. 1 = open (no damping); lower = darker, "
+                              "with highs decaying faster than lows."},
+        {"am_reverb.input", "Input gain into the tank."},
+        {"biquad_eq.band#_type", "Filter type of the band: peak, low/high shelf, low/high pass."},
+        {"biquad_eq.band#_freq", "Center (peak), corner (shelf) or cutoff (low/high pass) frequency."},
+        {"biquad_eq.band#_gain", "Gain of a peak or shelf band; ignored for low/high pass."},
+        {"biquad_eq.band#_q", "Peak: bandwidth (higher = narrower). Shelves: the slope (0.7071 = slope 1, higher "
+                              "= steeper with overshoot). Low/high pass: resonance (0.7071 = Butterworth)."},
+        {"biquad_eq.out_gain", "Output gain after the four bands."},
+        {"macro_osc.model", "Synthesis model; harmonics/timbre/morph change meaning per model (models.json)."},
+        {"macro_osc.harmonics", "First macro; its meaning depends on the model."},
+        {"macro_osc.timbre", "Second macro; its meaning depends on the model. Modulated by the envelope "
+                             "(timbre_mod)."},
+        {"macro_osc.morph", "Third macro; its meaning depends on the model. Modulated by the envelope (morph_mod)."},
+        {"macro_osc.coarse", "Transposition in semitones."},
+        {"macro_osc.decay", "Decay of the internal envelope and low-pass gate."},
+        {"macro_osc.lpg_color", "Low-pass gate response: 0 = VCA only, 1 = VCA and filter."},
+        {"macro_osc.level", "Output level."},
+        {"macro_osc.fm_amount", "Frequency modulation by the internal envelope."},
+        {"macro_osc.timbre_mod", "Envelope modulation of timbre (bipolar)."},
+        {"macro_osc.morph_mod", "Envelope modulation of morph (bipolar)."},
+        {"macro_osc.env_mode", "How notes trigger the envelope and low-pass gate."},
+        {"modal_res.structure", "Model-dependent: material and inharmonicity (modal), chord spread (sympathetic), "
+                                "stiffness (string), frequency ratio (FM voice); see models.json."},
+        {"modal_res.brightness", "Brightness of the resonance: more high partials."},
+        {"modal_res.damping", "Damping: how long the resonance rings (0 = short, 1 = long)."},
+        {"modal_res.position", "Excitation position along the string/object: changes the spectrum (comb filter)."},
+        {"modal_res.model", "Resonator model; structure/brightness/damping change meaning per model (models.json). "
+                            "A change is prepared in the background and crossfades in ~64 ms later."},
+        {"modal_res.polyphony", "Voices: 1, 2 or 4. More voices let notes ring on, each with fewer modes. "
+                                "Changes like model (background, ~64 ms)."},
+        {"modal_res.chord", "Chord of the quantized sympathetic strings (model Symp. Q; no effect on the others). "
+                            "With 4 voices the entries are two-note intervals (-Oct, M2, m3, M3, 4th, 5th, M6, m7, "
+                            "M7, Oct, +-Oct) instead of these chords."},
+        {"modal_res.stereo", "The module's two outputs are odd/even partials (one voice) or odd/even voices. "
+                             "Odd/Even: odd -> L, even -> R; Mono: their sum on both; Auto: mono for one voice of "
+                             "Modal and FM Voice (whose even partials vanish at position 0.5), else odd/even."},
+        {"modal_res.coarse", "Transposition in semitones; without notes, the pitch."},
+        {"modal_res.exciter", "What excites the resonator: In L, the mean of In L and R, or the internal exciter "
+                              "(plays from notes alone)."},
+        {"modal_res.strum", "What strikes the resonator: note-ons, or onsets detected in the input (no MIDI needed)."},
+        {"modal_res.input_gain", "Gain of the exciter input (clipped at full scale)."},
+        {"modal_res.level", "Output level."},
+    };
+    for (auto &e : tab) {
+        std::string k = e.first;
+        size_t dot = k.find('.');
+        if (k.substr(0, dot) != n)
+            continue;
+        std::string pat = k.substr(dot + 1);
+        if (pat.size() != param.size())
+            continue;
+        bool ok = true;
+        for (size_t c = 0; c < pat.size() && ok; c++)
+            ok = pat[c] == '#' ? isdigit((unsigned char)param[c]) != 0 : pat[c] == param[c];
+        if (ok)
+            return e.second;
+    }
+    return nullptr;
+}
+
+// enumeration labels that differ in the LV2 build (the board's labels name board busses)
+static const char *scale_label(const std::string &n, const char *param, int v)
+{
+    if (n == "modal_res" && !strcmp(param, "exciter")) {
+        static const char *const l[3] = {"In L", "In L+R", "Internal"};
+        return v >= 0 && v < 3 ? l[v] : nullptr;
+    }
+    return nullptr;
+}
+
 static const char *lv2_class(const amyx_dsp_plugin_t *p, const std::string &n)
 {
+    // modal_res: an effect, not an instrument. Zynthian (zynthian_lv2.get_plugin_type) makes an
+    // InstrumentPlugin a "MIDI Synth", and a synth slot never gets the chain's audio input (only
+    // "Special" engines do), so the exciter input would stay unconnected. As an audio effect it
+    // gets the chain's audio (an audio input chain, or a synth before it, e.g. macro_osc), and
+    // with strum = onsets and coarse it plays without MIDI; notes arrive through a MIDI tool in
+    // the chain. "Simulator": a physical model of resonating bodies.
     if (n == "modal_res")
-        return "lv2:InstrumentPlugin";   // a playable resonator (4h conventions)
+        return "lv2:SimulatorPlugin";
     switch (p->category) {
     case AMYX_DSP_CAT_OSC:
     case AMYX_DSP_CAT_SYNTH: return "lv2:InstrumentPlugin";
@@ -143,46 +229,91 @@ static std::string group_sym(const std::string &g)
     return "g_" + r;
 }
 
-// models.json (4h): per-model names and macro meanings, for the widgets
+// models.json (4h): per-model names, banks and macro meanings, for the widgets. Format:
+//   {"plugin", "port": "model", "macros": [3 or 4 port symbols],
+//    "banks": [{"id", "name", "first", "count"}...],
+//    "models": [{"value", "bank" (id), "name", "short" (the scale point label, <= 10), "desc",
+//                "params": {<macro>: {"short" (<= 12), "text"}}}...]}
 static void write_models(const std::string &dir, const std::string &n, const amyx_dsp_plugin_t *p, void *mem)
 {
+    struct Mac {
+        const char *sh, *text;
+    };
     struct M {
-        const char *name, *desc, *h, *t, *m;
+        const char *name, *desc;
+        Mac mac[3];
+    };
+    struct Bank {
+        const char *id, *name;
+        int first, count;
     };
     static const M plaits[24] = {
-        {"Virtual analog + VCF", "A classic oscillator into a resonant filter.", "Filter resonance and character", "Filter cutoff", "Waveform"},
-        {"Phase distortion", "Casio-style phase distortion of a sine.", "Distortion frequency", "Distortion amount", "Distortion asymmetry"},
-        {"Six-op FM, bank A", "A six-operator FM voice; patches from bank A.", "Patch (of 32)", "Modulator level", "Envelope time stretch"},
-        {"Six-op FM, bank B", "A six-operator FM voice; patches from bank B.", "Patch (of 32)", "Modulator level", "Envelope time stretch"},
-        {"Six-op FM, bank C", "A six-operator FM voice; patches from bank C.", "Patch (of 32)", "Modulator level", "Envelope time stretch"},
-        {"Wave terrain", "A path traced across a 2D wave surface.", "Terrain", "Path radius", "Path offset"},
-        {"String machine", "A divide-down string/organ ensemble with chorus.", "Chord", "Chorus and filter", "Organ/strings blend"},
-        {"Chiptune", "Square waves with arpeggios, as old sound chips.", "Chord", "Arpeggio and inversion", "Pulse width and envelope"},
-        {"Virtual analog", "Two detuned classic waveforms.", "Detune between the waves", "Pulse width", "Saw shape and sync"},
-        {"Waveshaping", "A triangle through a waveshaper and folder.", "Waveshaper curve", "Wavefolding amount", "Waveform asymmetry"},
-        {"Two-op FM", "Two sine operators with feedback.", "Frequency ratio", "Modulation index", "Feedback"},
-        {"Granular formant", "Formant synthesis from windowed sine grains.", "Formant frequency ratio", "Formant frequency", "Formant width and shape"},
-        {"Additive", "A sum of harmonics with a movable spectral bump.", "Number of bumps", "Most prominent harmonic", "Bump shape"},
-        {"Wavetable", "8x8 wavetables, smoothly interpolated.", "Bank", "Row", "Column"},
-        {"Chords", "Four-note chords of a selectable type.", "Chord type", "Inversion and transposition", "Waveform"},
-        {"Speech", "Vowel, phoneme and word synthesis.", "Synthesis mode", "Species (formant shift)", "Phoneme or word segment"},
-        {"Swarm", "Eight sawtooth waves, independently drifting.", "Detune", "Grain density", "Grain overlap"},
-        {"Filtered noise", "Clocked noise through a resonant filter.", "Filter mode", "Clock and cutoff", "Resonance"},
-        {"Particle noise", "Dust through resonant filters.", "Frequency randomness", "Particle density", "Filter type and resonance"},
-        {"Inharmonic string", "A plucked string model.", "Inharmonicity and material", "Excitation brightness", "Decay"},
-        {"Modal resonator", "A struck object of tuned modes.", "Material and inharmonicity", "Excitation brightness", "Decay"},
-        {"Bass drum", "An analog-style kick.", "Attack sharpness and drive", "Brightness", "Decay"},
-        {"Snare drum", "An analog-style snare.", "Harmonics vs noise", "Drum mode balance", "Decay"},
-        {"Hi-hat", "Metallic noise through a high pass.", "Metallic vs noise", "High-pass cutoff", "Decay"},
+        {"Virtual analog + VCF", "A classic oscillator into a resonant filter.",
+         {{"Resonance", "Filter resonance and character"}, {"Cutoff", "Filter cutoff"}, {"Waveform", "Waveform"}}},
+        {"Phase distortion", "Casio-style phase distortion of a sine.",
+         {{"Dist Freq", "Distortion frequency"}, {"Dist Amount", "Distortion amount"}, {"Asymmetry", "Distortion asymmetry"}}},
+        {"Six-op FM, bank A", "A six-operator FM voice; patches from bank A.",
+         {{"Patch", "Patch (of 32)"}, {"Mod Level", "Modulator level"}, {"Env Stretch", "Envelope time stretch"}}},
+        {"Six-op FM, bank B", "A six-operator FM voice; patches from bank B.",
+         {{"Patch", "Patch (of 32)"}, {"Mod Level", "Modulator level"}, {"Env Stretch", "Envelope time stretch"}}},
+        {"Six-op FM, bank C", "A six-operator FM voice; patches from bank C.",
+         {{"Patch", "Patch (of 32)"}, {"Mod Level", "Modulator level"}, {"Env Stretch", "Envelope time stretch"}}},
+        {"Wave terrain", "A path traced across a 2D wave surface.",
+         {{"Terrain", "Terrain"}, {"Path Radius", "Path radius"}, {"Path Offset", "Path offset"}}},
+        {"String machine", "A divide-down string/organ ensemble with chorus.",
+         {{"Chord", "Chord"}, {"Chorus/Filt", "Chorus and filter"}, {"Organ/String", "Organ/strings blend"}}},
+        {"Chiptune", "Square waves with arpeggios, as old sound chips.",
+         {{"Chord", "Chord"}, {"Arpeggio", "Arpeggio and inversion"}, {"PW/Envelope", "Pulse width and envelope"}}},
+        {"Virtual analog", "Two detuned classic waveforms.",
+         {{"Detune", "Detune between the waves"}, {"Pulse Width", "Pulse width"}, {"Saw Shape", "Saw shape and sync"}}},
+        {"Waveshaping", "A triangle through a waveshaper and folder.",
+         {{"Shaper", "Waveshaper curve"}, {"Fold", "Wavefolding amount"}, {"Asymmetry", "Waveform asymmetry"}}},
+        {"Two-op FM", "Two sine operators with feedback.",
+         {{"Ratio", "Frequency ratio"}, {"Mod Index", "Modulation index"}, {"Feedback", "Feedback"}}},
+        {"Granular formant", "Formant synthesis from windowed sine grains.",
+         {{"Ratio", "Formant frequency ratio"}, {"Formant", "Formant frequency"}, {"Width", "Formant width and shape"}}},
+        {"Additive", "A sum of harmonics with a movable spectral bump.",
+         {{"Bumps", "Number of bumps"}, {"Harmonic", "Most prominent harmonic"}, {"Bump Shape", "Bump shape"}}},
+        {"Wavetable", "8x8 wavetables, smoothly interpolated.", {{"Bank", "Bank"}, {"Row", "Row"}, {"Column", "Column"}}},
+        {"Chords", "Four-note chords of a selectable type.",
+         {{"Chord Type", "Chord type"}, {"Inversion", "Inversion and transposition"}, {"Waveform", "Waveform"}}},
+        {"Speech", "Vowel, phoneme and word synthesis.",
+         {{"Mode", "Synthesis mode"}, {"Species", "Species (formant shift)"}, {"Segment", "Phoneme or word segment"}}},
+        {"Swarm", "Eight sawtooth waves, independently drifting.",
+         {{"Detune", "Detune"}, {"Density", "Grain density"}, {"Overlap", "Grain overlap"}}},
+        {"Filtered noise", "Clocked noise through a resonant filter.",
+         {{"Filter Mode", "Filter mode"}, {"Clock/Cutoff", "Clock and cutoff"}, {"Resonance", "Resonance"}}},
+        {"Particle noise", "Dust through resonant filters.",
+         {{"Randomness", "Frequency randomness"}, {"Density", "Particle density"}, {"Filter", "Filter type and resonance"}}},
+        {"Inharmonic string", "A plucked string model.",
+         {{"Inharmonic", "Inharmonicity and material"}, {"Brightness", "Excitation brightness"}, {"Decay", "Decay"}}},
+        {"Modal resonator", "A struck object of tuned modes.",
+         {{"Material", "Material and inharmonicity"}, {"Brightness", "Excitation brightness"}, {"Decay", "Decay"}}},
+        {"Bass drum", "An analog-style kick.",
+         {{"Attack/Drive", "Attack sharpness and drive"}, {"Brightness", "Brightness"}, {"Decay", "Decay"}}},
+        {"Snare drum", "An analog-style snare.",
+         {{"Harm/Noise", "Harmonics vs noise"}, {"Drum Modes", "Drum mode balance"}, {"Decay", "Decay"}}},
+        {"Hi-hat", "Metallic noise through a high pass.",
+         {{"Metal/Noise", "Metallic vs noise"}, {"High Pass", "High-pass cutoff"}, {"Decay", "Decay"}}},
     };
+    static const Bank plaits_banks[3] = {
+        {"extended", "Extended", 0, 8}, {"classic", "Classic", 8, 8}, {"noise_drums", "Noise & Drums", 16, 8}};
     static const M rings[6] = {
-        {"Modal", "A bank of tuned resonant modes, excited by the input.", "Structure: material and inharmonicity", "Brightness", "Damping"},
-        {"Sympathetic strings", "Strings tuned to a chord, ringing along.", "Structure: chord spread", "Brightness", "Damping"},
-        {"String", "An inharmonic string (Karplus-Strong with dispersion).", "Structure: stiffness", "Brightness", "Damping"},
-        {"FM voice", "A two-operator FM voice following the input envelope.", "Structure: frequency ratio", "Brightness: modulation index", "Damping: decay"},
-        {"Sympathetic, quantized", "Sympathetic strings on quantized chords.", "Structure: chord", "Brightness", "Damping"},
-        {"String + reverb", "A string into a reverb.", "Structure: stiffness", "Brightness", "Damping"},
+        {"Modal", "A bank of tuned resonant modes, excited by the input.",
+         {{"Material", "Structure: material and inharmonicity"}, {"Brightness", "Brightness"}, {"Damping", "Damping"}}},
+        {"Sympathetic strings", "Strings tuned to a chord, ringing along.",
+         {{"Chord Spread", "Structure: chord spread (and string stiffness)"}, {"Brightness", "Brightness"}, {"Damping", "Damping"}}},
+        {"String", "An inharmonic string (Karplus-Strong with dispersion).",
+         {{"Stiffness", "Structure: stiffness"}, {"Brightness", "Brightness"}, {"Damping", "Damping"}}},
+        {"FM voice", "A two-operator FM voice following the input envelope.",
+         {{"Ratio", "Structure: frequency ratio"}, {"Mod Index", "Brightness: modulation index"}, {"Decay", "Damping: decay"}}},
+        {"Sympathetic, quantized", "Sympathetic strings tuned to the chord selected by the chord port.",
+         {{"Stiffness", "Structure: string stiffness (inharmonicity); the chord comes from the chord port"},
+          {"Brightness", "Brightness"}, {"Damping", "Damping"}}},
+        {"String + reverb", "A string into a reverb.",
+         {{"Stiffness", "Structure: stiffness"}, {"Brightness", "Brightness"}, {"Damping", "Damping"}}},
     };
+    static const Bank rings_banks[2] = {{"basic", "Basic", 0, 3}, {"extended", "Extended", 3, 3}};
     int k = -1;
     for (uint32_t i = 0; i < p->num_params; i++)
         if (!strcmp(p->params[i].name, "model"))
@@ -191,26 +322,46 @@ static void write_models(const std::string &dir, const std::string &n, const amy
         return;
     bool pl = n == "macro_osc";
     const M *tab = pl ? plaits : rings;
-    int count = pl ? 24 : 6;
+    const Bank *banks = pl ? plaits_banks : rings_banks;
+    int count = pl ? 24 : 6, nbanks = pl ? 3 : 2;
+    static const char *const pl_mac[3] = {"harmonics", "timbre", "morph"};
+    static const char *const ri_mac[3] = {"structure", "brightness", "damping"};
+    const char *const *mac = pl ? pl_mac : ri_mac;
     std::ofstream f(dir + "/models.json");
-    f << "{\n  \"plugin\": \"" << n << "\",\n  \"port\": \"model\",\n";
-    if (pl)
-        f << "  \"macros\": [\"harmonics\", \"timbre\", \"morph\"],\n";
-    else
-        f << "  \"macros\": [\"structure\", \"brightness\", \"damping\"],\n";
-    f << "  \"models\": [\n";
+    f << "{\n  \"plugin\": \"" << n << "\",\n  \"port\": \"model\",\n  \"macros\": [\"" << mac[0] << "\", \"" << mac[1]
+      << "\", \"" << mac[2] << "\"" << (pl ? "" : ", \"position\"") << "],\n  \"banks\": [\n";
+    for (int b = 0; b < nbanks; b++)
+        f << "    {\"id\": \"" << banks[b].id << "\", \"name\": \"" << esc(banks[b].name) << "\", \"first\": " << banks[b].first
+          << ", \"count\": " << banks[b].count << "}" << (b + 1 < nbanks ? "," : "") << "\n";
+    f << "  ],\n  \"models\": [\n";
     for (int v = 0; v < count; v++) {
         char sh[48] = "";
         p->param_str(mem, (uint32_t)k, (float)v, sh, sizeof sh);
         const M &m = tab[v];
-        f << "    {\"value\": " << v << ", \"name\": \"" << esc(m.name) << "\", \"short\": \"" << esc(sh)
-          << "\", \"desc\": \"" << esc(m.desc) << "\", \"params\": {";
-        if (pl)
-            f << "\"harmonics\": \"" << esc(m.h) << "\", \"timbre\": \"" << esc(m.t) << "\", \"morph\": \"" << esc(m.m)
-              << "\"";
-        else
-            f << "\"structure\": \"" << esc(m.h) << "\", \"brightness\": \"" << esc(m.t) << "\", \"damping\": \""
-              << esc(m.m) << "\", \"position\": \"Excitation position\"";
+        const char *bank = "";
+        for (int b = 0; b < nbanks; b++)
+            if (v >= banks[b].first && v < banks[b].first + banks[b].count)
+                bank = banks[b].id;
+        f << "    {\"value\": " << v << ", \"bank\": \"" << bank << "\", \"name\": \"" << esc(m.name) << "\", \"short\": \""
+          << esc(sh) << "\", \"desc\": \"" << esc(m.desc) << "\",\n     \"params\": {";
+        for (int j = 0; j < 3; j++) {
+            if (strlen(m.mac[j].sh) > 12)
+                throw std::runtime_error(std::string("models.json: macro label > 12: ") + m.mac[j].sh);
+            f << (j ? ", " : "") << "\"" << mac[j] << "\": {\"short\": \"" << esc(m.mac[j].sh) << "\", \"text\": \""
+              << esc(m.mac[j].text) << "\"}";
+        }
+        if (!pl) {
+            // position: what part.cc does with patch.position per model
+            static const Mac pos[6] = {
+                {"Position", "Excitation position (0.5: odd modes only)"},
+                {"Position", "Excitation position"},
+                {"Position", "Pluck/excitation position"},
+                {"Feedback", "Position: FM feedback amount"},
+                {"Position", "Excitation position"},
+                {"Position", "Excitation position and the stereo crossfade of the reverb"},
+            };
+            f << ", \"position\": {\"short\": \"" << pos[v].sh << "\", \"text\": \"" << esc(pos[v].text) << "\"}";
+        }
         f << "}}" << (v + 1 < count ? "," : "") << "\n";
     }
     f << "  ]\n}\n";
@@ -256,6 +407,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
     // groups (in order of first appearance), the stereo groups, and the meters
     std::vector<std::string> groups;
     for (uint32_t i = 0; i < p->num_params; i++) {
+        if (L.param_port[i] < 0)
+            continue;   // no port (route, board-CV-only): no group for it
         std::string g = p->params[i].group ? p->params[i].group : "";
         if (!g.empty() && std::find(groups.begin(), groups.end(), g) == groups.end())
             groups.push_back(g);
@@ -290,6 +443,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
         s << "[\n        a lv2:" << (out ? "OutputPort" : "InputPort") << ", lv2:ControlPort ;\n";
         s << "        lv2:index " << L.param_port[i] << " ;\n        lv2:symbol \"" << sym << "\" ;\n";
         s << "        lv2:name \"" << esc(label_of(q.name)) << "\" ;\n";
+        if (const char *c = param_comment(n, q.name))
+            s << "        rdfs:comment \"" << esc(c) << "\" ;\n";
         s << "        lv2:default " << fnum(q.def) << " ;\n        lv2:minimum " << fnum(q.min) << " ;\n        lv2:maximum "
           << fnum(q.max) << " ;\n";
         if (q.group && *q.group)
@@ -302,7 +457,9 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
             s << "        lv2:portProperty lv2:integer, lv2:enumeration ;\n";
             for (int v = (int)std::ceil(q.min); v <= (int)std::floor(q.max) && v - (int)q.min < 256; v++) {
                 char b[64] = "";
-                if (p->param_str)
+                if (const char *o = scale_label(n, q.name, v))
+                    snprintf(b, sizeof b, "%s", o);
+                else if (p->param_str)
                     p->param_str(mem, i, (float)v, b, sizeof b);
                 if (!*b)
                     snprintf(b, sizeof b, "%d", v);

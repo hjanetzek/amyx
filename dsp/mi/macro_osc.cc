@@ -61,8 +61,8 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"timbre_mod", "", -1.0f, 1.0f, 0.0f, 0, "Modulation"},
     {"morph_mod", "", -1.0f, 1.0f, 0.0f, 0, "Modulation"},
     {"env_mode", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},   // 0 ping (trigger + decay), 1 gate, 2 drone
-    {"cv1_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},
-    {"cv2_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},
+    {"cv1_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_CV, "Setup"},
+    {"cv2_dest", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_CV, "Setup"},
     {"route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Setup"},      // 0 main/aux -> DAC L/R, 1 main -> DAC L+R, 2 -> USB IN 1/2
     // output (read-only, API v5): the model actually rendering -- it follows `model` kSwapBlocks
     // blocks later (background preparation)
