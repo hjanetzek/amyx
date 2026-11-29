@@ -151,6 +151,11 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
                                  ", host has " + std::to_string(AMYX_DSP_API_VERSION));
     if (!p->mem_req || !p->init || !p->process)
         throw std::runtime_error(std::string(p->name) + ": mem_req/init/process missing");
+    if (p->flags & AMYX_DSP_FLAG_SINGLETON)
+        for (const Slot &o : slots_)
+            if (o.p == p)
+                throw std::runtime_error(std::string(p->name) +
+                                         ": single-instance plugin is already loaded (use another instance)");
     Slot s;
     s.p = p;
     s.label = label.empty() ? p->name : label;

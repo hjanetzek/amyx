@@ -109,6 +109,7 @@ def main():
         o.append('    .license = "see logue/NOTICE",')
         o.append("    .version = %du," % p["version"])
         o.append("    .category = %s," % CAT.get(p["module"], "AMYX_DSP_CAT_UTIL"))
+        o.append("    .flags = AMYX_DSP_FLAG_SINGLETON,  /* prefixed unit globals: one slot at a time */")
         o.append("    .num_params = %d," % (len(p["params"]) + 1))
         o.append("    .params = params,")
         o.append("    .mem_req = mem_req,\n    .init = init,\n    .process = amyx_logue_process,")

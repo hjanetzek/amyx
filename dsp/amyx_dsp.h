@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 2u   // 2: categories, events, param_str, presets (logue-style)
+#define AMYX_DSP_API_VERSION 3u   // 2: categories, events, param_str, presets (logue-style); 3: flags
 
 // ---- Audio busses -----------------------------------------------------------
 // All audio is float, nominally -1..+1, non-interleaved, io->n frames.
@@ -107,6 +107,12 @@ enum amyx_dsp_category {
     AMYX_DSP_CAT_MASTERFX,   // EQ/dynamics/saturation on the main out
 };
 
+// Plugin flags (amyx_dsp_plugin_t.flags).
+// SINGLETON: the plugin keeps state outside mem/fast_mem (e.g. a logue unit's
+// globals, one compiled copy per instance), so one descriptor may be loaded into
+// at most one slot at a time. Hosts refuse a second concurrent load.
+#define AMYX_DSP_FLAG_SINGLETON  (1u << 0)
+
 typedef struct amyx_dsp_plugin {
     uint32_t api_version;                    // AMYX_DSP_API_VERSION
     const char *name;                        // unique id, [a-z0-9_], e.g. "mi_reverb"
@@ -114,6 +120,7 @@ typedef struct amyx_dsp_plugin {
     const char *license;                     // SPDX id of the plugin code, e.g. "MIT"
     uint32_t version;                        // plugin version, (major<<16)|(minor<<8)|patch
     uint32_t category;                       // enum amyx_dsp_category
+    uint32_t flags;                          // AMYX_DSP_FLAG_* (0 for normal plugins)
     uint32_t num_params;
     const amyx_dsp_param_t *params;
 

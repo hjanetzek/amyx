@@ -248,12 +248,12 @@ static int load(int i, const char *name, int core, int par, int fwd, char *out, 
     }
     if (!arena_mem) { snprintf(out, outlen, "error: no arena"); return -1; }
     amyx_dsp_mem_req_t req = p->mem_req ? p->mem_req(DSP_SR, DSP_B) : (amyx_dsp_mem_req_t){ 0, 0 };
-    // logue units are global singletons: each compiled instance (amyx_dsp_plugin_<unit>_<k>,
-    // prefixed globals) may be in one slot only. amyx_dsp plugins keep all state in mem.
-    if (p->description && !strncmp(p->description, "logue unit", 10)) {
+    // Singleton plugins (e.g. compiled logue unit instances with prefixed globals) keep state
+    // outside mem and may be in one slot only. Normal amyx_dsp plugins keep all state in mem.
+    if (p->flags & AMYX_DSP_FLAG_SINGLETON) {
         for (int j = 0; j < DSP_SLOTS; j++) {
             if (j != i && dsp_slot[j].state != SL_EMPTY && dsp_slot[j].pl == p) {
-                snprintf(out, outlen, "error: '%s' is a single-instance logue unit, already in slot %d (use another instance)",
+                snprintf(out, outlen, "error: '%s' is a single-instance plugin, already in slot %d (use another instance)",
                          name, j);
                 return -1;
             }
