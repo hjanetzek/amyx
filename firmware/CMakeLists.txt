@@ -1,0 +1,17 @@
+# AMYboard native USB expander firmware (usb-expander-plan.md §3.6, Phase 4b part 1):
+# a plain ESP-IDF app, no MicroPython, no AMY. Reuses the expander modules from
+# ../amyboard (usb_audio.c, usb_midi.c, cv_midi.c, the vendored TinyUSB dcd and
+# audio class) and TinyUSB 0.17 from ../../micropython/lib/tinyusb as plain sources.
+#
+#   idf.py -B build build                          # default block 32 x 4 DMA
+#   idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build
+#
+# Flash the app to ota_0 only (the stock firmware stays in ota_1, SysEx B1).
+cmake_minimum_required(VERSION 3.16)
+
+set(AMYX_BLOCK_FRAMES 32 CACHE STRING "I2S block size in frames")
+set(AMYX_DMA_BLOCKS 4 CACHE STRING "I2S DMA descriptors (blocks)")
+set(AMYX_USB_IRAM 1 CACHE STRING "USB ISR path in IRAM (ESP_INTR_FLAG_IRAM)")
+
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(amyboard_native)

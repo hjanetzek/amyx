@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #define AMYX_MIDI_CABLES        3
 #define AMYX_MIDI_CABLE_SYNTH   0
@@ -32,6 +33,7 @@ typedef struct {
     uint32_t rx_bad_cable;      // packets for cables >= AMYX_MIDI_CABLES (dropped)
     uint32_t rx_paused;         // times the OUT EP was held (rx ring full) -> host NAKed
     uint32_t synth_dropped;     // cable-0 packets dropped (AMY's queue full)
+    uint32_t synth_ignored;     // native firmware: cable-0 non-control packets (no synth)
     uint32_t tx_dropped;        // packets dropped because the TX ring was full
     uint32_t din_rx_bytes;      // TRS MIDI in bytes seen
     uint32_t din_tx_bytes;      // bytes sent to the TRS MIDI out from cable 1
@@ -50,7 +52,11 @@ void usb_midi_get_stats(usb_midi_stats_t *out);
 void usb_midi_reset_stats(void);
 void usb_midi_get_config(usb_midi_config_t *cfg);
 void usb_midi_set_config(const usb_midi_config_t *cfg);
-int usb_midi_ctrl(const char *text, char *out, size_t outlen);   // SysEx 'M' text interface
+int usb_midi_ctrl(const char *text, char *out, size_t outlen);
+// TRS MIDI in bytes (UART1) -> cable 1; returns true if they also go to the synth.
+bool usb_midi_din_rx(const uint8_t *buf, uint32_t n);
+// Reboot into the ROM USB download mode (via the RTC flag, see usb_midi_boot_check()).
+void usb_midi_reboot_to_rom_bootloader(void);   // SysEx 'M' text interface
 
 // Called by amyx_iso_xfer_isr() (usb_audio.c) for the MIDI bulk EPs, in the
 // USB ISR. Returns true if consumed.

@@ -28,10 +28,15 @@
 // TRS MIDI in: AMY's MIDI task reads UART1 with uart_read_bytes (wrapped): the
 // bytes are encoded as USB-MIDI events on cable 1 (running status, real-time,
 // SysEx handled), and only passed on to AMY if din_to_synth is set.
+//
+// Native firmware (AMYX_NATIVE, amyx_port.h): no AMY. Cable 0 carries only
+// the SysEx control channel (other cable-0 traffic is dropped and counted in
+// synth_ignored); its own UART task feeds usb_midi_din_rx(); DIN out is a
+// plain uart_write_bytes; din_to_synth/amy_to_din don't exist ('M' refused).
 
-#include "py/mpconfig.h"
+#include "amyx_port.h"
 
-#if MICROPY_HW_ENABLE_USBDEV && defined(AMYBOARD_USB_EXPANDER)
+#if AMYX_ENABLED
 
 #include <string.h>
 #include <stdio.h>
@@ -44,13 +49,13 @@
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 #include "esp_attr.h"
+#include "esp_task.h"
 #include "soc/rtc_cntl_reg.h"
 #include "esp32s3/rom/usb/usb_dc.h"
 #include "esp32s3/rom/usb/usb_persist.h"
 #include "esp32s3/rom/usb/chip_usb_dw_wrapper.h"
 #include "tusb.h"
 #include "device/dcd.h"
-#include "amy.h"
 #include "usb_audio.h"
 #include "usb_midi.h"
 #include "cv_midi.h"
@@ -342,8 +347,13 @@ static const uint8_t cin_len[16] = { 0, 0, 2, 3, 3, 1, 2, 3, 3, 3, 3, 3, 2, 2, 3
 static uint8_t din_ring[DIN_N];
 static ridx_t din_ri;
 
+#if AMYX_HAVE_AMY
 int __real_uart_write_bytes(uart_port_t uart_num, const void *src, size_t size);
 int __real_uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait);
+#define DIN_WRITE __real_uart_write_bytes     // past the amy_to_din filter below
+#else
+#define DIN_WRITE uart_write_bytes
+#endif
 
 static void din_tx_task(void *arg) {
     (void)arg;
@@ -359,7 +369,7 @@ static void din_tx_task(void *arg) {
                 chunk[i] = din_ring[din_ri.tail & (DIN_N - 1)];
                 __atomic_store_n(&din_ri.tail, din_ri.tail + 1, __ATOMIC_RELEASE);
             }
-            __real_uart_write_bytes(DIN_UART, chunk, n);
+            DIN_WRITE(DIN_UART, chunk, n);
             mstats.din_tx_bytes += n;
         }
     }
@@ -375,17 +385,23 @@ static void din_queue(const uint8_t *b, uint32_t n) {
     }
 }
 
+// TRS MIDI in bytes -> cable 1. Returns true if they also go to the synth.
+bool usb_midi_din_rx(const uint8_t *buf, uint32_t n) {
+    mstats.din_rx_bytes += n;
+    if (tud_mounted()) {
+        usb_midi_send_stream(AMYX_MIDI_CABLE_DIN, buf, n);
+    }
+    return mcfg.din_to_synth;
+}
+
+#if AMYX_HAVE_AMY
 // AMY's MIDI task reads the TRS MIDI in through this.
 int __wrap_uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait) {
     int n = __real_uart_read_bytes(uart_num, buf, length, ticks_to_wait);
     if (uart_num != DIN_UART || n <= 0) {
         return n;
     }
-    mstats.din_rx_bytes += (uint32_t)n;
-    if (tud_mounted()) {
-        usb_midi_send_stream(AMYX_MIDI_CABLE_DIN, (const uint8_t *)buf, (uint32_t)n);
-    }
-    return mcfg.din_to_synth ? n : 0;
+    return usb_midi_din_rx((const uint8_t *)buf, (uint32_t)n) ? n : 0;
 }
 
 // AMY's MIDI out also writes UART1; optionally keep it off the TRS out.
@@ -429,13 +445,19 @@ uint32_t __wrap_tud_midi_n_stream_read(uint8_t itf, uint8_t cable_num, void *buf
     (void)itf; (void)cable_num; (void)buffer; (void)bufsize;
     return 0;   // nobody may read the class FIFO behind our back
 }
+#endif // AMYX_HAVE_AMY
 
 static void syn_put(uint32_t v) {
+#if AMYX_HAVE_AMY
     if (rfill(&syn_ri) < SYN_N) {
         rput(syn_ring, SYN_N, &syn_ri, v);
     } else {
         mstats.synth_dropped++;
     }
+#else
+    (void)v;
+    mstats.synth_ignored++;   // no synth behind cable 0
+#endif
 }
 
 //--------------------------------------------------------------------+
@@ -511,6 +533,10 @@ static void reboot_to_rom_bootloader(void) {
     esp_restart();
 }
 
+void usb_midi_reboot_to_rom_bootloader(void) {   // e.g. the native firmware's 1200-bps touch
+    reboot_to_rom_bootloader();
+}
+
 static void ctrl_handle(const uint8_t *p, uint32_t n) {
     // p: bytes after the 6-byte prefix, up to (excluding) F7
     static char txt[600];
@@ -534,14 +560,15 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
         case 'I': {
             const esp_app_desc_t *d = esp_app_get_description();
             const esp_partition_t *run = esp_ota_get_running_partition();
-            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;caps=rid,midi_route,cv_in_cal",
-                "amyboard-expander", d->idf_ver, d->date, d->time, run ? run->label : "?", (int)AMY_BLOCK_SIZE,
-#ifdef AMY_I2S_DMA_BLOCKS
-                (int)AMY_I2S_DMA_BLOCKS,
+            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;caps=%s",
+                AMYX_FW_NAME, d->idf_ver, d->date, d->time, run ? run->label : "?", (int)AMYX_BLOCK_FRAMES,
+                (int)AMYX_DMA_BLOCKS, AMYX_MIDI_CABLES,
+#if AMYX_HAVE_AMY
+                "rid,midi_route,cv_in_cal"
 #else
-                6,
+                "rid,cv_in_cal;synth=none"
 #endif
-                AMYX_MIDI_CABLES);
+                );
             ctrl_reply('I', txt);
             break;
         }
@@ -551,7 +578,8 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
             usb_midi_stats_t m = mstats;
             snprintf(txt, sizeof(txt),
                 "alt=%u/%u;out_ring=%lu-%lu;out_under=%lu;out_over=%lu;in_ring=%lu-%lu;in_under=%lu;in_over=%lu;"
-                "corr=%ld;rx=%lu/%lu/%lu;tx=%lu/%lu/%lu;din_rx=%lu;din_tx=%lu;drop=%lu/%lu",
+                "corr=%ld;rx=%lu/%lu/%lu;tx=%lu/%lu/%lu;din_rx=%lu;din_tx=%lu;drop=%lu/%lu;c0_ignored=%lu;"
+                "missed=%lu/%lu;incomplete=%lu/%lu;late=%lu/%lu;corr_range=%ld/%ld;in_avg=%lu;i2s_late=%lu;i2s_period_max=%lu;i2s_lost=%lu",
                 a.alt_out, a.alt_in, (unsigned long)a.out_ring_min, (unsigned long)a.out_ring_max,
                 (unsigned long)a.out_underruns, (unsigned long)a.out_overruns,
                 (unsigned long)a.in_ring_min, (unsigned long)a.in_ring_max,
@@ -559,7 +587,13 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
                 (unsigned long)m.rx_packets[0], (unsigned long)m.rx_packets[1], (unsigned long)m.rx_packets[2],
                 (unsigned long)m.tx_packets[0], (unsigned long)m.tx_packets[1], (unsigned long)m.tx_packets[2],
                 (unsigned long)m.din_rx_bytes, (unsigned long)m.din_tx_bytes,
-                (unsigned long)m.synth_dropped, (unsigned long)m.tx_dropped);
+                (unsigned long)m.synth_dropped, (unsigned long)m.tx_dropped, (unsigned long)m.synth_ignored,
+                (unsigned long)a.out_usb_frames_missed, (unsigned long)a.in_usb_frames_missed,
+                (unsigned long)a.out_incomplete, (unsigned long)a.in_incomplete,
+                (unsigned long)a.out_rearm_late, (unsigned long)a.in_rearm_late,
+                (long)a.in_corr_min, (long)a.in_corr_max, (unsigned long)a.in_ring_avg,
+                (unsigned long)a.i2s_late_blocks, (unsigned long)a.i2s_period_max_us,
+                (unsigned long)a.i2s_lost_blocks);
             ctrl_reply('S', txt);
             if (n > 1 && p[1] == 'R') {
                 usb_audio_reset_stats();
@@ -756,6 +790,15 @@ void usb_midi_set_config(const usb_midi_config_t *c) {
 // "din_to_synth=0|1;amy_to_din=0|1" (either may be omitted; empty = query).
 // Writes the current settings to out; returns -1 (and an "error: ..." text) on a bad key.
 int usb_midi_ctrl(const char *text, char *out, size_t outlen) {
+#if !AMYX_HAVE_AMY
+    // No synth: both routes are fixed off. Queries report that; setting is refused.
+    if (text[0]) {
+        snprintf(out, outlen, "error: unsupported in the native firmware (no synth: TRS in goes to cable 1 only)");
+        return -1;
+    }
+    snprintf(out, outlen, "din_to_synth=0;amy_to_din=0");
+    return 0;
+#endif
     usb_midi_config_t c = mcfg;
     char buf[96];
     strncpy(buf, text, sizeof(buf) - 1);
@@ -786,4 +829,4 @@ int usb_midi_ctrl(const char *text, char *out, size_t outlen) {
     return 0;
 }
 
-#endif // MICROPY_HW_ENABLE_USBDEV && AMYBOARD_USB_EXPANDER
+#endif // AMYX_ENABLED

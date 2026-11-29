@@ -37,6 +37,36 @@ idf.py -DMICROPY_BOARD=AMYBOARD -DAMYBOARD_EXPANDER=1 flash      # USB-CDC or a 
 - The stock firmware's default USB descriptor is unchanged. Expander-only code is
   `#ifdef AMYBOARD_USB_EXPANDER`.
 
+### Native firmware (no MicroPython, no AMY)
+
+`tulip/amyboard-native/` is a plain ESP-IDF app with the same USB device (caf0:4019, the
+same descriptors byte for byte, the same SysEx channel), so libamyx and amyx-test work
+unchanged. It has no synth: line out plays the host's audio only, OUT 3/4 go to the DAC
+(`ch34=dry`, default) or are dropped (`off`), and cable 0 carries only the control channel.
+It runs with smaller audio blocks (default 32 frames × 4 DMA) for lower latency.
+
+```
+cd tulip/amyboard-native
+idf.py -B build build                                                  # 32 x 4
+idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build  # other block sizes
+esptool --chip esp32s3 -p /dev/ttyACM0 --before no-reset --after hard-reset \
+    write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyboard_native.bin
+```
+
+Flash it like the dev build: the app goes to `ota_0`, the stock firmware stays in `ota_1`
+(`B1`). The ROM bootloader is reachable as before: the 1200-bps touch on the console port,
+esptool's DTR/RTS sequence, or SysEx `B0`. The CDC port is a console: ESP log output, and the
+commands `info`, `stats [reset]`, `audio [k=v;...]`, `log <0..5>`, `reboot`, `bootloader`.
+Differences from the dev build:
+
+- `I` reports `fw=amyboard-native ...;caps=rid,cv_in_cal;synth=none`.
+- `A`: only `mix=usb_only`; `ch34=amy` and the AMY mix modes are refused.
+- `M`: reports `din_to_synth=0;amy_to_din=0`; setting is refused (no synth). TRS MIDI in goes
+  to cable 1 only.
+- Cable 0 messages other than the control channel are dropped (`c0_ignored` in `S`).
+- The USB interrupt runs from IRAM, so flash writes don't drop USB packets; audio still
+  stalls during an NVS page erase, which is why `C W` stays refused while streaming.
+
 ## 2. What the host sees
 
 | | |
@@ -263,8 +293,8 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 
 | cmd | args | reply |
 |---|---|---|
-| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` |
-| `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx` |
+| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` (native: `fw=amyboard-native ...;caps=rid,cv_in_cal;synth=none`) |
+| `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx;c0_ignored=;missed=out/in;incomplete=out/in;late=out/in;corr_range=min/max;in_avg=;i2s_late=;i2s_period_max=<us>;i2s_lost=` (`missed`: USB frames without a packet; `late`: iso re-arms after the next SOF; `i2s_lost`: blocks lost in stalls longer than the DMA queue, rings resynced) |
 | `A` | `[k=v;...]` (§3) | current settings: `mix=..;ch34=..;source=..;prefill=..;in_target=..;alt_out=..;alt_in=..` or `error: bad 'k=v'` |
 | `C` `G` | | the CV config text |
 | `C` `S` | `<config text>` | `ok` / `error: ...` |

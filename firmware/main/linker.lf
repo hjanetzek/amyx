@@ -1,0 +1,14 @@
+# USB interrupt path in IRAM/DRAM (code and constant data), so the USB ISR can be
+# allocated with ESP_INTR_FLAG_IRAM and keeps servicing the iso/bulk endpoints
+# while the flash cache is off (NVS writes). The whole objects are placed: the
+# ISR reaches into most of each (dcd, the iso/MIDI ISR handlers, usbd's
+# dcd_event_handler, tu_fifo for FIFO-backed transfers).
+[mapping:amyx_usb_iram]
+archive: libmain.a
+entries:
+    usb_dcd_dwc2 (noflash)
+    usb_audio (noflash)
+    usb_midi (noflash)
+    usbd (noflash)
+    tusb_fifo (noflash)
+    tusb (noflash)

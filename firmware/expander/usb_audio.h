@@ -1,6 +1,7 @@
 // usb_audio.h -- AMYboard USB expander mode: UAC2 audio function.
 //
-// Only used when built with -DAMYBOARD_EXPANDER=1 (defines AMYBOARD_USB_EXPANDER).
+// Only used in the expander builds (amyx_port.h: -DAMYBOARD_EXPANDER=1, or the
+// native firmware with -DAMYX_NATIVE=1).
 // Shared between the descriptor (mp_usbd_descriptor.c), the class callbacks
 // (usb_audio.c) and the Python binding (tulip.usb_audio_stats() in modtulip.c).
 //
@@ -110,6 +111,7 @@ typedef struct {
     uint32_t i2s_wr_wait_max_us;
     uint32_t i2s_period_max_us; // longest gap between two block reads (nominal: one block)
     uint32_t i2s_late_blocks;   // reads more than 1.5 blocks after the previous one
+    uint32_t i2s_lost_blocks;   // blocks lost in stalls longer than the DMA queue (rings resynced)
     uint32_t i2s_short_reads;
     uint32_t i2s_short_writes;
 } usb_audio_stats_t;
@@ -150,5 +152,18 @@ int usb_audio_ctrl(const char *text, char *out, size_t outlen);
 // Copies up to max trace entries (oldest first); returns the number copied.
 uint32_t usb_audio_get_trace(usb_audio_trace_t *out, uint32_t max);
 void usb_audio_reset_stats(void);
+
+// I2S block hooks, once per block in this order (block = AMYX_BLOCK_FRAMES
+// stereo frames of 32-bit slots, MSB-aligned). The dev build calls them from
+// its I2S wrappers in AMY's fill task, the native firmware from its audio task.
+//   block_in:  after the RX read (t0/t1: before/after the read, esp_timer us).
+//              Takes this block's OUT from the ring and pushes the ADC (or
+//              loopback/sine) block to the IN ring.
+//   block_out: returns the block to write: synth with OUT mixed in, or USB
+//              only when synth is NULL.
+//   block_written: after the TX write (wait_us: time blocked in the write).
+void usb_audio_block_in(const int32_t *adc, size_t bytes_read, int64_t t0, int64_t t1);
+const int32_t *usb_audio_block_out(const int32_t *synth);
+void usb_audio_block_written(size_t bytes_written, uint32_t wait_us);
 
 #endif // AMYBOARD_USB_AUDIO_H

@@ -26,9 +26,9 @@
 //     note=<gate note> (60)  rate=<max msgs/s> (200)
 // Defaults: o0=pitch,ch=1; o1=gate,ch=1; i0=off; i1=off.
 
-#include "py/mpconfig.h"
+#include "amyx_port.h"
 
-#if MICROPY_HW_ENABLE_USBDEV && defined(AMYBOARD_USB_EXPANDER)
+#if AMYX_ENABLED
 
 #include <string.h>
 #include <stdio.h>
@@ -990,4 +990,4 @@ void cv_midi_start(void) {
     xTaskCreatePinnedToCore(cv_in_task, "cv_in", 3072, NULL, ESP_TASK_PRIO_MAX - 5, &in_task, 0);
 }
 
-#endif // MICROPY_HW_ENABLE_USBDEV && AMYBOARD_USB_EXPANDER
+#endif // AMYX_ENABLED
