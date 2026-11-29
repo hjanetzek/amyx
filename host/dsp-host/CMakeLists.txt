@@ -26,7 +26,11 @@ set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tulip/amyboard/dsp)
 get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
 # -ffp-contract=off: no fused multiply-add contraction, so host (x86, aarch64) and ESP (Xtensa madd.s)
 # round the same way; the firmware must use it for the plugins too (bit-exact parity, see README)
-set(PLUGIN_FLAGS -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror -ffp-contract=off)
+# Packagers' CFLAGS (e.g. -O3 -funsafe-math-optimizations / -ffast-math) must not reach the DSP code:
+# they break host/board/LV2 bit-exactness. Target options come after CMAKE_<LANG>_FLAGS, so these win.
+set(AMYX_FP_STRICT -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
+add_compile_options(${AMYX_FP_STRICT})   # every target below, incl. MI/logue glue and units
+set(PLUGIN_FLAGS -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror ${AMYX_FP_STRICT})
 if(AMYX_DSP_SANITIZE)
   set(SAN -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 endif()
@@ -194,7 +198,7 @@ if(AMYX_DSP_LOGUE_SDK)
     # -include stddef.h: SDK utils (buffer_ops.h) use size_t without including it; arm-none-eabi
     # headers happen to provide it
     # unit flags as logue.cmake (the static/firmware build): see there
-    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w -ffp-contract=off -fsingle-precision-constant -include stddef.h
+    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w ${AMYX_FP_STRICT} -fsingle-precision-constant -include stddef.h
                            $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-use-cxa-atexit> ${SAN})
     target_link_options(logue_${un} PRIVATE -Wl,--no-undefined -Wl,--no-warn-rwx-segments ${SAN})
     target_link_libraries(logue_${un} PRIVATE m)
@@ -272,12 +276,17 @@ if(LV2_FOUND)
   target_link_libraries(amyx-lv2gen PRIVATE amyx_dsp_host Threads::Threads)
   set(_lv2_mods "")
   foreach(p ${AMYX_DSP_LV2_PLUGINS})
+    # instance plugins (<name>_<k>) come from the MI/logue builds: fail loudly if their sources are missing
+    if(p MATCHES "_[0-9]+$" AND NOT p IN_LIST AMYX_DSP_MI_PLUGINS AND NOT p IN_LIST AMYX_DSP_LOGUE_STATIC_PLUGINS)
+      message(FATAL_ERROR "LV2 plugin '${p}' is not in the registry: MI sources missing (set AMYX_DSP_MI_SRC, "
+                          "see tulip/amyboard/dsp/mi/fetch.sh) or logue units not fetched; or drop it from AMYX_DSP_LV2_PLUGINS")
+    endif()
     string(REGEX REPLACE "_[0-9]+$" "" n ${p})
     add_library(lv2_${n} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/amyx_lv2.c)
     target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${LV2_INCLUDE_DIRS})
     target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p} AMYX_LV2_CV_PARAMS=${_lv2_cvp}
                                "AMYX_LV2_URI=\"https://github.com/hjanetzek/amyboard/dsp/${n}\"")
-    target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 -ffp-contract=off -Wall -Wextra)
+    target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 ${AMYX_FP_STRICT} -Wall -Wextra)
     target_link_libraries(lv2_${n} PRIVATE amyx_dsp_host m)
     target_link_options(lv2_${n} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
     set_target_properties(lv2_${n} PROPERTIES PREFIX "" OUTPUT_NAME ${n} LINKER_LANGUAGE CXX
