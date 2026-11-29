@@ -26,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace amyx {
 
@@ -90,6 +91,42 @@ struct CvCalibration {
     std::string text;
 };
 
+// DSP slot host (native firmware, caps "dsp"; SysEx 'D', docs/amyboard/usb_interface.md §5b).
+struct DspParam {
+    std::string name, unit;
+    double min = 0, max = 0, def = 0;
+    unsigned flags = 0;            // AMYX_DSP_PARAM_* (1 = log, 2 = stepped)
+};
+
+struct DspPluginInfo {
+    std::string name, category, version, license, description;
+    std::string events;            // supported optional calls: n(ote) b(end) t(empo) m(idi) s(tr) r(eset)
+    unsigned api = 0;
+    std::vector<std::string> presets;
+    std::vector<DspParam> params;
+    KeyValues raw;
+};
+
+struct DspSlot {
+    int index = 0;
+    bool loaded = false;
+    std::string plugin, category, mode, state;   // mode ser|par; state on|loading|retiring
+    int core = 1;                  // 1 = inline (audio task), 0 = core-0 worker (+1 block latency)
+    bool bypass = false, auto_bypassed = false, forward = false;
+    double est = 0, mean = 0, max = 0;           // % of the block's cycle budget
+    unsigned long overruns = 0, misses = 0, auto_count = 0, queue_drops = 0;
+    KeyValues raw;
+};
+
+struct DspStatus {
+    std::vector<DspSlot> slots;
+    double total = 0, total_max = 0, worker = 0, worker_max = 0;   // % of the block budget
+    unsigned long worker_misses = 0, overrun_blocks = 0;
+    std::string capture;           // src (USB IN = adc/loopback/sine) | dac (device compare)
+    double bend_range = 2;
+    KeyValues raw;
+};
+
 enum class Reboot { Plain, Bootloader, OtherSlot };
 
 class Control {
@@ -134,6 +171,30 @@ class Control {
     MidiRouting midi_routing();
     MidiRouting midi_routing_set(const std::string &kv);   // "din_to_synth=1;amy_to_din=0"
     MidiRouting midi_routing_set(std::optional<bool> din_to_synth, std::optional<bool> amy_to_din);
+
+    // ---- DSP slots (native firmware) ----
+    KeyValues dsp_summary();                          // L: plugins, slots, block, budget, arenas
+    std::vector<std::string> dsp_plugins();           // plugin names
+    DspPluginInfo dsp_plugin(const std::string &name);
+    DspStatus dsp_status();
+    // Loads a plugin into slot 0..3 (replacing what's there). core 0 = worker. Returns "ok ... est=x%".
+    // Throws if the plugin is unknown, needs too much memory or the core's cycle budget is exceeded.
+    // init: initial parameter values "<param>=<value> ..." (applied before the cost measurement).
+    std::string dsp_load(int slot, const std::string &plugin, int core = 1, bool parallel = false, bool forward = false,
+                         const std::string &init = "");
+    void dsp_unload(int slot);
+    KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
+    KeyValues dsp_params(int slot);
+    void dsp_bypass(int slot, bool on);               // off also clears an auto-bypass
+    void dsp_forward(int slot, bool on);              // cable-0 notes/bend/clock/MIDI -> slot
+    void dsp_preset(int slot, int preset);
+    void dsp_reset(int slot);                         // clear tails
+    // "src=cc|nrpn|pb|cv0|cv1,ch=0..16,num=N,slot=S,param=P[,lo=..,hi=..,curve=lin|log|sq]" -> map index
+    int dsp_map(const std::string &kv);
+    std::string dsp_maps();                           // "m0=cc/1/7>0.0[-60,0,lin];..." or "none"
+    void dsp_unmap(int index);                        // -1 = all
+    KeyValues dsp_options(const std::string &kv = "");   // cap=src|dac bend=<st> tempo=<bpm>
+    void dsp_reset_stats();
 
     // true once the board answered with request ids (expander firmware with caps "rid").
     bool uses_request_ids() const;

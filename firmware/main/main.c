@@ -13,6 +13,7 @@
 #include "audio_io.h"
 #include "cv_in.h"
 #include "usb_glue.h"
+#include "amyx_dsp_host.h"
 
 extern void usb_midi_boot_check(void);
 
@@ -29,6 +30,7 @@ void app_main(void) {
     board_pcm9211_init();
     board_gp8413_init();
     board_midi_init('A');
+    amyx_dsp_host_init();         // DSP slot host: arenas + core-0 worker
     audio_io_start();
     cv_in_start();
     usb_glue_start();

@@ -646,6 +646,7 @@ static uint64_t frame4_buf[BLOCK_FRAMES];     // one block of 4-ch OUT frames
 static uint32_t dry_buf[BLOCK_FRAMES];        // OUT 1/2 of this block, for the write wrapper
 static uint32_t ch34_buf[BLOCK_FRAMES];       // OUT 3/4 of this block
 static uint32_t dry_got;                      // frames of real data in dry_buf/ch34_buf
+static bool in_hold;                          // DSP host pushes the IN block itself
 #if AMYX_HAVE_AMY
 static int16_t amy_ext_buf[BLOCK_FRAMES * AMYX_N_CHANNELS];
 static bool amy_ext_zero = true;              // AMY's external input currently all zeros
@@ -835,7 +836,33 @@ void usb_audio_block_in(const int32_t *adc, size_t bytes_read, int64_t t0, int64
             break;
         }
     }
-    in_push_block(frame_buf);
+    if (!in_hold) {
+        in_push_block(frame_buf);
+    }
+}
+
+// DSP slot host hooks (native firmware): this block's data between
+// usb_audio_block_in() and the write.
+uint32_t usb_audio_block_usb(const uint32_t **ch12, const uint32_t **ch34) {
+    *ch12 = dry_buf;
+    *ch34 = ch34_buf;
+    return dry_got;
+}
+
+const uint32_t *usb_audio_block_in_frames(void) {
+    return frame_buf;
+}
+
+void usb_audio_set_in_hold(bool hold) {
+    in_hold = hold;
+}
+
+void usb_audio_block_in_push(const uint32_t *frames) {
+    in_push_block(frames);
+}
+
+void usb_audio_block_out_external(void) {
+    stats.i2s_blocks_out++;
 }
 
 void usb_audio_block_written(size_t bytes_written, uint32_t wait_us) {

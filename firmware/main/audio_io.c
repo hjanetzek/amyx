@@ -15,6 +15,7 @@
 #include "amyx_port.h"
 #include "usb_audio.h"
 #include "audio_io.h"
+#include "amyx_dsp_host.h"
 
 #define BLOCK_BYTES (AMYX_BLOCK_FRAMES * AMYX_N_CHANNELS * sizeof(int32_t))
 
@@ -35,8 +36,11 @@ static void audio_task(void *arg) {
         int64_t t0 = esp_timer_get_time();
         i2s_channel_read(rx_handle, rx_block, BLOCK_BYTES, &n, portMAX_DELAY);
         int64_t t1 = esp_timer_get_time();
+        // DSP slots loaded: the slot host builds the DAC block and the USB IN block.
+        bool dsp = amyx_dsp_host_active();
+        usb_audio_set_in_hold(dsp);
         usb_audio_block_in(rx_block, n, t0, t1);
-        const int32_t *out = usb_audio_block_out(NULL);
+        const int32_t *out = dsp ? amyx_dsp_host_block(rx_block) : usb_audio_block_out(NULL);
         int64_t t2 = esp_timer_get_time();
         size_t w = 0;
         i2s_channel_write(tx_handle, out, BLOCK_BYTES, &w, portMAX_DELAY);
@@ -86,5 +90,5 @@ void audio_io_start(void) {
     ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
     ESP_LOGI("audio", "I2S slave, block %d frames x %d DMA", AMYX_BLOCK_FRAMES, AMYX_DMA_BLOCKS);
     // Core 1 with the USB interrupt (as AMY's fill task in the dev build), above everything else.
-    xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, ESP_TASK_PRIO_MAX - 1, NULL, 1);
+    xTaskCreatePinnedToCore(audio_task, "audio", 8192, NULL, ESP_TASK_PRIO_MAX - 1, NULL, 1);
 }

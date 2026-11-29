@@ -9,6 +9,10 @@ measurements are in `usb-expander-plan.md` §4.
 - **libamyx**: a C++17 library for C++ programs that drive the board (RtAudio + RtMidi on
   ALSA, plus discovery and the SysEx control client).
 - **amyx-test**: the test and control tool, a thin client of libamyx.
+- **dsp-host/**: `amyx-dsp`, the host harness for the DSP slot plugins
+  (`tulip/amyboard/dsp/amyx_dsp.h`): offline WAV, real-time, bench, check and board compare
+  modes, plugin tests, the ESP cross-check (`make esp-lint`) and the logue SDK unit adapter.
+  See [dsp-host/README.md](dsp-host/README.md).
 - **examples/**: `amyx_play.cpp`, the template for an application; `ch34_fx.py`, which runs on
   the board (AMY effects on USB channels 3/4).
 - **linux/**: udev rule and WirePlumber rule. **phone/**: the s3ve3g bring-up script and its
@@ -84,6 +88,10 @@ timeout).
 | `cv cal`, `cv cal-clear out\|in <ch> [--save]` | all CV calibrations (SysEx `C L`); reset one (`C X`) |
 | `cv calibrate-in auto [<ch>] \| manual <ch> \| point <ch> <0\|1> <volts> [--save]` | CV-in calibration: `auto` through CV out N → CV in N loop cables (`C A`), `manual` asks for two known voltages (`C P`); usb_interface.md §5 |
 | `midi-route [din_to_synth=0\|1] [amy_to_din=0\|1]` | SysEx `M`: TRS MIDI routing (not stored) |
+| `dsp list`, `dsp info <plugin>`, `dsp status` | DSP slot host (native firmware, SysEx `D`): plugins with category/version/license, params and presets; slots with cycles (mean/max % of the block budget), overruns, worker misses, auto-bypass |
+| `dsp load <slot> <plugin> [<param>=<v>...] [--core 0\|1] [--parallel] [--fwd]`, `dsp unload <slot>` | load (cost measured, refused over budget) / unload; `--core 0` = core-0 worker (+1 block) |
+| `dsp set <slot> <param> <v>`, `dsp get`, `dsp bypass\|forward <slot> on\|off`, `dsp preset <slot> <n>`, `dsp reset <slot>` | parameters, bypass (off clears an auto-bypass), cable-0 MIDI forwarding, presets, clear tails |
+| `dsp map "<kv>"`, `dsp maps`, `dsp unmap <i\|all>`, `dsp opt [cap=src\|dac] [bend=] [tempo=] [delay=auto\|on]`, `dsp stats-reset` | CC/NRPN/pitch-bend/CV → parameter maps; device-compare capture (`cap=dac`), bend range, tempo, fixed worker latency; usb_interface.md §5b |
 | `ctl-stress [--clients N] [--seconds N]` | N control clients on their own sequencer connections and threads; every reply must answer its own request (request ids). PASS/FAIL |
 | `cv read [--seconds N]` | CV in values, decoded from the CV port's MIDI per the CV-in mapping |
 | `reboot [plain\|bootloader\|other] [--wait]` | SysEx `R` / `B0` / `B1`; `--wait` waits for re-enumeration and reconnects |

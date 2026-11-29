@@ -1,0 +1,5 @@
+/* exported by the harness executables for the counted plugin builds (amyx_dsp_cnt_*.so) */
+{
+  amyx_cnt;
+  amyx_cnt_*;
+};

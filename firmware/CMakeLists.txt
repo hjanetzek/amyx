@@ -12,6 +12,10 @@ cmake_minimum_required(VERSION 3.16)
 set(AMYX_BLOCK_FRAMES 32 CACHE STRING "I2S block size in frames")
 set(AMYX_DMA_BLOCKS 4 CACHE STRING "I2S DMA descriptors (blocks)")
 set(AMYX_USB_IRAM 1 CACHE STRING "USB ISR path in IRAM (ESP_INTR_FLAG_IRAM)")
+set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IRAM")
+# Default on (user decision 2026-11-29): bit-exact host/board plugin parity; costs
+# ~10-20% CPU per float-heavy plugin (biquad_eq +21%, mi_reverb +10%). 0 = allow FMA.
+set(AMYX_DSP_STRICT_FP 1 CACHE STRING "DSP plugins + slot host without FP contraction (-ffp-contract=off)")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(amyboard_native)

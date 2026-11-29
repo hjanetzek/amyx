@@ -17,7 +17,15 @@ install: all
 test: all
 	cd $(BUILD) && ctest --output-on-failure
 
+# ESP32-S3 cross-check of the DSP slot plugins (docker image espressif/idf:v5.4.1)
+esp-lint:
+	dsp-host/tools/esp_lint.sh
+
+# the host-side DSP plugin report (amyx-dsp check for every registered plugin)
+dsp-check: all
+	$(BUILD)/dsp-host/amyx-dsp check
+
 clean:
 	rm -rf $(BUILD) amyx-test
 
-.PHONY: all install test clean
+.PHONY: all install test clean esp-lint dsp-check

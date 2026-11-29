@@ -1,0 +1,178 @@
+# amyx-dsp: host harness for AMYboard DSP slot plugins (tulip/amyboard/dsp/amyx_dsp.h).
+# Included from ../CMakeLists.txt (add_subdirectory), or standalone: cmake -S dsp-host -B build-dsp
+#   -DAMYX_DSP_SANITIZE=ON   ASan + UBSan for plugins, harness and tests
+#   -DAMYX_DSP_REALTIME=OFF  no RtAudio/RtMidi/libamyx (offline, bench, tests only)
+cmake_minimum_required(VERSION 3.16)
+if(NOT DEFINED PROJECT_NAME)
+  project(amyx_dsp C CXX)
+  set(CMAKE_CXX_STANDARD 17)
+  set(AMYX_DSP_STANDALONE ON)
+endif()
+option(AMYX_DSP_SANITIZE "Build plugins, harness and tests with ASan/UBSan" OFF)
+option(AMYX_DSP_REALTIME "Real-time mode (RtAudio/RtMidi, libamyx)" ON)
+
+set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tulip/amyboard/dsp)
+get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
+# -ffp-contract=off: no fused multiply-add contraction, so host (x86, aarch64) and ESP (Xtensa madd.s)
+# round the same way; the firmware must use it for the plugins too (bit-exact parity, see README)
+set(PLUGIN_FLAGS -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror -ffp-contract=off)
+if(AMYX_DSP_SANITIZE)
+  set(SAN -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+endif()
+
+# --- static registry from plugins.list (one directory per line; dir name == plugin name;
+#     all *.c/*.cpp/*.cc in it are compiled with the directory on the include path)
+file(STRINGS ${DSP_DIR}/plugins.list _lines)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DSP_DIR}/plugins.list)
+set(AMYX_DSP_PLUGINS "")
+foreach(l ${_lines})
+  string(REGEX REPLACE "#.*" "" l "${l}")
+  string(STRIP "${l}" l)
+  if(l STREQUAL "" OR l IN_LIST AMYX_DSP_PLUGINS)
+    continue()
+  endif()
+  if(NOT IS_DIRECTORY ${DSP_DIR}/plugins/${l})
+    message(WARNING "plugins.list: ${l}: no directory plugins/${l}, skipped")
+    continue()
+  endif()
+  list(APPEND AMYX_DSP_PLUGINS ${l})
+endforeach()
+message(STATUS "amyx-dsp plugins: ${AMYX_DSP_PLUGINS}")
+
+set(_decl "")
+set(_tab "")
+foreach(p ${AMYX_DSP_PLUGINS})
+  file(GLOB _src CONFIGURE_DEPENDS ${DSP_DIR}/plugins/${p}/*.c ${DSP_DIR}/plugins/${p}/*.cpp ${DSP_DIR}/plugins/${p}/*.cc)
+  add_library(amyx_dsp_p_${p} OBJECT ${_src})
+  target_include_directories(amyx_dsp_p_${p} PRIVATE ${DSP_DIR} ${DSP_DIR}/plugins/${p})
+  target_compile_options(amyx_dsp_p_${p} PRIVATE $<$<COMPILE_LANGUAGE:C>:${PLUGIN_FLAGS}> -fPIC ${SAN})
+  list(APPEND _plugin_objs $<TARGET_OBJECTS:amyx_dsp_p_${p}>)
+  string(APPEND _decl "extern const amyx_dsp_plugin_t amyx_dsp_plugin_${p};\n")
+  string(APPEND _tab "    &amyx_dsp_plugin_${p},\n")
+  # the same plugin as a dlopen()-able .so exporting `amyx_dsp_plugin`
+  set(_shim ${CMAKE_CURRENT_BINARY_DIR}/so_${p}.c)
+  file(WRITE ${_shim}.in "/* ${p}: exported as amyx_dsp_plugin via --defsym */\n")
+  configure_file(${_shim}.in ${_shim} COPYONLY)
+  add_library(amyx_dsp_${p} MODULE ${_shim} $<TARGET_OBJECTS:amyx_dsp_p_${p}>)
+  target_include_directories(amyx_dsp_${p} PRIVATE ${DSP_DIR})
+  target_link_options(amyx_dsp_${p} PRIVATE "-Wl,--defsym=amyx_dsp_plugin=amyx_dsp_plugin_${p}" ${SAN})
+  target_link_libraries(amyx_dsp_${p} PRIVATE m)
+  set_target_properties(amyx_dsp_${p} PROPERTIES PREFIX "")
+  # counted build for `amyx-dsp check` (libm calls per block): amyx_dsp_cnt_<name>.so, the
+  # counters resolve against the harness executable (--dynamic-list src/count_exports.list)
+  add_library(amyx_dsp_cnt_${p} MODULE ${_shim} ${_src})
+  target_include_directories(amyx_dsp_cnt_${p} PRIVATE ${DSP_DIR} ${DSP_DIR}/plugins/${p})
+  target_compile_options(amyx_dsp_cnt_${p} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/count_shim.h)
+  target_link_options(amyx_dsp_cnt_${p} PRIVATE "-Wl,--defsym=amyx_dsp_plugin=amyx_dsp_plugin_${p}")
+  target_link_libraries(amyx_dsp_cnt_${p} PRIVATE m)
+  set_target_properties(amyx_dsp_cnt_${p} PROPERTIES PREFIX "")
+endforeach()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
+  "/* generated from plugins.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n")
+configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
+
+add_library(amyx_dsp_host STATIC
+  src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c src/kernels.c
+  ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
+target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} src)
+target_compile_options(amyx_dsp_host PRIVATE ${SAN})
+if(AMYX_DSP_SANITIZE)
+  target_compile_definitions(amyx_dsp_host PRIVATE AMYX_DSP_SANITIZED=1)
+endif()
+target_link_options(amyx_dsp_host PUBLIC ${SAN})
+target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS})
+set_source_files_properties(src/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
+
+# --- logue SDK v2 units (NTS-1 mkII platform) through the logue_unit adapter. The SDK is not
+#     vendored: point AMYX_DSP_LOGUE_SDK at a checkout of https://github.com/korginc/logue-sdk
+#     (BSD-3-Clause). AMYX_DSP_LOGUE_UNITS: unit source directories (the ones with unit.cc and
+#     header.c); each becomes logue_<dir>.so (dir "user" takes its parent's name), built with
+#     the SDK's websim host implementations of osc_api/fx_api and the CMSIS shim in logue/shim.
+set(AMYX_DSP_LOGUE_SDK "" CACHE PATH "logue-sdk checkout (enables the logue_unit adapter)")
+set(AMYX_DSP_LOGUE_UNITS "" CACHE STRING "logue SDK v2 unit source dirs to build as host .so")
+if(AMYX_DSP_LOGUE_SDK)
+  set(_lp ${AMYX_DSP_LOGUE_SDK}/platform/nts-1_mkii)
+  set(_linc ${CMAKE_CURRENT_SOURCE_DIR}/logue/shim ${_lp}/common ${AMYX_DSP_LOGUE_SDK}/websim/dsp)
+  target_sources(amyx_dsp_host PRIVATE logue/logue_unit.cpp)
+  set_source_files_properties(logue/logue_unit.cpp PROPERTIES INCLUDE_DIRECTORIES "${_linc}")
+  target_include_directories(amyx_dsp_host PUBLIC logue)
+  target_compile_definitions(amyx_dsp_host PUBLIC AMYX_DSP_WITH_LOGUE=1)
+  file(GLOB _websim ${AMYX_DSP_LOGUE_SDK}/websim/dsp/*.c ${AMYX_DSP_LOGUE_SDK}/websim/dsp/*.cpp)
+  # websim's osc_white() indexes sqrtm2log_lut_f out of range for r < 0.005: (uint32_t) of a
+  # negative float is undefined in C; ARM saturates it to 0, x86 does not (crash). Build a
+  # patched copy (in the build dir; the SDK checkout stays untouched) that clamps the argument.
+  list(FILTER _websim EXCLUDE REGEX "/osc_api\\.cpp$")
+  file(READ ${AMYX_DSP_LOGUE_SDK}/websim/dsp/osc_api.cpp _oa)
+  string(REPLACE "osc_sqrtm2logf(r1f)" "osc_sqrtm2logf(r1f < 0.005f ? 0.005f : r1f)" _oa "${_oa}")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/logue_websim_osc_api.cpp "${_oa}")
+  list(APPEND _websim ${CMAKE_CURRENT_BINARY_DIR}/logue_websim_osc_api.cpp)
+  foreach(ud ${AMYX_DSP_LOGUE_UNITS})
+    get_filename_component(un ${ud} NAME)
+    if(un STREQUAL "user")
+      get_filename_component(un ${ud} DIRECTORY)
+      get_filename_component(un ${un} NAME)
+    endif()
+    string(MAKE_C_IDENTIFIER ${un} un)
+    file(GLOB _us ${ud}/*.c ${ud}/*.cc ${ud}/*.cpp ${ud}/lib/*.c ${ud}/lib/*.cc ${ud}/lib/*.cpp)
+    list(FILTER _us EXCLUDE REGEX "wasm\\.cc$")
+    # SDK sample fix (logue-sdk e78b16c, nts-1_mkii waves/pluck): unit_init() never calls the
+    # processor's init(), which sets the filter coefficients (only the websim wasm.cc does), so
+    # the unit renders silence. Patched copy in the build dir; the checkout stays untouched.
+    if(EXISTS ${ud}/unit.cc)
+      file(READ ${ud}/unit.cc _uc)
+      string(FIND "${_uc}" "s_osc_instance.init(" _has_init)
+      string(FIND "${_uc}" "static Osc s_osc_instance" _is_proc)
+      if(_has_init EQUAL -1 AND NOT _is_proc EQUAL -1)
+        string(REPLACE "  return k_unit_err_none;\n}" "  s_osc_instance.init(reinterpret_cast<float *>(desc->hooks.sdram_alloc ? desc->hooks.sdram_alloc(s_osc_instance.getBufferSize() * sizeof(float)) : nullptr)); // amyx-dsp fix\n  return k_unit_err_none;\n}" _uc "${_uc}")
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/logue_${un}_unit.cc "${_uc}")
+        list(FILTER _us EXCLUDE REGEX "/unit\\.cc$")
+        list(APPEND _us ${CMAKE_CURRENT_BINARY_DIR}/logue_${un}_unit.cc)
+        message(STATUS "logue unit ${un}: unit_init() lacks the processor init(); building a patched copy")
+      endif()
+    endif()
+    # websim first: its static objects (osc_api noise source) must be constructed before the
+    # unit's static instance, whose constructor may already call osc_white()
+    add_library(logue_${un} MODULE ${_websim} ${_us})
+    set_target_properties(logue_${un} PROPERTIES PREFIX "" CXX_STANDARD 17)
+    target_include_directories(logue_${un} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/logue/shim ${ud} ${ud}/lib ${_lp}/common ${AMYX_DSP_LOGUE_SDK}/websim/dsp)
+    # -include stddef.h: SDK utils (buffer_ops.h) use size_t without including it; arm-none-eabi
+    # headers happen to provide it
+    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w -include stddef.h ${SAN})
+    target_link_options(logue_${un} PRIVATE -Wl,--no-undefined -Wl,--no-warn-rwx-segments ${SAN})
+    target_link_libraries(logue_${un} PRIVATE m)
+    list(APPEND AMYX_DSP_LOGUE_TARGETS logue_${un})
+  endforeach()
+endif()
+
+if(AMYX_DSP_REALTIME)
+  if(NOT TARGET amyx)
+    message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from tools/amyboard-usbif (or -DAMYX_DSP_REALTIME=OFF)")
+  endif()
+  add_executable(amyx-dsp src/main.cpp)
+  target_link_libraries(amyx-dsp PRIVATE amyx_dsp_host amyx PkgConfig::RTAUDIO PkgConfig::RTMIDI Threads::Threads)
+  target_compile_options(amyx-dsp PRIVATE ${SAN})
+  target_link_options(amyx-dsp PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/count_exports.list)
+  install(TARGETS amyx-dsp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+add_executable(amyx-dsp-test tests/dsp_tests.cpp tests/whitebox_biquad_eq.c tests/whitebox_mi_reverb.c)
+set_source_files_properties(tests/whitebox_biquad_eq.c tests/whitebox_mi_reverb.c PROPERTIES
+  COMPILE_OPTIONS "-std=c99;-Wno-unused-function" INCLUDE_DIRECTORIES "${DSP_DIR}")
+target_link_options(amyx-dsp-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/count_exports.list)
+target_link_libraries(amyx-dsp-test PRIVATE amyx_dsp_host)
+target_compile_options(amyx-dsp-test PRIVATE ${SAN})
+add_test(NAME dsp_plugins COMMAND amyx-dsp-test)
+foreach(p ${AMYX_DSP_PLUGINS})
+  add_test(NAME dsp_so_${p} COMMAND amyx-dsp-test --so $<TARGET_FILE:amyx_dsp_${p}>)
+endforeach()
+# static lints
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME dsp_lint COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/lint_plugins.py ${DSP_DIR}/plugins)
+endif()
+# ESP32-S3 cross-check (docker, espressif/idf:v5.4.1): `cmake --build <dir> --target esp-lint`
+add_custom_target(esp-lint COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/esp_lint.sh USES_TERMINAL
+  COMMENT "ESP32-S3 cross-check of the DSP plugins (docker espressif/idf:v5.4.1)")
+foreach(t ${AMYX_DSP_LOGUE_TARGETS})
+  add_test(NAME dsp_${t} COMMAND amyx-dsp-test --so logue:$<TARGET_FILE:${t}> --third-party)
+endforeach()

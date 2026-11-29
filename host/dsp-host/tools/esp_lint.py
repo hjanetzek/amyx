@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""esp_lint.py -- static ESP32-S3 cross-check of DSP slot plugins (no board needed).
+
+Compiles every plugin with the firmware's xtensa-esp32s3-elf-gcc flags (tulip/amyboard-native,
+-O2 -mlongcalls -ffunction-sections ...), then reads the objects with nm/objdump and reports per
+plugin and function:
+  soft-double helpers (__adddf3, __muldf3, __extendsfdf2, ...)   FAIL inside process(), else WARN
+  64-bit integer div/mod helpers (__udivdi3, __umoddi3, ...)     WARN (FAIL with --strict)
+  soft single-float helpers (__divsf3: float '/' is a libgcc call on the S3, ~40 cycles) WARN
+  libm calls (powf, expf, sinf, ...)                              WARN (per-sample? see amyx-dsp check)
+  malloc/free/printf family                                        FAIL inside process(), else WARN
+  mutable globals (.data/.bss)                                     FAIL (the contract forbids them)
+  code (.text+.literal) and .rodata sizes                          info (IRAM/flash pressure)
+"inside process()" = reachable from the descriptor's process pointer through the call graph
+(relocations of each -ffunction-sections section; static helpers inlined by -O2 count as
+process itself).
+
+Usage (inside espressif/idf:v5.4.1, see esp_lint.sh):
+  esp_lint.py --dsp tulip/amyboard/dsp [--plugins-list FILE] [--extra DIR...] [--out DIR] [--strict]
+Exit status 1 on any FAIL.
+"""
+import argparse
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+FLAGS = ("-mlongcalls -O2 -ffunction-sections -fdata-sections -fno-jump-tables -fno-tree-switch-conversion "
+         "-fstrict-volatile-bitfields -mdisable-hardware-atomics -fno-builtin-memcpy -fno-builtin-memset "
+         "-Wall -Wextra -Wno-unused-parameter -Wdouble-promotion -gdwarf-4").split()
+CFLAGS = ["-std=gnu17"]
+CXXFLAGS = ["-std=gnu++2b", "-fno-exceptions", "-fno-rtti"]
+
+SOFT_DOUBLE = re.compile(r"^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)df3?$|^__(extendsfdf2|truncdfsf2|"
+                         r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi|floatsidf|floatunsidf|floatdidf|floatundidf)$")
+# single-precision helpers that are library calls on the S3 FPU (no hardware divide/convert)
+SOFT_FLOAT = re.compile(r"^__(divsf3|fixsfdi|fixunssfdi|floatdisf|floatundisf)$")
+DIV64 = {"__udivdi3", "__umoddi3", "__divdi3", "__moddi3", "__udivmoddi4", "__divmoddi4"}
+LIBM = re.compile(r"^(powf|expf|exp2f|expm1f|logf|log2f|log10f|log1pf|sinf|cosf|sincosf|tanf|tanhf|sinhf|coshf|"
+                  r"asinf|acosf|atanf|atan2f|fmodf|sqrtf|cbrtf|floorf|ceilf|roundf|lrintf|lroundf|truncf|"
+                  r"pow|exp|exp2|log|log2|log10|sin|cos|tan|tanh|atan2|fmod|sqrt|floor|ceil|round)$")
+ALLOC = re.compile(r"^(malloc|calloc|realloc|free|heap_caps_\w+|printf|sprintf|snprintf|vsnprintf|fprintf|"
+                   r"puts|putchar|esp_log_\w+|_printf_float|__ssputs_r|_svfprintf_r|_vfprintf_r)$")
+# snprintf in param_str (UI, not real time) is fine; inside process it is not
+PROC_FIELD_OFFSET = 40   # offsetof(amyx_dsp_plugin_t, process) on the 32-bit ESP (11th pointer-size field)
+
+
+def tool(name):
+    for d in glob.glob("/opt/esp/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin"):
+        p = os.path.join(d, "xtensa-esp32s3-elf-" + name)
+        if os.path.exists(p):
+            return p
+    p = shutil.which("xtensa-esp32s3-elf-" + name)
+    if not p:
+        sys.exit("esp_lint: xtensa-esp32s3-elf-%s not found (run inside espressif/idf:v5.4.1, see esp_lint.sh)" % name)
+    return p
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(" ".join(cmd) + "\n" + r.stderr)
+    return r.stdout
+
+
+def read_list(path):
+    names = []
+    for line in open(path):
+        line = line.split("#", 1)[0].strip()
+        if line and line not in names:
+            names.append(line)
+    return names
+
+
+def analyze(objs, name):
+    """per-object: sections, symbols, relocations -> function graph and findings"""
+    funcs = {}      # function -> set(referenced symbols)
+    defined = {}    # symbol -> section
+    sizes = {"text": 0, "rodata": 0, "data": 0, "bss": 0}
+    globals_mut = []
+    desc_targets = {}
+    for o in objs:
+        # mutable globals: data/bss symbols (nm types d/D/b/B/s/S/g/G)
+        for line in run([tool("nm"), "-S", "--defined-only", o]).splitlines():
+            parts = line.split()
+            if len(parts) == 4:
+                _, size, t, sym = parts
+                if t in "dDbBsSgG" and int(size, 16) > 0:
+                    globals_mut.append((sym, "data" if t in "dDgG" else "bss", int(size, 16)))
+        for line in run([tool("size"), "-A", o]).splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            sec, sz = parts[0], int(parts[1])
+            if sec.startswith(".text") or sec.startswith(".literal"):
+                sizes["text"] += sz
+            elif sec.startswith(".rodata"):
+                sizes["rodata"] += sz
+            elif sec.startswith(".data") or sec.startswith(".sdata"):
+                sizes["data"] += sz
+            elif sec.startswith(".bss") or sec.startswith(".sbss"):
+                sizes["bss"] += sz
+        # relocations per section: .text.f / .literal.f -> function f references symbol s
+        cur = None
+        for line in run([tool("objdump"), "-r", o]).splitlines():
+            m = re.match(r"^RELOCATION RECORDS FOR \[(.+)\]:", line)
+            if m:
+                cur = m.group(1)
+                continue
+            m = re.match(r"^([0-9a-f]+)\s+(\S+)\s+(\S+?)(?:[+-]0x[0-9a-f]+)?$", line)
+            if not m or not cur:
+                continue
+            off, sym = int(m.group(1), 16), m.group(3)
+            fm = re.match(r"^\.(?:text|literal)\.(.+)$", cur)
+            if fm:
+                funcs.setdefault(fm.group(1), set()).add(sym)
+            dm = re.match(r"^\.(?:data\.rel\.ro|rodata|data)(?:\.local)?\.(amyx_dsp_plugin_\w+)$", cur)
+            if dm:
+                desc_targets[off] = sym
+    # resolve section-symbol references (".text.foo" -> foo)
+    for f, refs in funcs.items():
+        res = set()
+        for r in refs:
+            mm = re.match(r"^\.(?:text|literal)\.(.+)$", r)
+            res.add(mm.group(1) if mm else r)
+        funcs[f] = res
+    proc = desc_targets.get(PROC_FIELD_OFFSET)
+    if proc:
+        mm = re.match(r"^\.text\.(.+)$", proc)
+        proc = mm.group(1) if mm else proc
+    reach = set()
+    if proc:
+        stack = [proc]
+        while stack:
+            f = stack.pop()
+            if f in reach:
+                continue
+            reach.add(f)
+            for r in funcs.get(f, ()):
+                if r in funcs:
+                    stack.append(r)
+    return funcs, proc, reach, sizes, globals_mut
+
+
+def classify(sym):
+    if SOFT_DOUBLE.match(sym):
+        return "soft-double"
+    if SOFT_FLOAT.match(sym):
+        return "soft-float"
+    if sym in DIV64:
+        return "div64"
+    if LIBM.match(sym):
+        return "libm"
+    if ALLOC.match(sym):
+        return "alloc/io"
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dsp", required=True)
+    ap.add_argument("--plugins-list")
+    ap.add_argument("--extra", nargs="*", default=[], help="extra plugin dirs (dir name = plugin name)")
+    ap.add_argument("--out", default="/tmp/amyx-esp-lint")
+    ap.add_argument("--strict", action="store_true")
+    a = ap.parse_args()
+    dsp = os.path.abspath(a.dsp)
+    names = read_list(a.plugins_list or os.path.join(dsp, "plugins.list"))
+    dirs = [(n, os.path.join(dsp, "plugins", n)) for n in names] + [(os.path.basename(d.rstrip("/")), d) for d in a.extra]
+    os.makedirs(a.out, exist_ok=True)
+    gcc, gxx = tool("gcc"), tool("g++")
+    print("esp_lint: %s (%s)" % (gcc, run([gcc, "-dumpversion"]).strip()))
+    print("flags: " + " ".join(FLAGS))
+    total_fail = 0
+    rows = []
+    for name, d in dirs:
+        if not os.path.isdir(d):
+            print("%-14s missing directory %s" % (name, d))
+            continue
+        objs = []
+        for src in sorted(glob.glob(os.path.join(d, "*.c")) + glob.glob(os.path.join(d, "*.cpp")) + glob.glob(os.path.join(d, "*.cc"))):
+            obj = os.path.join(a.out, name + "_" + os.path.basename(src) + ".o")
+            cxx = not src.endswith(".c")
+            cmd = [gxx if cxx else gcc] + FLAGS + (CXXFLAGS if cxx else CFLAGS) + ["-I", dsp, "-I", d, "-c", src, "-o", obj]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                print("%-14s COMPILE FAIL\n%s" % (name, r.stderr))
+                total_fail += 1
+                objs = None
+                break
+            for w in r.stderr.splitlines():
+                if "warning" in w:
+                    print("  " + w)
+            objs.append(obj)
+        if not objs:
+            continue
+        funcs, proc, reach, sizes, gm = analyze(objs, name)
+        # fused multiply-add contraction (gnu17 default -ffp-contract=fast): Xtensa madd.s/msub.s
+        # round once, the host's separate mul + add twice -> no bit-exact host/board parity
+        fma = sum(len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", o]))) for o in objs)
+        verdict = "ok"
+        findings = []
+        for f in sorted(funcs):
+            for sym in sorted(funcs[f]):
+                c = classify(sym)
+                if not c:
+                    continue
+                inproc = f in reach
+                sev = "WARN"
+                if inproc and c in ("soft-double", "alloc/io"):
+                    sev = "FAIL"
+                if c == "div64" and inproc and a.strict:
+                    sev = "FAIL"
+                findings.append((sev, c, f, sym, inproc))
+        for sym, sec, size in gm:
+            findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
+        if fma and "-ffp-contract=off" not in FLAGS + sys.argv:
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        if any(x[0] == "FAIL" for x in findings):
+            verdict = "FAIL"
+            total_fail += 1
+        elif findings:
+            verdict = "WARN"
+        rows.append((name, verdict, sizes, proc))
+        print("\n%-14s %-4s  code %5d B  rodata %5d B  data %d B  bss %d B  process=%s (%d functions reachable)" %
+              (name, verdict, sizes["text"], sizes["rodata"], sizes["data"], sizes["bss"], proc or "?", len(reach)))
+        for sev, c, f, sym, inproc in findings:
+            print("  %-4s %-14s %-22s -> %-16s %s" % (sev, c, f, sym, "IN process() call graph" if inproc else ""))
+    print("\nsummary:")
+    for name, verdict, sizes, proc in rows:
+        print("  %-14s %-4s code %5d B rodata %5d B" % (name, verdict, sizes["text"], sizes["rodata"]))
+    return 1 if total_fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -447,6 +447,23 @@ uint32_t __wrap_tud_midi_n_stream_read(uint8_t itf, uint8_t cable_num, void *buf
 }
 #endif // AMYX_HAVE_AMY
 
+// DSP slot host (native firmware, tulip/amyboard/dsp/host_esp). Weak defaults
+// for builds without it.
+__attribute__((weak)) bool amyx_dsp_midi_in(const uint8_t ev[4]) {
+    (void)ev;
+    return false;
+}
+
+__attribute__((weak)) int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
+    (void)text;
+    snprintf(out, outlen, "error: no DSP slot host in this firmware");
+    return -1;
+}
+
+__attribute__((weak)) void amyx_dsp_stats_text(char *out, size_t outlen) {
+    if (outlen) out[0] = 0;
+}
+
 static void syn_put(uint32_t v) {
 #if AMYX_HAVE_AMY
     if (rfill(&syn_ri) < SYN_N) {
@@ -455,8 +472,11 @@ static void syn_put(uint32_t v) {
         mstats.synth_dropped++;
     }
 #else
-    (void)v;
-    mstats.synth_ignored++;   // no synth behind cable 0
+    uint8_t ev[4];
+    memcpy(ev, &v, 4);
+    if (!amyx_dsp_midi_in(ev)) {
+        mstats.synth_ignored++;   // no synth behind cable 0, and no DSP slot took it
+    }
 #endif
 }
 
@@ -487,7 +507,7 @@ static uint8_t ctrl_rid[3];
 static bool ctrl_rid_on;
 
 static void ctrl_reply(uint8_t cmd, const char *text) {
-    static uint8_t msg[8 + 3 + 600];   // only the usb_midi task replies
+    static uint8_t msg[8 + 3 + 1100];  // only the usb_midi task replies
     uint32_t n = 0;
     memcpy(msg, ctrl_prefix, 6); n = 6;
     if (ctrl_rid_on) {
@@ -539,7 +559,7 @@ void usb_midi_reboot_to_rom_bootloader(void) {   // e.g. the native firmware's 1
 
 static void ctrl_handle(const uint8_t *p, uint32_t n) {
     // p: bytes after the 6-byte prefix, up to (excluding) F7
-    static char txt[600];
+    static char txt[1100];
     ctrl_rid_on = false;
     if (n >= 1 && p[0] == '@') {
         if (n < 4) {
@@ -566,7 +586,7 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
 #if AMYX_HAVE_AMY
                 "rid,midi_route,cv_in_cal"
 #else
-                "rid,cv_in_cal;synth=none"
+                "rid,cv_in_cal,dsp;synth=none"
 #endif
                 );
             ctrl_reply('I', txt);
@@ -594,6 +614,14 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
                 (long)a.in_corr_min, (long)a.in_corr_max, (unsigned long)a.in_ring_avg,
                 (unsigned long)a.i2s_late_blocks, (unsigned long)a.i2s_period_max_us,
                 (unsigned long)a.i2s_lost_blocks);
+            {
+                size_t l = strlen(txt);
+                if (l + 2 < sizeof(txt)) {
+                    char d[400];
+                    amyx_dsp_stats_text(d, sizeof(d));
+                    if (d[0]) snprintf(txt + l, sizeof(txt) - l, ";%s", d);
+                }
+            }
             ctrl_reply('S', txt);
             if (n > 1 && p[1] == 'R') {
                 usb_audio_reset_stats();
@@ -632,6 +660,15 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
             cv_midi_ctrl(p + 1, n - 1, txt, sizeof(txt));
             ctrl_reply('C', txt);
             break;
+        case 'D': {  // DSP slot host: 'D' <sub> [args] (tulip/amyboard/dsp/host_esp)
+            char t[CTRL_MAX];
+            uint32_t k = n - 1 < sizeof(t) - 1 ? n - 1 : sizeof(t) - 1;
+            memcpy(t, p + 1, k);
+            t[k] = 0;
+            amyx_dsp_ctrl(t, txt, sizeof(txt));
+            ctrl_reply('D', txt);
+            break;
+        }
         case 'M': {  // MIDI routing: 'M' [din_to_synth=0|1;amy_to_din=0|1]
             char t[96];
             uint32_t k = n - 1 < sizeof(t) - 1 ? n - 1 : sizeof(t) - 1;

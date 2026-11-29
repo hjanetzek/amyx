@@ -547,6 +547,128 @@ static int cmd_cv(Args &a)
     return 1;
 }
 
+// DSP slot host (native firmware): SysEx 'D'
+static void print_dsp_status(const amyx::DspStatus &st)
+{
+    for (auto &s : st.slots) {
+        if (!s.loaded) {
+            printf("  slot %d  -\n", s.index);
+            continue;
+        }
+        printf("  slot %d  %-12s %-8s core %d %s %-8s%s%s%s  est %5.2f%%  mean %5.2f%%  max %5.2f%%  over %lu  miss %lu  auto %lu\n",
+               s.index, s.plugin.c_str(), s.category.c_str(), s.core, s.mode.c_str(), s.state.c_str(),
+               s.bypass ? " bypass" : "", s.auto_bypassed ? " AUTO-BYPASSED" : "", s.forward ? " fwd" : "", s.est,
+               s.mean, s.max, s.overruns, s.misses, s.auto_count);
+    }
+    printf("  inline %.2f%% (max %.2f%%)  worker %.2f%% (max %.2f%%)  worker misses %lu  overrun blocks %lu  cap=%s  bend=%g\n",
+           st.total, st.total_max, st.worker, st.worker_max, st.worker_misses, st.overrun_blocks, st.capture.c_str(),
+           st.bend_range);
+}
+
+static int cmd_dsp(Args &a)
+{
+    Common c(a);
+    int core = a.geti("core", 1);
+    bool par = a.has("parallel"), fwd = a.has("fwd");
+    if (!a.check("dsp") || !c.ok)
+        return 1;
+    std::string sub = a.pos.size() > 1 ? a.pos[1] : "status";
+    auto arg = [&](size_t i) { return a.pos.size() > i ? a.pos[i] : std::string(); };
+    auto onoff = [](const std::string &v) { return v == "on" || v == "1" || v == "true"; };
+    Session s(c);
+    auto &ctl = *s.ctl;
+    if (sub == "list") {
+        amyx::KeyValues sum = ctl.dsp_summary();
+        printf("  %s slots, block %s frames, budget %s cycles/block, mem %s B/slot (%s), fast_mem %s B/slot\n",
+               sum["slots"].c_str(), sum["block"].c_str(), sum["budget"].c_str(), sum["mem"].c_str(),
+               sum["psram"] == "1" ? "PSRAM" : "internal", sum["fast"].c_str());
+        for (auto &n : ctl.dsp_plugins()) {
+            amyx::DspPluginInfo p = ctl.dsp_plugin(n);
+            printf("  %-14s %-9s %-8s %-6s %s\n", p.name.c_str(), p.category.c_str(), p.version.c_str(),
+                   p.license.c_str(), p.description.c_str());
+        }
+        return 0;
+    }
+    if (sub == "info" && a.pos.size() == 3) {
+        amyx::DspPluginInfo p = ctl.dsp_plugin(arg(2));
+        printf("  %s %s (%s, %s, API %u): %s\n  events: %s\n", p.name.c_str(), p.version.c_str(), p.category.c_str(),
+               p.license.c_str(), p.api, p.description.c_str(), p.events.empty() ? "-" : p.events.c_str());
+        for (size_t i = 0; i < p.params.size(); i++) {
+            auto &q = p.params[i];
+            printf("  p%-2zu %-16s %-6s %g .. %g (default %g)%s%s\n", i, q.name.c_str(), q.unit.c_str(), q.min, q.max,
+                   q.def, q.flags & 1 ? " log" : "", q.flags & 2 ? " stepped" : "");
+        }
+        for (size_t i = 0; i < p.presets.size(); i++)
+            printf("  preset %zu: %s\n", i, p.presets[i].c_str());
+        return 0;
+    }
+    if (sub == "status") {
+        print_dsp_status(ctl.dsp_status());
+        return 0;
+    }
+    if (sub == "load" && a.pos.size() >= 4) {
+        std::string init;   // further positionals: <param>=<value>
+        for (size_t i = 4; i < a.pos.size(); i++)
+            init += (init.empty() ? "" : " ") + a.pos[i];
+        printf("  %s\n", ctl.dsp_load(atoi(arg(2).c_str()), arg(3), core, par, fwd, init).c_str());
+        return 0;
+    }
+    if (sub == "unload" && a.pos.size() == 3) {
+        ctl.dsp_unload(atoi(arg(2).c_str()));
+        printf("  ok\n");
+        return 0;
+    }
+    if ((sub == "set" && a.pos.size() == 5) || (sub == "get" && a.pos.size() == 3)) {
+        int slot = atoi(arg(2).c_str());
+        amyx::KeyValues kv = sub == "set" ? ctl.dsp_set(slot, arg(3), atof(arg(4).c_str())) : ctl.dsp_params(slot);
+        print_kv(kv);
+        return 0;
+    }
+    if ((sub == "bypass" || sub == "forward" || sub == "preset") && a.pos.size() == 4) {
+        int slot = atoi(arg(2).c_str());
+        if (sub == "bypass") ctl.dsp_bypass(slot, onoff(arg(3)));
+        else if (sub == "forward") ctl.dsp_forward(slot, onoff(arg(3)));
+        else ctl.dsp_preset(slot, atoi(arg(3).c_str()));
+        print_dsp_status(ctl.dsp_status());
+        return 0;
+    }
+    if (sub == "reset" && a.pos.size() == 3) {
+        ctl.dsp_reset(atoi(arg(2).c_str()));
+        printf("  ok\n");
+        return 0;
+    }
+    if (sub == "map" && a.pos.size() == 3) {
+        printf("  map %d\n", ctl.dsp_map(arg(2)));
+        return 0;
+    }
+    if (sub == "maps") {
+        printf("  %s\n", ctl.dsp_maps().c_str());
+        return 0;
+    }
+    if (sub == "unmap" && a.pos.size() == 3) {
+        ctl.dsp_unmap(arg(2) == "all" ? -1 : atoi(arg(2).c_str()));
+        printf("  ok\n");
+        return 0;
+    }
+    if (sub == "opt") {
+        std::string kv;
+        for (size_t i = 2; i < a.pos.size(); i++)
+            kv += (kv.empty() ? "" : " ") + a.pos[i];
+        print_kv(ctl.dsp_options(kv));
+        return 0;
+    }
+    if (sub == "stats-reset") {
+        ctl.dsp_reset_stats();
+        printf("  ok\n");
+        return 0;
+    }
+    fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] |\n"
+                    "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass|forward <slot> on|off |\n"
+                    "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain_db[,lo=,hi=,curve=]\" |\n"
+                    "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] | stats-reset\n");
+    return 1;
+}
+
 static int cmd_midi_route(Args &a)
 {
     Common c(a);
@@ -1654,6 +1776,9 @@ static void usage()
         "            calibrate <ch> [<m_lo> <m_hi>] [--save] | cal | cal-clear out|in <ch> [--save] |\n"
         "            calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] | read [--seconds N]\n"
         "  midi-route [din_to_synth=0|1] [amy_to_din=0|1]   TRS MIDI routing (SysEx M; not stored)\n"
+        "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] |\n"
+        "            unload | set <slot> <param> <v> | get | bypass|forward <slot> on|off | preset | reset |\n"
+        "            map \"<kv>\" | maps | unmap <i|all> | opt [cap=src|dac bend= tempo=] | stats-reset   (native firmware)\n"
         "  ctl-stress [--clients N] [--seconds N]            concurrent control clients (request ids)\n"
         "  reboot    [plain|bootloader|other] [--wait]       other = the stock firmware in the other OTA slot\n"
         "  meter     [--backend rtaudio-alsa|rtaudio-jack|sdl] [--seconds N] [--frames N] [--periods N]\n"
@@ -1678,6 +1803,7 @@ int main(int argc, char **argv)
     Args a(argc - 1, argv + 1,
            {"all", "no-query", "no-sdl", "rtaudio", "rtmidi", "reset", "raw", "cv", "save", "wait", "tone", "silence34",
             "no-capture", "no-playback", "no-control", "duplex", "split", "digital", "keep-config", "plain", "verbose",
+            "parallel", "fwd",
             "help"});
     try {
         if (cmd == "list") return cmd_list(a);
@@ -1688,6 +1814,7 @@ int main(int argc, char **argv)
         if (cmd == "reboot") return cmd_reboot(a);
         if (cmd == "midi-route") return cmd_midi_route(a);
         if (cmd == "ctl-stress") return cmd_ctl_stress(a);
+        if (cmd == "dsp") return cmd_dsp(a);
         if (cmd == "meter") return cmd_meter(a);
         if (cmd == "loopback") return cmd_loopback(a);
         if (cmd == "monitor") return cmd_monitor(a);

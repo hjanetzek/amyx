@@ -4,3 +4,5 @@
 #  - all *.c/*.cpp/*.cc in the directory are compiled, with the directory on the include path
 #  - append lines only; '#' starts a comment
 gain
+biquad_eq
+mi_reverb

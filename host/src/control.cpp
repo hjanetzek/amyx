@@ -454,6 +454,167 @@ CvCalibration Control::cv_calibration_clear(bool output, int ch)
     return cal_from(request('C', std::string("X") + (output ? "o" : "i") + std::to_string(ch)));
 }
 
+// ---- DSP slots ----
+static std::string dsp_req(Control &c, const std::string &args, std::chrono::milliseconds t = std::chrono::milliseconds(3000))
+{
+    std::string r = c.request('D', args, t);
+    if (r.rfind("error", 0) == 0)
+        throw Error("board: dsp: " + r);
+    return r;
+}
+
+KeyValues Control::dsp_summary() { return parse_kv(dsp_req(*this, "L")); }
+
+std::vector<std::string> Control::dsp_plugins()
+{
+    std::vector<std::string> v;
+    std::string list = str(dsp_summary(), "plugins");
+    size_t i = 0;
+    while (i < list.size()) {
+        size_t j = list.find(',', i);
+        if (j == std::string::npos)
+            j = list.size();
+        std::string e = list.substr(i, j - i);
+        v.push_back(e.substr(0, e.find(':')));
+        i = j + 1;
+    }
+    return v;
+}
+
+static std::vector<std::string> split(const std::string &s, char sep)
+{
+    std::vector<std::string> v;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find(sep, i);
+        if (j == std::string::npos)
+            j = s.size();
+        v.push_back(s.substr(i, j - i));
+        i = j + 1;
+    }
+    return v;
+}
+
+DspPluginInfo Control::dsp_plugin(const std::string &name)
+{
+    DspPluginInfo p;
+    p.raw = parse_kv(dsp_req(*this, "P " + name));
+    p.name = str(p.raw, "name");
+    p.category = str(p.raw, "cat");
+    p.version = str(p.raw, "ver");
+    p.license = str(p.raw, "license");
+    p.description = str(p.raw, "desc");
+    p.events = str(p.raw, "events");
+    p.api = (unsigned)ul(p.raw, "api");
+    std::string pr = str(p.raw, "presets");
+    size_t colon = pr.find(':');
+    if (colon != std::string::npos)
+        p.presets = split(pr.substr(colon + 1), '|');
+    for (int k = 0;; k++) {
+        auto it = p.raw.find("p" + std::to_string(k));
+        if (it == p.raw.end())
+            break;
+        auto f = split(it->second, ',');
+        DspParam q;
+        q.name = f.size() > 0 ? f[0] : "";
+        q.unit = f.size() > 1 ? f[1] : "";
+        q.min = f.size() > 2 ? atof(f[2].c_str()) : 0;
+        q.max = f.size() > 3 ? atof(f[3].c_str()) : 0;
+        q.def = f.size() > 4 ? atof(f[4].c_str()) : 0;
+        q.flags = f.size() > 5 ? (unsigned)atoi(f[5].c_str()) : 0;
+        p.params.push_back(q);
+    }
+    return p;
+}
+
+DspStatus Control::dsp_status()
+{
+    DspStatus st;
+    st.raw = parse_kv(dsp_req(*this, "S"));
+    for (int i = 0;; i++) {
+        auto it = st.raw.find("s" + std::to_string(i));
+        if (it == st.raw.end())
+            break;
+        DspSlot s;
+        s.index = i;
+        std::string v = it->second;
+        size_t comma = v.find(',');
+        s.plugin = v.substr(0, comma);
+        s.loaded = s.plugin != "-";
+        if (!s.loaded)
+            s.plugin.clear();
+        s.raw = parse_kv(comma == std::string::npos ? "" : v.substr(comma + 1), ",");
+        s.category = str(s.raw, "cat");
+        s.mode = str(s.raw, "mode");
+        s.state = str(s.raw, "state");
+        s.core = (int)ul(s.raw, "core");
+        s.bypass = ul(s.raw, "bypass") != 0;
+        s.auto_bypassed = ul(s.raw, "auto") != 0;
+        s.forward = ul(s.raw, "fwd") != 0;
+        s.est = atof(str(s.raw, "est").c_str());
+        s.mean = atof(str(s.raw, "mean").c_str());
+        s.max = atof(str(s.raw, "max").c_str());
+        s.overruns = ul(s.raw, "over");
+        s.misses = ul(s.raw, "miss");
+        s.auto_count = ul(s.raw, "autocount");
+        s.queue_drops = ul(s.raw, "qdrop");
+        st.slots.push_back(s);
+    }
+    auto pair = [&](const char *k, double &a, double &b) {
+        std::string v = str(st.raw, k);
+        a = atof(v.c_str());
+        size_t sl = v.find('/');
+        b = sl == std::string::npos ? 0 : atof(v.c_str() + sl + 1);
+    };
+    pair("total", st.total, st.total_max);
+    pair("worker", st.worker, st.worker_max);
+    st.worker_misses = ul(st.raw, "miss");
+    st.overrun_blocks = ul(st.raw, "over");
+    st.capture = str(st.raw, "cap");
+    st.bend_range = atof(str(st.raw, "bend").c_str());
+    return st;
+}
+
+std::string Control::dsp_load(int slot, const std::string &plugin, int core, bool parallel, bool forward,
+                              const std::string &init)
+{
+    std::string a = "A" + std::to_string(slot) + " " + plugin + " core=" + std::to_string(core ? 1 : 0);
+    if (parallel)
+        a += " mode=par";
+    if (forward)
+        a += " fwd=1";
+    if (!init.empty())
+        a += " " + init;
+    return dsp_req(*this, a, std::chrono::milliseconds(5000));
+}
+
+void Control::dsp_unload(int slot) { dsp_req(*this, "U" + std::to_string(slot)); }
+
+KeyValues Control::dsp_set(int slot, const std::string &param, double value)
+{
+    char v[48];
+    snprintf(v, sizeof v, "%.9g", value);
+    return parse_kv(dsp_req(*this, "V" + std::to_string(slot) + " " + param + " " + v));
+}
+
+KeyValues Control::dsp_params(int slot) { return parse_kv(dsp_req(*this, "G" + std::to_string(slot))); }
+void Control::dsp_bypass(int slot, bool on) { dsp_req(*this, "B" + std::to_string(slot) + " " + (on ? "1" : "0")); }
+void Control::dsp_forward(int slot, bool on) { dsp_req(*this, "F" + std::to_string(slot) + " " + (on ? "1" : "0")); }
+void Control::dsp_preset(int slot, int preset) { dsp_req(*this, "K" + std::to_string(slot) + " " + std::to_string(preset)); }
+void Control::dsp_reset(int slot) { dsp_req(*this, "Z" + std::to_string(slot)); }
+
+int Control::dsp_map(const std::string &kv)
+{
+    std::string r = dsp_req(*this, "M " + kv);
+    size_t p = r.find("map=");
+    return p == std::string::npos ? -1 : atoi(r.c_str() + p + 4);
+}
+
+std::string Control::dsp_maps() { return dsp_req(*this, "M"); }
+void Control::dsp_unmap(int index) { dsp_req(*this, index < 0 ? std::string("X*") : "X" + std::to_string(index)); }
+KeyValues Control::dsp_options(const std::string &kv) { return parse_kv(dsp_req(*this, "O " + kv)); }
+void Control::dsp_reset_stats() { dsp_req(*this, "R"); }
+
 std::string Control::reboot(Reboot kind)
 {
     switch (kind) {

@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #define AMYX_SAMPLE_RATE        44100
 #define AMYX_N_CHANNELS         2
@@ -165,5 +166,17 @@ void usb_audio_reset_stats(void);
 void usb_audio_block_in(const int32_t *adc, size_t bytes_read, int64_t t0, int64_t t1);
 const int32_t *usb_audio_block_out(const int32_t *synth);
 void usb_audio_block_written(size_t bytes_written, uint32_t wait_us);
+
+// DSP slot host (native firmware), between block_in and the write:
+//   block_usb:       this block's USB OUT 1/2 and 3/4 (packed S16 stereo,
+//                    BLOCK frames, zero past the returned count of real frames)
+//   block_in_frames: the block that goes to USB IN (adc / loopback / sine)
+//   set_in_hold:     true = block_in leaves the IN push to block_in_push()
+//   block_out_external: the caller writes its own DAC block (stats only)
+uint32_t usb_audio_block_usb(const uint32_t **ch12, const uint32_t **ch34);
+const uint32_t *usb_audio_block_in_frames(void);
+void usb_audio_set_in_hold(bool hold);
+void usb_audio_block_in_push(const uint32_t *frames);
+void usb_audio_block_out_external(void);
 
 #endif // AMYBOARD_USB_AUDIO_H

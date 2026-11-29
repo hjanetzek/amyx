@@ -12,3 +12,9 @@ entries:
     usbd (noflash)
     tusb_fifo (noflash)
     tusb (noflash)
+
+# Calibration kernels: the IRAM copy (D Q compares it with kernels_flash).
+[mapping:amyx_kernels_iram]
+archive: libmain.a
+entries:
+    kernels_iram (noflash)

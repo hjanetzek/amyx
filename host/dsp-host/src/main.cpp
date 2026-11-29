@@ -1,0 +1,1173 @@
+// amyx-dsp -- host harness for AMYboard DSP slot plugins (amyx_dsp.h). See ../README.md.
+//
+//   amyx-dsp list                                   registered plugins and their parameters
+//   amyx-dsp offline  -i in.wav -o out.wav -p PLUGIN... [options]
+//   amyx-dsp realtime -p PLUGIN... [--device amyboard|NAME] [--midi-in amyboard|NAME] [options]
+//   amyx-dsp bench    [-p PLUGIN...] [--calib esp_cycles.txt] [--denormal]
+//   amyx-dsp compare  -p PLUGIN... [--self-test]
+#include "checks.hpp"
+#include "kernels.h"
+#include "schedule.hpp"
+#include "slot_host.hpp"
+#include "wav.hpp"
+
+#include <amyx/amyx.hpp>
+#include <RtAudio.h>
+#include <RtMidi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <time.h>
+#include <unistd.h>
+
+using namespace amyx_dsp;
+
+static volatile sig_atomic_t g_stop;
+static void on_sig(int) { g_stop = 1; }
+
+static double now_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+
+// ------------------------------------------------------------------------------- options
+
+struct Opts {
+    std::vector<std::string> plugins;              // name[:preset][@label] or path.so
+    std::vector<std::pair<double, std::string>> sets;   // (time, slot.param=value)
+    std::vector<std::string> scripts, midi_files, maps, dry;
+    std::string in, out, in_map, out_map, device = "amyboard", midi_in, calib, tempo;
+    uint32_t n = 32;
+    double tail = 0, seconds = 0, warm = 0;
+    float bend = 2.0f;
+    bool s16 = false, f32 = true, self_test = false, denormal = false, verbose = false;
+    unsigned frames = 128, periods = 2, out_channels = 0;
+    int rt = 70, midi_ch = 0;
+    std::vector<std::string> pos;
+};
+
+static void usage()
+{
+    fprintf(stderr,
+        "amyx-dsp: host harness for AMYboard DSP slot plugins (amyx_dsp.h API v%u)\n"
+        "  list                                   plugins (static registry + .so), params, presets\n"
+        "  offline  -i in.wav -o out.wav -p P [-p P...]   WAV -> slot chain -> WAV\n"
+        "  realtime -p P... [--device amyboard|<RtAudio name substring>] [--midi-in amyboard|<port>]\n"
+        "           [--play in.wav] [--frames N] [--periods N] [--rt PRIO] [--seconds N]\n"
+        "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
+        "  compare  -p P... [--self-test] [--seconds S]    host vs board output (parity test)\n"
+        "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
+        "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
+        "options:\n"
+        "  -p NAME[:PRESET][@LABEL] | -p path/to/plugin.so     add a slot (in series)\n"
+        "  -n N                block size (default 32)\n"
+        "  --set SLOT.PARAM=V  (at t=0)   --at T SLOT.PARAM=V   --script FILE   --midi-file FILE.mid\n"
+        "  --map ccN[:chC]=SLOT.PARAM[:LO:HI]   (also bend=..., pressure=...)\n"
+        "  --in-map BUS,BUS..  WAV channels -> input busses (adc_l adc_r usb1..usb4)\n"
+        "  --out-map BUS,..    output busses -> WAV channels (dac_l dac_r usb_in1 usb_in2)\n"
+        "  --dry OUT=IN,..     dry pre-fill (default dac_l=usb1,dac_r=usb2,usb_in1=adc_l,usb_in2=adc_r)\n"
+        "  --tail S            run S seconds past the input   --s16  quantize I/O to S16 like the board\n"
+        "  --pcm16             write PCM16 instead of float32  --bend-range ST  --tempo BPM  --midi-ch C\n",
+        AMYX_DSP_API_VERSION);
+}
+
+static Opts parse(int argc, char **argv)
+{
+    Opts o;
+    for (int i = 0; i < argc; i++) {
+        std::string a = argv[i];
+        auto val = [&]() -> std::string {
+            if (i + 1 >= argc)
+                throw std::runtime_error("option " + a + " needs a value");
+            return argv[++i];
+        };
+        if (a == "-p" || a == "--plugin") o.plugins.push_back(val());
+        else if (a == "-n" || a == "--block") o.n = (uint32_t)atoi(val().c_str());
+        else if (a == "-i" || a == "--in") o.in = val();
+        else if (a == "-o" || a == "--out") o.out = val();
+        else if (a == "--set") o.sets.emplace_back(0.0, val());
+        else if (a == "--at") { double t = atof(val().c_str()); o.sets.emplace_back(t, val()); }
+        else if (a == "--script") o.scripts.push_back(val());
+        else if (a == "--midi-file") o.midi_files.push_back(val());
+        else if (a == "--map") o.maps.push_back(val());
+        else if (a == "--in-map") o.in_map = val();
+        else if (a == "--out-map") o.out_map = val();
+        else if (a == "--dry") o.dry.push_back(val());
+        else if (a == "--tail") o.tail = atof(val().c_str());
+        else if (a == "--seconds") o.seconds = atof(val().c_str());
+        else if (a == "--s16") o.s16 = true;
+        else if (a == "--pcm16") o.f32 = false;
+        else if (a == "--bend-range") o.bend = (float)atof(val().c_str());
+        else if (a == "--tempo") o.tempo = val();
+        else if (a == "--midi-ch") o.midi_ch = atoi(val().c_str());
+        else if (a == "--device") o.device = val();
+        else if (a == "--midi-in") o.midi_in = val();
+        else if (a == "--play") o.in = val();
+        else if (a == "--frames") o.frames = (unsigned)atoi(val().c_str());
+        else if (a == "--periods") o.periods = (unsigned)atoi(val().c_str());
+        else if (a == "--out-channels") o.out_channels = (unsigned)atoi(val().c_str());
+        else if (a == "--rt") o.rt = atoi(val().c_str());
+        else if (a == "--calib") o.calib = val();
+        else if (a == "--self-test") o.self_test = true;
+        else if (a == "--denormal") o.denormal = true;
+        else if (a == "--warm") o.warm = atof(val().c_str());
+        else if (a == "-v" || a == "--verbose") o.verbose = true;
+        else if (a.size() > 1 && a[0] == '-') throw std::runtime_error("unknown option " + a);
+        else o.pos.push_back(a);
+    }
+    return o;
+}
+
+static std::vector<std::string> split(const std::string &s, char sep)
+{
+    std::vector<std::string> v;
+    std::string cur;
+    std::istringstream is(s);
+    while (std::getline(is, cur, sep))
+        if (!cur.empty())
+            v.push_back(cur);
+    return v;
+}
+
+// -p NAME[:PRESET][@LABEL]
+static void add_plugins(SlotHost &h, const Opts &o)
+{
+    for (auto spec : o.plugins) {
+        std::string label, preset;
+        size_t at = spec.find('@');
+        if (at != std::string::npos) {
+            label = spec.substr(at + 1);
+            spec = spec.substr(0, at);
+        }
+        size_t col = spec.find(':');
+        if (col != std::string::npos && spec.find(".so") == std::string::npos) {
+            preset = spec.substr(col + 1);
+            spec = spec.substr(0, col);
+        }
+        const amyx_dsp_plugin_t *p = find_plugin(spec);
+        if (!p)
+            throw std::runtime_error("unknown plugin '" + spec + "' (amyx-dsp list)");
+        int s = h.add(p, label);
+        h.slot((size_t)s).midi_ch = o.midi_ch;
+        if (!preset.empty()) {
+            int idx = -1;
+            for (uint32_t k = 0; k < p->num_presets; k++)
+                if (preset == p->preset_name(k))
+                    idx = (int)k;
+            if (idx < 0)
+                idx = atoi(preset.c_str());
+            if (!p->load_preset || idx < 0 || (uint32_t)idx >= p->num_presets)
+                throw std::runtime_error(std::string(p->name) + ": no preset '" + preset + "'");
+            p->load_preset(h.slot((size_t)s).mem, (uint32_t)idx);
+        }
+    }
+    h.bend_range = o.bend;
+    for (auto &d : o.dry)
+        for (auto &kv : split(d, ',')) {
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos)
+                throw std::runtime_error("--dry OUT=IN");
+            int ob = bus_out_from(kv.substr(0, eq));
+            if (ob < 0)
+                throw std::runtime_error("--dry: bad output bus");
+            h.dry[(size_t)ob] = bus_in_from(kv.substr(eq + 1));
+        }
+    // --map ccN[:chC]=SLOT.PARAM[:LO:HI]
+    for (auto &m : o.maps) {
+        size_t eq = m.find('=');
+        if (eq == std::string::npos)
+            throw std::runtime_error("--map ccN[:chC]=SLOT.PARAM[:LO:HI]");
+        CcMap cm{};
+        std::vector<std::string> src = split(m.substr(0, eq), ':'), dst = split(m.substr(eq + 1), ':');
+        if (src.empty() || dst.empty())
+            throw std::runtime_error("--map: bad '" + m + "'");
+        if (src[0] == "bend") cm.cc = -1;
+        else if (src[0] == "pressure") cm.cc = -2;
+        else if (src[0].rfind("cc", 0) == 0) cm.cc = atoi(src[0].c_str() + 2);
+        else throw std::runtime_error("--map: source ccN, bend or pressure");
+        cm.ch = src.size() > 1 && src[1].rfind("ch", 0) == 0 ? atoi(src[1].c_str() + 2) : 0;
+        std::string sl, pa;
+        split_slot_param(dst[0], &sl, &pa);
+        cm.slot = h.find_slot(sl);
+        int pi = h.find_param(cm.slot, pa);
+        if (cm.slot < 0 || pi < 0)
+            throw std::runtime_error("--map: no " + dst[0]);
+        cm.param = (uint32_t)pi;
+        const amyx_dsp_param_t &pp = h.slot((size_t)cm.slot).p->params[pi];
+        cm.lo = dst.size() > 2 ? (float)atof(dst[1].c_str()) : pp.min;
+        cm.hi = dst.size() > 2 ? (float)atof(dst[2].c_str()) : pp.max;
+        cm.log = (pp.flags & AMYX_DSP_PARAM_LOG) != 0;
+        h.cc_maps.push_back(cm);
+    }
+}
+
+static void build_schedule(Schedule &sc, SlotHost &h, const Opts &o)
+{
+    for (auto &s : o.sets)
+        sc.add_set(s.first, s.second);
+    for (auto &f : o.scripts)
+        sc.add_script_file(f);
+    for (auto &f : o.midi_files)
+        sc.add_midi_file(f);
+    if (!o.tempo.empty())
+        sc.add_script_line("0 tempo " + o.tempo);
+    sc.resolve(h);
+}
+
+// default routing by category: an fx plugin (modfx/delfx/revfx) in the chain takes a
+// stereo input on USB OUT 3/4 (the board's FX send); everything else on USB OUT 1/2
+static std::vector<int> default_in_map(SlotHost &h, size_t chans)
+{
+    bool fx = false;
+    for (size_t i = 0; i < h.size(); i++) {
+        uint32_t c = h.slot(i).p->category;
+        fx |= c == AMYX_DSP_CAT_MODFX || c == AMYX_DSP_CAT_DELFX || c == AMYX_DSP_CAT_REVFX;
+    }
+    if (chans == 1) return {fx ? AMYX_DSP_IN_USB_3 : AMYX_DSP_IN_USB_1};
+    if (chans == 2) return fx ? std::vector<int>{AMYX_DSP_IN_USB_3, AMYX_DSP_IN_USB_4} : std::vector<int>{AMYX_DSP_IN_USB_1, AMYX_DSP_IN_USB_2};
+    if (chans == 4) return {AMYX_DSP_IN_USB_1, AMYX_DSP_IN_USB_2, AMYX_DSP_IN_USB_3, AMYX_DSP_IN_USB_4};
+    return {AMYX_DSP_IN_ADC_L, AMYX_DSP_IN_ADC_R, AMYX_DSP_IN_USB_1, AMYX_DSP_IN_USB_2, AMYX_DSP_IN_USB_3, AMYX_DSP_IN_USB_4};
+}
+
+static void print_checks(SlotHost &h)
+{
+    for (size_t i = 0; i < h.size(); i++) {
+        Slot &s = h.slot(i);
+        printf("  slot %zu %-12s peak %.3f, subnormal outputs %llu, non-finite %llu, |x|>16 %llu%s\n", i,
+               s.label.c_str(), s.peak, (unsigned long long)s.subnormals, (unsigned long long)s.nonfinite,
+               (unsigned long long)s.overs, s.nonfinite || s.subnormals ? "  <-- CHECK" : "");
+    }
+}
+
+static float q16(float x)
+{
+    float s = x * 32768.0f;
+    s = s > 32767.0f ? 32767.0f : s < -32768.0f ? -32768.0f : s;
+    return (float)lrintf(s) / 32768.0f;
+}
+
+// ------------------------------------------------------------------------------- list
+
+static int cmd_list(const Opts &o)
+{
+    for (auto &spec : o.plugins)
+        find_plugin(spec);   // loads .so given with -p
+    std::vector<const amyx_dsp_plugin_t *> all = registry();
+    for (auto &spec : o.plugins) {
+        const amyx_dsp_plugin_t *p = find_plugin(spec);
+        if (std::find(all.begin(), all.end(), p) == all.end())
+            all.push_back(p);
+    }
+    for (auto *p : all) {
+        amyx_dsp_mem_req_t r = p->mem_req(44100.0f, 32);
+        printf("%-14s v%u.%u.%u  %-8s %-6s mem %zu + fast %zu B  %s\n", p->name, p->version >> 16,
+               (p->version >> 8) & 255, p->version & 255, category_name(p->category), p->license, r.mem, r.fast_mem,
+               p->description);
+        for (uint32_t i = 0; i < p->num_params; i++) {
+            const amyx_dsp_param_t &q = p->params[i];
+            printf("    %2u %-12s %10g .. %-10g def %-8g %-3s%s%s\n", i, q.name, (double)q.min, (double)q.max,
+                   (double)q.def, q.unit, q.flags & AMYX_DSP_PARAM_LOG ? " log" : "",
+                   q.flags & AMYX_DSP_PARAM_STEPPED ? " stepped" : "");
+        }
+        std::string ev;
+        if (p->note_on) ev += " note_on";
+        if (p->note_off) ev += " note_off";
+        if (p->pitch_bend) ev += " bend";
+        if (p->tempo) ev += " tempo";
+        if (p->midi) ev += " midi";
+        if (!ev.empty())
+            printf("    events:%s\n", ev.c_str());
+        for (uint32_t k = 0; k < p->num_presets; k++)
+            printf("    preset %u: %s\n", k, p->preset_name(k));
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------------------- offline
+
+static int cmd_offline(const Opts &o)
+{
+    if (o.in.empty() || o.out.empty() || o.plugins.empty()) {
+        usage();
+        return 1;
+    }
+    Wav in = wav_read(o.in);
+    if (in.rate != 44100)
+        fprintf(stderr, "warning: %s is %u Hz; processing at 44100 Hz without resampling\n", o.in.c_str(), in.rate);
+    SlotHost h(44100.0f, o.n);
+    add_plugins(h, o);
+    Schedule sc;
+    build_schedule(sc, h, o);
+    std::vector<int> imap;
+    if (!o.in_map.empty())
+        for (auto &b : split(o.in_map, ','))
+            imap.push_back(bus_in_from(b));
+    else
+        imap = default_in_map(h, in.ch.size());
+    std::vector<int> omap;
+    for (auto &b : split(o.out_map.empty() ? "dac_l,dac_r" : o.out_map, ','))
+        omap.push_back(bus_out_from(b));
+    size_t frames = in.frames() + (size_t)(o.tail * 44100.0);
+    double ev_end = sc.end_time();
+    if ((double)frames / 44100.0 < ev_end)
+        frames = (size_t)(ev_end * 44100.0) + 1;
+    std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(frames, 0.0f));
+    for (size_t c = 0; c < in.ch.size() && c < imap.size(); c++)
+        if (imap[c] >= 0)
+            for (size_t i = 0; i < in.frames(); i++)
+                ib[(size_t)imap[c]][i] += o.s16 ? q16(in.ch[c][i]) : in.ch[c][i];
+    std::vector<std::vector<float>> ob(AMYX_DSP_NUM_OUT, std::vector<float>(frames, 0.0f));
+    const float *ip[AMYX_DSP_NUM_IN];
+    float *op[AMYX_DSP_NUM_OUT];
+    double t0 = now_ns();
+    for (size_t pos = 0; pos < frames; pos += o.n) {
+        uint32_t n = (uint32_t)std::min<size_t>(o.n, frames - pos);
+        sc.run_until(h, h.frame());
+        for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+            ip[i] = ib[(size_t)i].data() + pos;
+        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+            op[k] = ob[(size_t)k].data() + pos;
+        h.process_block(ip, op, n);
+    }
+    double dt = (now_ns() - t0) / 1e9;
+    Wav out;
+    out.rate = 44100;
+    for (int b : omap) {
+        out.ch.push_back(b >= 0 ? ob[(size_t)b] : std::vector<float>(frames, 0.0f));
+        if (o.s16)
+            for (auto &x : out.ch.back())
+                x = q16(x);
+    }
+    wav_write(o.out, out, o.f32);
+    printf("%s: %zu frames (%.2f s) in %.3f s (%.0fx real time), %zu slots, n=%u, %zu events -> %s\n", o.in.c_str(),
+           frames, (double)frames / 44100.0, dt, (double)frames / 44100.0 / dt, h.size(), o.n, sc.size(),
+           o.out.c_str());
+    print_checks(h);
+    for (size_t i = 0; i < h.size(); i++)
+        if (h.slot(i).nonfinite)
+            return 3;
+    return 0;
+}
+
+// ------------------------------------------------------------------------------- realtime
+
+// SPSC float ring (capture thread -> output/DSP thread)
+struct Ring {
+    std::vector<float> d;
+    std::atomic<uint64_t> w{0}, r{0};
+    unsigned ch;
+    Ring(size_t frames, unsigned c) : d(frames * c), ch(c) {}
+    size_t cap() const { return d.size() / ch; }
+    void push(const int16_t *x, unsigned frames)
+    {
+        uint64_t wi = w.load(std::memory_order_relaxed), ri = r.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < frames; i++) {
+            if (wi - ri >= cap())
+                break;   // overflow: drop
+            for (unsigned c = 0; c < ch; c++)
+                d[(wi % cap()) * ch + c] = (float)x[i * ch + c] / 32768.0f;
+            wi++;
+        }
+        w.store(wi, std::memory_order_release);
+    }
+    unsigned pop(float *const *dst, unsigned frames)   // dst[c] non-interleaved
+    {
+        uint64_t ri = r.load(std::memory_order_relaxed), wi = w.load(std::memory_order_acquire);
+        unsigned got = 0;
+        for (; got < frames && ri < wi; got++, ri++)
+            for (unsigned c = 0; c < ch; c++)
+                dst[c][got] = d[(ri % cap()) * ch + c];
+        r.store(ri, std::memory_order_release);
+        return got;
+    }
+};
+
+static int cmd_realtime(const Opts &o)
+{
+    if (o.plugins.empty()) {
+        usage();
+        return 1;
+    }
+    SlotHost h(44100.0f, o.n);
+    add_plugins(h, o);
+    Schedule sc;
+    build_schedule(sc, h, o);
+    sc.run_until(h, 0);   // t=0 settings before audio starts
+    Wav play;
+    std::vector<int> pmap;
+    if (!o.in.empty()) {
+        play = wav_read(o.in);
+        pmap = o.in_map.empty() ? default_in_map(h, play.ch.size()) : std::vector<int>();
+        for (auto &b : split(o.in_map, ','))
+            pmap.push_back(bus_in_from(b));
+    }
+    std::vector<int> omap;
+    for (auto &b : split(o.out_map.empty() ? "dac_l,dac_r" : o.out_map, ','))
+        omap.push_back(bus_out_from(b));
+    unsigned out_ch = o.out_channels ? o.out_channels : (unsigned)std::max<size_t>(2, omap.size());
+
+    Ring cap(16384, 2);
+    std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(o.n)), ob(AMYX_DSP_NUM_OUT, std::vector<float>(o.n));
+    size_t play_pos = 0;
+    std::atomic<uint64_t> underflows{0};
+    double max_ns = 0, sum_ns = 0;
+    uint64_t blocks = 0;
+    std::mutex stat_mtx;
+    // the DSP thread = the output callback (single-thread contract)
+    auto render = [&](int16_t *out, unsigned frames, unsigned ch) {
+        for (unsigned pos = 0; pos < frames; pos += o.n) {
+            unsigned n = std::min<unsigned>(o.n, frames - pos);
+            float *cdst[2] = {ib[AMYX_DSP_IN_ADC_L].data(), ib[AMYX_DSP_IN_ADC_R].data()};
+            unsigned got = cap.pop(cdst, n);
+            if (got < n) {
+                underflows++;
+                for (unsigned i = got; i < n; i++)
+                    cdst[0][i] = cdst[1][i] = 0.0f;
+            }
+            for (int b = AMYX_DSP_IN_USB_1; b <= AMYX_DSP_IN_USB_4; b++)
+                std::fill(ib[(size_t)b].begin(), ib[(size_t)b].begin() + n, 0.0f);
+            for (size_t c = 0; c < play.ch.size() && c < pmap.size(); c++)
+                if (pmap[c] >= 0)
+                    for (unsigned i = 0; i < n; i++)
+                        ib[(size_t)pmap[c]][i] += play_pos + i < play.frames() ? play.ch[c][play_pos + i] : 0.0f;
+            play_pos += n;
+            const float *ip[AMYX_DSP_NUM_IN];
+            float *op[AMYX_DSP_NUM_OUT];
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                ip[i] = ib[(size_t)i].data();
+            for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                op[k] = ob[(size_t)k].data();
+            sc.run_until(h, h.frame());
+            double t0 = now_ns();
+            h.process_block(ip, op, n);
+            double dt = now_ns() - t0;
+            {
+                std::lock_guard<std::mutex> l(stat_mtx);
+                sum_ns += dt;
+                max_ns = std::max(max_ns, dt);
+                blocks++;
+            }
+            for (unsigned i = 0; i < n; i++)
+                for (unsigned c = 0; c < ch; c++) {
+                    float v = c < omap.size() && omap[c] >= 0 ? ob[(size_t)omap[c]][i] : 0.0f;
+                    float s = v * 32768.0f;
+                    out[(pos + i) * ch + c] = (int16_t)lrintf(s > 32767.0f ? 32767.0f : s < -32768.0f ? -32768.0f : s);
+                }
+        }
+    };
+    auto capture = [&](const int16_t *in, unsigned frames, unsigned ch) {
+        if (ch == 2)
+            cap.push(in, frames);
+    };
+
+    // MIDI in -> the host queue (one producer: the MIDI thread)
+    std::unique_ptr<amyx::MidiPort> amidi;
+    std::unique_ptr<RtMidiIn> rmidi;
+    std::unique_ptr<amyx::Audio> aaudio;
+    std::unique_ptr<RtAudio> rout, rin;
+    std::optional<amyx::Board> board;
+    if (o.device == "amyboard" || !o.midi_in.empty()) {
+        if (o.device == "amyboard" || o.midi_in == "amyboard" || o.midi_in.rfind("amyboard:", 0) == 0)
+            board = amyx::find_board("");
+    }
+    if (!o.midi_in.empty()) {
+        if (o.midi_in == "amyboard" || o.midi_in.rfind("amyboard:", 0) == 0) {
+            if (!board)
+                throw std::runtime_error("--midi-in amyboard: no board");
+            std::string role = o.midi_in.size() > 9 ? o.midi_in.substr(9) : "synth";
+            auto r = amyx::role_from_name(role);
+            if (!r)
+                throw std::runtime_error("--midi-in amyboard:synth|din|cv");
+            amidi = std::make_unique<amyx::MidiPort>();
+            amidi->open(*board, *r, amyx::MidiApi::Auto, true, false);
+            amidi->add_listener([&h](const uint8_t *m, size_t n) { h.post_midi(m, n); });
+            printf("MIDI in: %s\n", amidi->description().c_str());
+        } else {
+            rmidi = std::make_unique<RtMidiIn>(RtMidi::LINUX_ALSA, "amyx-dsp");
+            int idx = -1;
+            for (unsigned i = 0; i < rmidi->getPortCount(); i++)
+                if (rmidi->getPortName(i).find(o.midi_in) != std::string::npos)
+                    idx = (int)i;
+            if (idx < 0)
+                throw std::runtime_error("no MIDI input port matching '" + o.midi_in + "'");
+            rmidi->ignoreTypes(false, false, false);
+            rmidi->setCallback([](double, std::vector<unsigned char> *m, void *u) {
+                static_cast<SlotHost *>(u)->post_midi(m->data(), m->size());
+            }, &h);
+            rmidi->openPort((unsigned)idx, "amyx-dsp in");
+            printf("MIDI in: %s\n", rmidi->getPortName((unsigned)idx).c_str());
+        }
+    }
+    if (o.device == "amyboard") {
+        if (!board)
+            throw std::runtime_error("no AMYboard (use --device <RtAudio name> for another card)");
+        amyx::AudioOptions ao;
+        ao.frames = o.frames;
+        ao.periods = o.periods;
+        ao.out_channels = out_ch == 4 ? 4 : 2;
+        ao.rt_priority = o.rt;
+        aaudio = std::make_unique<amyx::Audio>();
+        aaudio->open(*board, ao, render, capture);
+        aaudio->start();
+        amyx::AudioInfo ai = aaudio->info();
+        printf("audio: %s via libamyx, %u out ch, %u x %u frames, RT %s/%s; DSP n=%u in the output thread\n",
+               ai.device.c_str(), ai.out_channels, ai.frames, ai.periods, ai.rt_output ? "yes" : "no",
+               ai.rt_input ? "yes" : "no", o.n);
+    } else {
+        // any ALSA device: RtAudio split streams (output-only + input-only), never linked duplex
+        auto mk = [] { return std::make_unique<RtAudio>(RtAudio::LINUX_ALSA, [](RtAudioErrorType, const std::string &) {}); };
+        rout = mk();
+        rin = mk();
+        unsigned id = 0;
+        bool found = false;
+        std::string name;
+        for (unsigned d : rout->getDeviceIds()) {
+            name = rout->getDeviceInfo(d).name;
+            if (name.find(o.device) != std::string::npos) {
+                id = d;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            throw std::runtime_error("no RtAudio ALSA device matching '" + o.device + "' (busy devices are not listed)");
+        unsigned id_in = 0;
+        for (unsigned d : rin->getDeviceIds())
+            if (rin->getDeviceInfo(d).name == name)
+                id_in = d;
+        RtAudio::StreamOptions so;
+        so.numberOfBuffers = o.periods;
+        if (o.rt > 0) {
+            so.flags |= RTAUDIO_SCHEDULE_REALTIME;
+            so.priority = o.rt;
+        }
+        struct Ctx { decltype(render) *r; decltype(capture) *c; unsigned och; } ctx{&render, &capture, out_ch};
+        RtAudio::StreamParameters ip, op;
+        ip.deviceId = id_in;
+        ip.nChannels = 2;
+        op.deviceId = id;
+        op.nChannels = out_ch;
+        unsigned f = o.frames;
+        if (rin->getDeviceInfo(id_in).inputChannels >= 2 &&
+            rin->openStream(nullptr, &ip, RTAUDIO_SINT16, 44100, &f, [](void *, void *in, unsigned n, double, RtAudioStreamStatus, void *u) {
+                Ctx *c = static_cast<Ctx *>(u);
+                (*c->c)(static_cast<const int16_t *>(in), n, 2);
+                return 0;
+            }, &ctx, &so) != RTAUDIO_NO_ERROR)
+            throw std::runtime_error("capture: " + rin->getErrorText());
+        f = o.frames;
+        if (rout->openStream(&op, nullptr, RTAUDIO_SINT16, 44100, &f, [](void *out, void *, unsigned n, double, RtAudioStreamStatus, void *u) {
+                Ctx *c = static_cast<Ctx *>(u);
+                (*c->r)(static_cast<int16_t *>(out), n, c->och);
+                return 0;
+            }, &ctx, &so) != RTAUDIO_NO_ERROR)
+            throw std::runtime_error("playback: " + rout->getErrorText());
+        if (rout->getStreamSampleRate() != 44100)
+            throw std::runtime_error("device runs at " + std::to_string(rout->getStreamSampleRate()) + " Hz, need 44100");
+        if (rin->isStreamOpen())
+            rin->startStream();
+        rout->startStream();
+        printf("audio: %s (RtAudio ALSA split streams), %u out ch, %u frames x %u; DSP n=%u\n", name.c_str(), out_ch,
+               f, o.periods, o.n);
+    }
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    double t0 = now_ns();
+    double budget = (double)o.n / 44100.0 * 1e9;
+    while (!g_stop && (o.seconds <= 0 || (now_ns() - t0) / 1e9 < o.seconds)) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::lock_guard<std::mutex> l(stat_mtx);
+        printf("t=%4.0fs dsp mean %6.0f ns/block (%4.1f%% of %.0f us) max %6.0f ns | capture underflow %llu",
+               (now_ns() - t0) / 1e9, blocks ? sum_ns / (double)blocks : 0, blocks ? 100.0 * sum_ns / (double)blocks / budget : 0,
+               budget / 1e3, max_ns, (unsigned long long)underflows.load());
+        if (aaudio) {
+            amyx::XrunStats x = aaudio->xruns();
+            printf(" | xruns %llu/%llu", (unsigned long long)x.playback, (unsigned long long)x.capture);
+        }
+        printf("\n");
+        fflush(stdout);
+        sum_ns = 0;
+        blocks = 0;
+        max_ns = 0;
+    }
+    if (aaudio)
+        aaudio->close();
+    if (rout && rout->isStreamOpen()) {
+        rout->stopStream();
+        rout->closeStream();
+    }
+    if (rin && rin->isStreamOpen()) {
+        rin->stopStream();
+        rin->closeStream();
+    }
+    print_checks(h);
+    return 0;
+}
+
+// ------------------------------------------------------------------------------- bench
+
+struct BenchResult {
+    double mean, p99, max;
+};
+
+static BenchResult time_blocks(std::function<void()> fn, size_t blocks)
+{
+    std::vector<double> t(blocks);
+    for (size_t i = 0; i < blocks / 10; i++)
+        fn();   // warm-up
+    for (size_t i = 0; i < blocks; i++) {
+        double a = now_ns();
+        fn();
+        t[i] = now_ns() - a;
+    }
+    double sum = 0;
+    for (double x : t)
+        sum += x;
+    std::vector<double> s = t;
+    std::sort(s.begin(), s.end());
+    return {sum / (double)blocks, s[(size_t)((double)blocks * 0.99)], s.back()};
+}
+
+static int cmd_bench(const Opts &o)
+{
+    const double budget = (double)o.n / 44100.0 * 1e9;
+    const size_t blocks = (size_t)((o.seconds > 0 ? o.seconds : 5.0) * 44100.0 / o.n);
+    printf("host bench: n=%u, budget %.1f us/block (%.3f ms), %zu blocks per test\n", o.n, budget / 1e3, budget / 1e6, blocks);
+    // reference kernels
+    std::vector<float> kb(AMYX_KERNEL_MAX_N, 0.0f);
+    std::map<std::string, double> kns;
+    printf("reference kernels (ns/block):\n");
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> uni(-0.25f, 0.25f);
+    for (uint32_t k = 0; k < amyx_num_kernels; k++) {
+        void *st = aligned_zalloc(AMYX_KERNEL_STATE_BYTES);
+        const amyx_kernel_t &K = amyx_kernels[k];
+        BenchResult r = time_blocks([&] {
+            for (uint32_t i = 0; i < o.n; i++)
+                kb[i] = uni(rng);
+            K.run(kb.data(), o.n, st);
+        }, blocks);
+        // subtract the input fill cost
+        BenchResult fill = time_blocks([&] {
+            for (uint32_t i = 0; i < o.n; i++)
+                kb[i] = uni(rng);
+        }, blocks / 4);
+        kns[K.name] = std::max(1.0, r.mean - fill.mean);
+        printf("  %-14s %8.0f   %s\n", K.name, kns[K.name], K.what);
+        aligned_free(st);
+    }
+    // ESP calibration: "<kernel> <cycles per block>" lines, measured at the same n on the ESP (240 MHz)
+    std::vector<double> ratios;
+    if (!o.calib.empty()) {
+        printf("ESP calibration (%s, 240 MHz; ratio = ESP ns / host ns per kernel):\n", o.calib.c_str());
+        ratios = esp_ratios_from_file(o.calib, true);
+        if (ratios.empty())
+            throw std::runtime_error(o.calib + ": no known kernel lines");
+    }
+    // plugins
+    std::vector<std::string> names = o.plugins;
+    if (names.empty())
+        for (auto *p : registry())
+            names.push_back(p->name);
+    std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(o.n)), ob(AMYX_DSP_NUM_OUT, std::vector<float>(o.n));
+    const float *ip[AMYX_DSP_NUM_IN];
+    float *op[AMYX_DSP_NUM_OUT];
+    for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+        ip[i] = ib[(size_t)i].data();
+    for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+        op[k] = ob[(size_t)k].data();
+    printf("plugins (noise in, default params unless --set):\n");
+    for (auto &nm : names) {
+        Opts one = o;
+        one.plugins = {nm};
+        one.maps.clear();
+        SlotHost h(44100.0f, o.n);
+        h.check_outputs = false;
+        add_plugins(h, one);
+        for (auto &s : o.sets) {
+            std::string sl, pa;
+            size_t eq = s.second.find('=');
+            split_slot_param(s.second.substr(0, eq), &sl, &pa);
+            int si = h.find_slot(sl), pi = h.find_param(si, pa);
+            if (si >= 0 && pi >= 0)
+                h.set_param_now(si, (uint32_t)pi, strtof(s.second.c_str() + eq + 1, nullptr));
+        }
+        // note-driven plugins get a note
+        const uint8_t on[3] = {0x90, 60, 100};
+        h.post_midi(on, 3);
+        // --script / --at events (e.g. preset changes) and --warm seconds before timing
+        Schedule sc;
+        for (auto &f : o.scripts)
+            sc.add_script_file(f);
+        sc.resolve(h);
+        for (size_t b = 0; b < (size_t)(o.warm * 44100.0 / o.n); b++) {
+            sc.run_until(h, h.frame());
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                for (uint32_t k = 0; k < o.n; k++)
+                    ib[(size_t)i][k] = 0.1f * uni(rng);
+            h.process_block(ip, op, o.n);
+        }
+        BenchResult r = time_blocks([&] {
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                for (uint32_t k = 0; k < o.n; k++)
+                    ib[(size_t)i][k] = uni(rng);
+            h.process_block(ip, op, o.n);
+        }, blocks);
+        BenchResult fill = time_blocks([&] {
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                for (uint32_t k = 0; k < o.n; k++)
+                    ib[(size_t)i][k] = uni(rng);
+        }, blocks / 4);
+        double mean = std::max(0.0, r.mean - fill.mean);
+        printf("  %-14s mean %7.0f ns  p99 %7.0f  max %8.0f  = %5.2f%% of the block on this host", h.slot(0).label.c_str(),
+               mean, r.p99, r.max, 100.0 * mean / budget);
+        if (!ratios.empty()) {
+            double med = ratios[ratios.size() / 2];
+            printf("\n  %-14s ESP ESTIMATE: %.0f%% of 174150 cycles/block at n=32-equivalent (range %.0f..%.0f%%, "
+                   "ratio %.1fx; estimate only: caches/PSRAM/IRAM differ)",
+                   "", 100.0 * mean * med / budget, 100.0 * mean * ratios.front() / budget,
+                   100.0 * mean * ratios.back() / budget, med);
+        }
+        printf("\n");
+        if (o.denormal) {
+            // impulse, then silence: a feedback path drifting into subnormals slows down on x86
+            SlotHost d(44100.0f, o.n);
+            add_plugins(d, one);
+            d.post_midi(on, 3);
+            std::vector<float> z(o.n, 0.0f), imp(o.n, 0.0f);
+            imp[0] = 1.0f;
+            const float *zi[AMYX_DSP_NUM_IN];
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                zi[i] = imp.data();
+            d.process_block(zi, op, o.n);
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                zi[i] = z.data();
+            const uint8_t off[3] = {0x80, 60, 0};
+            d.post_midi(off, 3);
+            size_t silent = (size_t)(60.0 * 44100.0 / o.n);   // 60 s of silence
+            double first = 0, last = 0;
+            size_t chunk = silent / 10;
+            for (size_t b = 0; b < silent; b++) {
+                double a = now_ns();
+                d.process_block(zi, op, o.n);
+                double dt = now_ns() - a;
+                if (b < chunk) first += dt;
+                if (b >= silent - chunk) last += dt;
+            }
+            Slot &s = d.slot(0);
+            printf("  %-14s denormal test: 60 s tail, ns/block first 6 s %.0f, last 6 s %.0f (x%.2f), subnormal outputs %llu%s\n",
+                   "", first / (double)chunk, last / (double)chunk, last / std::max(1.0, first),
+                   (unsigned long long)s.subnormals, s.subnormals || last > 1.5 * first ? "  <-- CHECK" : "");
+        }
+    }
+    if (ratios.empty())
+        printf("(no --calib: ESP cost not estimated. The firmware measures the same kernels (dsp-host/src/kernels.c)\n"
+               " in cycles per block at n=32; put \"<kernel> <cycles>\" lines in a file and pass --calib.)\n");
+    return 0;
+}
+
+// ------------------------------------------------------------------------------- compare
+
+static void test_signal(std::vector<float> &x, double seconds)
+{
+    size_t n = (size_t)(seconds * 44100.0);
+    x.assign(n, 0.0f);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    double ph = 0;
+    for (size_t i = 0; i < n; i++) {
+        double t = (double)i / 44100.0;
+        double f = 40.0 * pow(400.0, t / seconds);   // 40 Hz .. 16 kHz log sweep
+        ph += 2 * M_PI * f / 44100.0;
+        float v = 0.25f * (float)sin(ph);
+        if (fmod(t, 1.0) < 0.05)                      // noise bursts: transients for alignment
+            v += 0.2f * u(rng);
+        x[i] = v;
+    }
+}
+
+// coarse-to-fine lag search: |x| envelopes decimated by 32, then +-64 frames at full rate
+static long best_lag2(const std::vector<float> &a, const std::vector<float> &b)
+{
+    const size_t D = 32;
+    std::vector<float> ea(a.size() / D), eb(b.size() / D);
+    for (size_t i = 0; i < ea.size(); i++)
+        for (size_t k = 0; k < D; k++)
+            ea[i] += fabsf(a[i * D + k]);
+    for (size_t i = 0; i < eb.size(); i++)
+        for (size_t k = 0; k < D; k++)
+            eb[i] += fabsf(b[i * D + k]);
+    long maxl = (long)eb.size() - (long)std::min<size_t>(ea.size(), 44100 / D);
+    double best = -1;
+    long bl = 0;
+    for (long l = 0; l < maxl; l++) {
+        double sum = 0;
+        for (size_t i = 0; i < ea.size() && i + (size_t)l < eb.size(); i++)
+            sum += (double)ea[i] * eb[i + (size_t)l];
+        if (sum > best) {
+            best = sum;
+            bl = l;
+        }
+    }
+    long lo = std::max(0L, bl * (long)D - 64), hi = bl * (long)D + 64;
+    best = -1e300;
+    long fl = lo;
+    size_t len = std::min<size_t>(a.size(), 44100 * 2);
+    for (long l = lo; l <= hi; l++) {
+        double sum = 0;
+        for (size_t i = 0; i < len && i + (size_t)l < b.size(); i++)
+            sum += (double)a[i] * b[i + (size_t)l];
+        if (sum > best) {
+            best = sum;
+            fl = l;
+        }
+    }
+    return fl;
+}
+
+// The board side of compare: load the same plugins into the board's DSP slots (same parameters),
+// route the DAC busses to USB IN (D O cap=dac), play the test signal on USB OUT 1/2 (or 3/4 for
+// fx plugins: 4-ch alt) with mix=usb_only ch34=off, capture USB IN 1/2. Board settings and slots
+// are restored/unloaded afterwards.
+static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector<float> &dl, std::vector<float> &dr)
+{
+    auto board = amyx::find_board("");
+    if (!board) {
+        fprintf(stderr, "compare: no AMYboard\n");
+        return false;
+    }
+    amyx::MidiPort synth;
+    synth.open(*board, amyx::Role::Synth);
+    amyx::Control ctl(synth);
+    ctl.timeout = std::chrono::milliseconds(3000);
+    // the host-side chain tells us the input busses and the slot labels
+    SlotHost probe(44100.0f, o.n);
+    add_plugins(probe, o);
+    std::vector<int> im = default_in_map(probe, 2);
+    bool use34 = im[0] == AMYX_DSP_IN_USB_3;
+    amyx::AudioSettings saved = ctl.audio();
+    std::vector<int> loaded;
+    bool ok = true;
+    try {
+        ctl.audio_set("mix=usb_only;ch34=off");
+        ctl.dsp_options("cap=dac");
+        for (size_t i = 0; i < probe.size(); i++) {
+            const Slot &sl = probe.slot(i);
+            std::string init;
+            for (auto &st : o.sets) {
+                std::string sn, pa;
+                size_t eq = st.second.find('=');
+                split_slot_param(st.second.substr(0, eq), &sn, &pa);
+                if (probe.find_slot(sn) == (int)i)
+                    init += (init.empty() ? "" : " ") + pa + "=" + st.second.substr(eq + 1);
+            }
+            std::string r = ctl.dsp_load((int)i, sl.p->name, 1, false, false, init);
+            loaded.push_back((int)i);
+            // a preset from -p name:preset (as add_plugins() applied it on the host)
+            std::string spec = o.plugins[i];
+            size_t at = spec.find('@');
+            if (at != std::string::npos)
+                spec = spec.substr(0, at);
+            size_t col = spec.find(':');
+            if (col != std::string::npos) {
+                std::string pr = spec.substr(col + 1);
+                int idx = -1;
+                for (uint32_t k = 0; k < sl.p->num_presets; k++)
+                    if (pr == sl.p->preset_name(k))
+                        idx = (int)k;
+                ctl.dsp_preset((int)i, idx >= 0 ? idx : atoi(pr.c_str()));
+            }
+            printf("board slot %zu: %s\n", i, r.c_str());
+        }
+        // play: 0.3 s silence, the signal, 1 s tail; capture everything
+        const size_t pre = 13230, total = pre + sig.size() + 44100;
+        std::vector<float> capl, capr;
+        capl.reserve(total + 88200);
+        capr.reserve(total + 88200);
+        std::mutex m;
+        size_t pos = 0;
+        std::atomic<bool> done{false};
+        amyx::AudioOptions ao;
+        ao.out_channels = use34 ? 4 : 2;
+        amyx::Audio au;
+        au.open(*board, ao,
+                [&](int16_t *out, unsigned n, unsigned ch) {
+                    for (unsigned i = 0; i < n; i++, pos++) {
+                        float v = pos >= pre && pos - pre < sig.size() ? sig[pos - pre] : 0.0f;
+                        int16_t s16 = (int16_t)lrintf(std::max(-1.0f, std::min(32767.0f / 32768.0f, v)) * 32768.0f);   // as q16() on the host
+                        for (unsigned c = 0; c < ch; c++)
+                            out[i * ch + c] = (use34 ? (c >= 2) : (c < 2)) ? s16 : 0;
+                    }
+                    if (pos > total)
+                        done = true;
+                },
+                [&](const int16_t *in, unsigned n, unsigned) {
+                    std::lock_guard<std::mutex> l(m);
+                    for (unsigned i = 0; i < n; i++) {
+                        capl.push_back((float)in[2 * i] / 32768.0f);
+                        capr.push_back((float)in[2 * i + 1] / 32768.0f);
+                    }
+                });
+        for (int sl : loaded)
+            ctl.dsp_reset(sl);   // defined state (tails, LFOs) right before the signal, as the host's init
+        au.start();
+        while (!done)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        au.close();
+        amyx::DspStatus st = ctl.dsp_status();
+        for (auto &s : st.slots)
+            if (s.loaded)
+                printf("board slot %d %s: mean %.1f%% max %.1f%% of the block, overruns %lu\n", s.index, s.plugin.c_str(),
+                       s.mean, s.max, s.overruns);
+        std::lock_guard<std::mutex> l(m);
+        dl = capl;
+        dr = capr;
+        printf("captured %zu frames from the board (cap=dac)\n", dl.size());
+    } catch (const std::exception &e) {
+        fprintf(stderr, "compare: %s\n", e.what());
+        ok = false;
+    }
+    for (int s : loaded)
+        try { ctl.dsp_unload(s); } catch (...) {}
+    try { ctl.dsp_options("cap=src"); } catch (...) {}
+    try { ctl.audio_set("mix=" + saved.mix + ";ch34=" + saved.ch34 + ";source=" + saved.source); } catch (...) {}
+    return ok;
+}
+
+struct Diff {
+    double maxd = 0, rms_db = -300, snr = 0;
+    size_t n = 0;
+};
+
+// host (hl, hr) vs device (dl, dr) with device = host shifted by lag
+static Diff diff_at(const std::vector<float> &hl, const std::vector<float> &hr, const std::vector<float> &dl,
+                    const std::vector<float> &dr, long lag)
+{
+    Diff d;
+    double sse = 0, ssig = 0;
+    for (size_t i = 0; i < hl.size(); i++) {
+        long j = (long)i + lag;
+        if (j < 0 || (size_t)j >= dl.size())
+            continue;
+        for (int c = 0; c < 2; c++) {
+            double a = c ? hr[i] : hl[i], b = c ? dr[(size_t)j] : dl[(size_t)j];
+            double e = fabs(a - b);
+            d.maxd = std::max(d.maxd, e);
+            sse += e * e;
+            ssig += a * a;
+            d.n++;
+        }
+    }
+    if (d.n) {
+        d.rms_db = 10 * log10(sse / (double)d.n + 1e-30);
+        d.snr = 10 * log10(ssig / (sse + 1e-30));
+    }
+    return d;
+}
+
+static long first_nonsilent(const std::vector<float> &x, float thr)
+{
+    for (size_t i = 0; i < x.size(); i++)
+        if (fabsf(x[i]) > thr)
+            return (long)i;
+    return -1;
+}
+
+static int cmd_compare(const Opts &o)
+{
+    if (o.plugins.empty()) {
+        usage();
+        return 1;
+    }
+    double secs = o.seconds > 0 ? o.seconds : 4.0;
+    std::vector<float> sig;
+    test_signal(sig, secs);
+    size_t frames = sig.size();
+    // the host run: `preroll` silent frames after init (the board's frames between the slot
+    // reset and the signal; output dropped), then the test signal on the plugin's default input
+    // busses (USB OUT 1/2, or 3/4 for fx)
+    auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r) {
+        SlotHost h(44100.0f, n);
+        add_plugins(h, o);
+        Schedule sc;
+        build_schedule(sc, h, o);
+        std::vector<int> im = default_in_map(h, 2);
+        size_t tot = preroll + frames;
+        std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(tot, 0.0f)), ob(AMYX_DSP_NUM_OUT, std::vector<float>(tot, 0.0f));
+        for (int bb : im)
+            for (size_t i = 0; i < frames; i++)
+                ib[(size_t)bb][preroll + i] = q16(sig[i]);
+        const float *ip[AMYX_DSP_NUM_IN];
+        float *op[AMYX_DSP_NUM_OUT];
+        for (size_t pos = 0; pos < tot; pos += n) {
+            sc.run_until(h, h.frame());
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                ip[i] = ib[(size_t)i].data() + pos;
+            for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                op[k] = ob[(size_t)k].data() + pos;
+            h.process_block(ip, op, (uint32_t)std::min<size_t>(n, tot - pos));
+        }
+        l.assign(ob[AMYX_DSP_OUT_DAC_L].begin() + (long)preroll, ob[AMYX_DSP_OUT_DAC_L].end());
+        r.assign(ob[AMYX_DSP_OUT_DAC_R].begin() + (long)preroll, ob[AMYX_DSP_OUT_DAC_R].end());
+        for (auto &x : l) x = q16(x);
+        for (auto &x : r) x = q16(x);
+    };
+    std::vector<float> hl, hr, dl, dr;
+    run_host(o.n, 0, hl, hr);
+    size_t known_preroll = 0;
+    if (o.self_test) {
+        // "device" = the same chain at another block size (8) after 5000 silent frames,
+        // S16-quantized, delayed by 23456 frames
+        known_preroll = 5000;
+        run_host(8, known_preroll, dl, dr);
+        std::vector<float> l2(frames + 23456, 0.0f), r2(frames + 23456, 0.0f);
+        for (size_t i = 0; i < frames; i++) {
+            l2[i + 23456] = dl[i];
+            r2[i + 23456] = dr[i];
+        }
+        dl = l2;
+        dr = r2;
+        printf("self-test: device = host chain at n=8 after %zu silent frames, S16, delayed 23456 frames\n", known_preroll);
+    } else {
+        if (!run_device(o, sig, dl, dr))
+            return 2;
+    }
+    const double tol = 4.0 / 32768.0;   // a few S16 LSB
+    auto show = [&](const char *what, long lag, const Diff &d) {
+        printf("  %-44s lag %6ld: max |diff| %.6f (%5.1f LSB), rms diff %6.1f dBFS, signal/diff %5.1f dB\n", what, lag,
+               d.maxd, d.maxd * 32768.0, d.rms_db, d.snr);
+    };
+    // 1. raw: cross-correlation lag, host started at init
+    long lag = best_lag2(hl, dl);
+    Diff raw = diff_at(hl, hr, dl, dr, lag);
+    show("raw (xcorr alignment, host from init)", lag, raw);
+    // 2. first non-silent sample alignment
+    long fh = first_nonsilent(hl, 1e-3f), fd = first_nonsilent(dl, 1e-3f);
+    if (fh >= 0 && fd >= 0) {
+        Diff ns = diff_at(hl, hr, dl, dr, fd - fh);
+        show("first non-silent sample alignment", fd - fh, ns);
+    }
+    // 3. host pre-roll search (state that advances without input: LFOs, counters), coarse then fine
+    Diff best = raw;
+    size_t best_pre = 0;
+    long best_lag = lag;
+    auto try_pre = [&](size_t pre) {
+        std::vector<float> l, r;
+        run_host(o.n, pre, l, r);
+        long lg0 = best_lag2(l, dl);
+        for (long lg = lg0 - 4; lg <= lg0 + 4; lg++) {   // refine the lag by the residual itself
+            Diff d = diff_at(l, r, dl, dr, lg);
+            if (d.rms_db < best.rms_db) {
+                best = d;
+                best_pre = pre;
+                best_lag = lg;
+            }
+        }
+    };
+    size_t max_pre = std::min<size_t>((size_t)lag + 44100, 4 * 44100);
+    for (size_t pre = 1024; pre <= max_pre; pre += 1024)
+        try_pre(pre);
+    size_t c = best_pre;
+    for (long dlt = -1024; dlt <= 1024; dlt += 32)
+        if ((long)c + dlt >= 0)
+            try_pre((size_t)((long)c + dlt));
+    c = best_pre;
+    for (long dlt = -32; dlt <= 32; dlt++)   // sample-exact (LFOs step every 32 samples)
+        if ((long)c + dlt >= 0)
+            try_pre((size_t)((long)c + dlt));
+    show(("best host pre-roll " + std::to_string(best_pre) + " frames" +
+          (o.self_test ? " (true " + std::to_string(known_preroll) + ")" : "")).c_str(),
+         best_lag, best);
+    bool match = best.maxd <= tol;
+    printf("-> %s (tolerance %.1f LSB)\n", match ? "MATCH" : "DIFFER", tol * 32768.0);
+    return match ? 0 : 4;
+}
+
+// ------------------------------------------------------------------------------- check
+
+static int cmd_check(const Opts &o)
+{
+    std::vector<std::string> names = o.pos;
+    for (auto &p : o.plugins)
+        names.push_back(p);
+    if (names.empty())
+        for (auto *p : registry())
+            names.push_back(p->name);
+    CheckOpts co;
+    if (!o.calib.empty()) {
+        printf("ESP calibration from %s:\n", o.calib.c_str());
+        co.esp_ratios = esp_ratios_from_file(o.calib, true);
+    }
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    std::string dir = ".";
+    if (n > 0) {
+        exe[n] = 0;
+        dir = exe;
+        dir = dir.substr(0, dir.rfind('/'));
+    }
+    if (const char *e = getenv("AMYX_DSP_CNT_DIR"))
+        dir = e;
+    int fails = 0;
+    for (auto &nm : names) {
+        const amyx_dsp_plugin_t *p = find_plugin(nm);
+        if (!p)
+            throw std::runtime_error("unknown plugin '" + nm + "'");
+        CheckReport r;
+        CheckOpts po = co;
+        po.third_party = nm.rfind("logue:", 0) == 0;
+        std::string cnt = dir + "/amyx_dsp_cnt_" + p->name + ".so";
+        if (access(cnt.c_str(), R_OK) == 0) {
+            std::string err;
+            po.counted = load_so(cnt, &err);
+        }
+        printf("== %s (%s): %s\n", p->name, category_name(p->category), p->description);
+        run_checks(p, r, po);
+        printf("== %s: %d pass, %d warn, %d fail -> %s\n\n", p->name, r.pass, r.warn, r.fail,
+               r.fail ? "FAIL" : r.warn ? "WARN" : "PASS");
+        fails += r.fail;
+    }
+    return fails ? 1 : 0;
+}
+
+// ------------------------------------------------------------------------------- main
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        usage();
+        return 1;
+    }
+    std::string cmd = argv[1];
+    try {
+        Opts o = parse(argc - 2, argv + 2);
+        if (o.n < 1 || o.n > 1024)
+            throw std::runtime_error("-n 1..1024");
+        if (cmd == "list") return cmd_list(o);
+        if (cmd == "offline") return cmd_offline(o);
+        if (cmd == "realtime" || cmd == "rt") return cmd_realtime(o);
+        if (cmd == "bench") return cmd_bench(o);
+        if (cmd == "compare") return cmd_compare(o);
+        if (cmd == "check") return cmd_check(o);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "error: %s\n", e.what());
+        return 2;
+    }
+    usage();
+    return 1;
+}

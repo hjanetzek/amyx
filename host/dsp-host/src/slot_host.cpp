@@ -1,0 +1,434 @@
+// slot_host.cpp -- see slot_host.hpp
+#include "slot_host.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <stdexcept>
+#ifdef AMYX_DSP_WITH_LOGUE
+#include "logue_unit.hpp"
+#endif
+
+extern "C" {
+// generated (registry.c): NULL-terminated
+extern const amyx_dsp_plugin_t *const amyx_dsp_registry[];
+}
+
+namespace amyx_dsp {
+
+const std::vector<const amyx_dsp_plugin_t *> &registry()
+{
+    static std::vector<const amyx_dsp_plugin_t *> r = [] {
+        std::vector<const amyx_dsp_plugin_t *> v;
+        for (int i = 0; amyx_dsp_registry[i]; i++)
+            v.push_back(amyx_dsp_registry[i]);
+        return v;
+    }();
+    return r;
+}
+
+static std::vector<const amyx_dsp_plugin_t *> &loaded()
+{
+    static std::vector<const amyx_dsp_plugin_t *> v;
+    return v;
+}
+
+const amyx_dsp_plugin_t *find_plugin(const std::string &name)
+{
+    if (name.rfind("logue:", 0) == 0) {
+#ifdef AMYX_DSP_WITH_LOGUE
+        std::string err;
+        const amyx_dsp_plugin_t *p = logue_load(name.substr(6), &err);
+        if (!p)
+            throw std::runtime_error(err);
+        return p;
+#else
+        throw std::runtime_error("built without the logue_unit adapter (-DAMYX_DSP_LOGUE_SDK=<logue-sdk checkout>)");
+#endif
+    }
+    for (auto *p : registry())
+        if (name == p->name)
+            return p;
+    for (auto *p : loaded())
+        if (name == p->name)
+            return p;
+    if (name.find(".so") != std::string::npos || name.find('/') != std::string::npos) {
+        std::string err;
+        const amyx_dsp_plugin_t *p = load_so(name, &err);
+        if (!p)
+            throw std::runtime_error(err);
+        return p;
+    }
+    return nullptr;
+}
+
+const amyx_dsp_plugin_t *load_so(const std::string &path, std::string *err)
+{
+    // RTLD_LOCAL: plugins (and logue units) may define the same symbols
+    void *h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        if (err) *err = dlerror();
+        return nullptr;
+    }
+    auto *p = static_cast<const amyx_dsp_plugin_t *>(dlsym(h, "amyx_dsp_plugin"));
+    if (!p) {
+        if (err) *err = path + ": no symbol amyx_dsp_plugin";
+        dlclose(h);
+        return nullptr;
+    }
+    loaded().push_back(p);
+    return p;
+}
+
+const char *category_name(uint32_t c)
+{
+    static const char *const n[] = {"util", "osc", "synth", "modfx", "delfx", "revfx", "masterfx"};
+    return c < 7 ? n[c] : "?";
+}
+
+static const char *const in_names[AMYX_DSP_NUM_IN] = {"adc_l", "adc_r", "usb1", "usb2", "usb3", "usb4"};
+static const char *const out_names[AMYX_DSP_NUM_OUT] = {"dac_l", "dac_r", "usb_in1", "usb_in2"};
+const char *bus_in_name(int i) { return i >= 0 && i < AMYX_DSP_NUM_IN ? in_names[i] : "none"; }
+const char *bus_out_name(int i) { return i >= 0 && i < AMYX_DSP_NUM_OUT ? out_names[i] : "none"; }
+int bus_in_from(const std::string &s)
+{
+    for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+        if (s == in_names[i])
+            return i;
+    if (s == "none" || s == "-" || s == "silence")
+        return -1;
+    throw std::runtime_error("unknown input bus '" + s + "' (adc_l adc_r usb1..usb4 none)");
+}
+int bus_out_from(const std::string &s)
+{
+    for (int i = 0; i < AMYX_DSP_NUM_OUT; i++)
+        if (s == out_names[i])
+            return i;
+    if (s == "none" || s == "-")
+        return -1;
+    throw std::runtime_error("unknown output bus '" + s + "' (dac_l dac_r usb_in1 usb_in2 none)");
+}
+
+void *aligned_zalloc(size_t n)
+{
+    size_t sz = (n + 15) & ~(size_t)15;
+    if (!sz)
+        sz = 16;
+    void *p = aligned_alloc(16, sz);
+    if (!p)
+        throw std::runtime_error("out of memory");
+    memset(p, 0, sz);
+    return p;
+}
+void aligned_free(void *p) { free(p); }
+
+SlotHost::SlotHost(float sr, uint32_t block) : sr_(sr), block_(block), q_(1024)
+{
+    if (block < 1 || block > 4096)
+        throw std::runtime_error("block size 1..4096");
+    dry = {AMYX_DSP_IN_USB_1, AMYX_DSP_IN_USB_2, AMYX_DSP_IN_ADC_L, AMYX_DSP_IN_ADC_R};
+    zero_.assign(block, 0.0f);
+    for (auto &s : scratch_)
+        s.assign(block, 0.0f);
+    cv_out[0] = cv_out[1] = NAN;
+}
+
+SlotHost::~SlotHost()
+{
+    for (auto &s : slots_) {
+        aligned_free(s.mem);
+        aligned_free(s.fast);
+    }
+}
+
+int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
+{
+    if (!p)
+        throw std::runtime_error("no plugin");
+    if (p->api_version != AMYX_DSP_API_VERSION)
+        throw std::runtime_error(std::string(p->name) + ": API version " + std::to_string(p->api_version) +
+                                 ", host has " + std::to_string(AMYX_DSP_API_VERSION));
+    if (!p->mem_req || !p->init || !p->process)
+        throw std::runtime_error(std::string(p->name) + ": mem_req/init/process missing");
+    Slot s;
+    s.p = p;
+    s.label = label.empty() ? p->name : label;
+    amyx_dsp_mem_req_t r = p->mem_req(sr_, block_);
+    s.mem_size = r.mem;
+    s.fast_size = r.fast_mem;
+    s.mem = aligned_zalloc(r.mem);
+    s.fast = aligned_zalloc(r.fast_mem);
+    int e = p->init(s.mem, s.fast, sr_, block_);
+    if (e != 0) {
+        aligned_free(s.mem);
+        aligned_free(s.fast);
+        throw std::runtime_error(std::string(p->name) + ": init() returned " + std::to_string(e));
+    }
+    for (uint32_t i = 0; i < p->num_params; i++)
+        s.values.push_back(p->params[i].def);
+    slots_.push_back(s);
+    return (int)slots_.size() - 1;
+}
+
+int SlotHost::find_slot(const std::string &l) const
+{
+    for (size_t i = 0; i < slots_.size(); i++)
+        if (slots_[i].label == l)
+            return (int)i;
+    char *end;
+    long v = strtol(l.c_str(), &end, 10);
+    if (!l.empty() && !*end && v >= 0 && (size_t)v < slots_.size())
+        return (int)v;
+    return -1;
+}
+
+int SlotHost::find_param(int slot, const std::string &name) const
+{
+    if (slot < 0 || (size_t)slot >= slots_.size())
+        return -1;
+    const amyx_dsp_plugin_t *p = slots_[slot].p;
+    for (uint32_t i = 0; i < p->num_params; i++)
+        if (name == p->params[i].name)
+            return (int)i;
+    char *end;
+    long v = strtol(name.c_str(), &end, 10);
+    if (!name.empty() && !*end && v >= 0 && (uint32_t)v < p->num_params)
+        return (int)v;
+    return -1;
+}
+
+void SlotHost::set_param_now(int slot, uint32_t idx, float v)
+{
+    Slot &s = slots_.at((size_t)slot);
+    if (idx >= s.p->num_params)
+        return;
+    const amyx_dsp_param_t &pp = s.p->params[idx];
+    v = v < pp.min ? pp.min : v > pp.max ? pp.max : v;
+    s.values[idx] = v;
+    if (s.p->set_param)
+        s.p->set_param(s.mem, idx, v);
+}
+
+void SlotHost::apply(const Event &e)
+{
+    switch (e.type) {
+    case Event::SetParam:
+        if (e.slot >= 0 && (size_t)e.slot < slots_.size())
+            set_param_now(e.slot, e.index, e.value);
+        break;
+    case Event::Midi:
+        dispatch_midi(e.msg, e.len, e.slot);
+        break;
+    case Event::Tempo:
+        tempo_ = e.value;
+        for (auto &s : slots_)
+            if (s.p->tempo)
+                s.p->tempo(s.mem, e.value);
+        break;
+    case Event::Preset:
+        if (e.slot >= 0 && (size_t)e.slot < slots_.size()) {
+            Slot &s = slots_[e.slot];
+            if (s.p->load_preset && e.index < s.p->num_presets)
+                s.p->load_preset(s.mem, e.index);
+        }
+        break;
+    case Event::Reset:
+        for (size_t i = 0; i < slots_.size(); i++)
+            if ((e.slot < 0 || (int)i == e.slot) && slots_[i].p->reset)
+                slots_[i].p->reset(slots_[i].mem);
+        break;
+    }
+}
+
+bool SlotHost::post(const Event &e)
+{
+    uint32_t h = qh_.load(std::memory_order_relaxed);
+    uint32_t t = qt_.load(std::memory_order_acquire);
+    if (h - t >= q_.size())
+        return false;   // full: dropped
+    q_[h % q_.size()] = e;
+    qh_.store(h + 1, std::memory_order_release);
+    return true;
+}
+
+void SlotHost::post_midi(const uint8_t *m, size_t n, int slot)
+{
+    Event e{};
+    e.type = Event::Midi;
+    e.slot = (int16_t)slot;
+    e.len = (uint8_t)(n > sizeof e.msg ? sizeof e.msg : n);
+    memcpy(e.msg, m, e.len);
+    post(e);
+}
+
+void SlotHost::post_param(int slot, uint32_t idx, float v)
+{
+    Event e{};
+    e.type = Event::SetParam;
+    e.slot = (int16_t)slot;
+    e.index = (uint16_t)idx;
+    e.value = v;
+    post(e);
+}
+
+void SlotHost::dispatch_midi(const uint8_t *m, size_t n, int only)
+{
+    if (n == 0)
+        return;
+    uint8_t st = m[0];
+    // MIDI clock -> tempo (24 ppqn, averaged over a quarter note)
+    if (st == 0xF8) {
+        double t = (double)frame_ / (double)sr_;
+        if (clock_t0_ < 0 || clock_ticks_ == 0) {
+            clock_t0_ = t;
+            clock_ticks_ = 0;
+        }
+        if (++clock_ticks_ == 24) {
+            double dt = t - clock_t0_;
+            if (dt > 0.05 && dt < 10.0) {
+                float bpm = (float)(60.0 / dt);
+                if (fabsf(bpm - tempo_) > 0.5f) {
+                    Event e{};
+                    e.type = Event::Tempo;
+                    e.value = bpm;
+                    apply(e);
+                }
+            }
+            clock_t0_ = t;
+            clock_ticks_ = 0;
+        }
+        return;
+    }
+    if (st == 0xFA || st == 0xFC) {    // start/stop: restart the measurement
+        clock_t0_ = -1;
+        return;
+    }
+    int type = st & 0xF0, ch = (st & 0x0F) + 1;
+    bool chan = st < 0xF0;
+    // host CC/bend/pressure mappings
+    bool mapped = false;
+    if (chan) {
+        for (auto &mp : cc_maps) {
+            if (mp.ch && mp.ch != ch)
+                continue;
+            float x;
+            if (type == 0xB0 && n >= 3 && mp.cc == m[1])
+                x = (float)m[2] / 127.0f;
+            else if (type == 0xE0 && n >= 3 && mp.cc == -1)
+                x = (float)((m[2] << 7) | m[1]) / 16383.0f;
+            else if (type == 0xD0 && n >= 2 && mp.cc == -2)
+                x = (float)m[1] / 127.0f;
+            else
+                continue;
+            float v = mp.log && mp.lo > 0 && mp.hi > 0 ? mp.lo * powf(mp.hi / mp.lo, x) : mp.lo + (mp.hi - mp.lo) * x;
+            if (mp.slot >= 0 && (size_t)mp.slot < slots_.size())
+                set_param_now(mp.slot, mp.param, v);
+            mapped = true;
+        }
+    }
+    for (size_t i = 0; i < slots_.size(); i++) {
+        if (only >= 0 && (int)i != only)
+            continue;
+        Slot &s = slots_[i];
+        const amyx_dsp_plugin_t *p = s.p;
+        if (chan && s.midi_ch && s.midi_ch != ch)
+            continue;
+        bool handled = false;
+        if (type == 0x90 && n >= 3 && m[2] > 0 && p->note_on) {
+            p->note_on(s.mem, m[1], (float)m[2] / 127.0f);
+            handled = true;
+        } else if ((type == 0x80 || (type == 0x90 && m[2] == 0)) && n >= 3 && p->note_off) {
+            p->note_off(s.mem, m[1]);
+            handled = true;
+        } else if (type == 0xB0 && n >= 3 && (m[1] == 120 || m[1] == 123) && p->all_notes_off) {
+            p->all_notes_off(s.mem);
+            handled = true;
+        } else if (type == 0xE0 && n >= 3 && p->pitch_bend && !mapped) {
+            int v = ((m[2] << 7) | m[1]) - 8192;
+            p->pitch_bend(s.mem, (float)v / 8192.0f * bend_range);
+            handled = true;
+        }
+        if (!handled && !(mapped && type == 0xB0) && p->midi)
+            p->midi(s.mem, m, (uint32_t)n);
+    }
+}
+
+void SlotHost::reset_all()
+{
+    Event e{};
+    e.type = Event::Reset;
+    e.slot = -1;
+    apply(e);
+}
+
+static inline bool subnormal(float x) { return x != 0.0f && fabsf(x) < 1.17549435e-38f; }
+
+void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *const out[AMYX_DSP_NUM_OUT], uint32_t n)
+{
+    if (n > block_)
+        throw std::runtime_error("process_block: n > block");
+    // drain the queue (between blocks)
+    uint32_t t = qt_.load(std::memory_order_relaxed), h = qh_.load(std::memory_order_acquire);
+    while (t != h) {
+        apply(q_[t % q_.size()]);
+        t++;
+    }
+    qt_.store(t, std::memory_order_release);
+
+    amyx_dsp_io_t io;
+    for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+        io.in[i] = in && in[i] ? in[i] : zero_.data();
+    for (int o = 0; o < AMYX_DSP_NUM_OUT; o++) {
+        io.out[o] = out && out[o] ? out[o] : scratch_[o].data();
+        int src = dry[(size_t)o];
+        if (src >= 0)
+            memcpy(io.out[o], io.in[src], n * sizeof(float));
+        else
+            memset(io.out[o], 0, n * sizeof(float));
+    }
+    io.cv_in[0] = cv_in[0];
+    io.cv_in[1] = cv_in[1];
+    io.n = n;
+    io.frame = frame_;
+    for (auto &s : slots_) {
+        io.cv_out[0] = io.cv_out[1] = NAN;
+        s.p->process(s.mem, &io);
+        for (int c = 0; c < 2; c++)
+            if (!std::isnan(io.cv_out[c]))
+                cv_out[c] = io.cv_out[c];
+        if (check_outputs)
+            for (int o = 0; o < AMYX_DSP_NUM_OUT; o++)
+                for (uint32_t i = 0; i < n; i++) {
+                    float x = io.out[o][i];
+                    if (!std::isfinite(x))
+                        s.nonfinite++;
+                    else {
+                        if (subnormal(x))
+                            s.subnormals++;
+                        double a = fabs((double)x);
+                        if (a > s.peak)
+                            s.peak = a;
+                        if (a > 16.0)
+                            s.overs++;
+                    }
+                }
+    }
+    frame_ += n;
+}
+
+void SlotHost::process(const float *const in[AMYX_DSP_NUM_IN], float *const out[AMYX_DSP_NUM_OUT], size_t frames)
+{
+    const float *ip[AMYX_DSP_NUM_IN];
+    float *op[AMYX_DSP_NUM_OUT];
+    for (size_t pos = 0; pos < frames; pos += block_) {
+        uint32_t n = (uint32_t)(frames - pos < block_ ? frames - pos : block_);
+        for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+            ip[i] = in && in[i] ? in[i] + pos : nullptr;
+        for (int o = 0; o < AMYX_DSP_NUM_OUT; o++)
+            op[o] = out && out[o] ? out[o] + pos : nullptr;
+        process_block(ip, op, n);
+    }
+}
+
+} // namespace amyx_dsp

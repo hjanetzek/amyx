@@ -1,0 +1,132 @@
+// slot_host.hpp -- the host harness's DSP slot host (amyx_dsp.h, API v2).
+//
+// Same semantics as the ESP slot host (plan Phase 4c):
+//   - float busses, non-interleaved: 6 inputs (ADC L/R, USB OUT 1-4), 4 outputs
+//     (DAC L/R, USB IN 1/2); outputs are pre-filled with the dry routing, then
+//     the slots run in series, each seeing the same inputs and the outputs the
+//     previous slot left;
+//   - fixed block size n (default 32) at 44.1 kHz; the last block of a run may be shorter;
+//   - single-thread contract: set_param / events / process run on the thread
+//     that calls process_block(); other threads only enqueue (lock-free SPSC
+//     queue, one producer thread) and the queue is drained between blocks;
+//   - mem / fast_mem from the host: 16-byte aligned, zeroed;
+//   - MIDI parsed into note_on/off (note_on vel 0 -> note_off), all_notes_off
+//     (CC 120/123), pitch_bend (host bend range), tempo (MIDI clock or set_tempo);
+//     CC -> param mappings applied by the host; everything else -> midi().
+#pragma once
+
+#include "amyx_dsp.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace amyx_dsp {
+
+// static registry (generated from tulip/amyboard/dsp/plugins.list)
+const std::vector<const amyx_dsp_plugin_t *> &registry();
+const amyx_dsp_plugin_t *find_plugin(const std::string &name);
+// dlopen() a .so exporting `amyx_dsp_plugin`; the handle stays open for the process lifetime
+const amyx_dsp_plugin_t *load_so(const std::string &path, std::string *err);
+
+const char *category_name(uint32_t c);
+const char *bus_in_name(int i);    // "adc_l", "usb1", ...
+const char *bus_out_name(int i);   // "dac_l", "usb_in1", ...
+int bus_in_from(const std::string &s);
+int bus_out_from(const std::string &s);
+
+struct Event {
+    enum Type : uint8_t { SetParam, Midi, Tempo, Preset, Reset } type;
+    int16_t slot;          // -1 = all slots (MIDI, tempo)
+    uint16_t index;
+    float value;
+    uint8_t len;
+    uint8_t msg[61];       // MIDI (SysEx up to 61 bytes inline)
+};
+
+struct CcMap {
+    int cc;                // 0..127, or -1 = pitch bend, -2 = channel pressure
+    int ch;                // 1..16, 0 = omni
+    int slot;
+    uint32_t param;
+    float lo, hi;
+    bool log;
+};
+
+struct Slot {
+    const amyx_dsp_plugin_t *p = nullptr;
+    std::string label;
+    void *mem = nullptr, *fast = nullptr;
+    size_t mem_size = 0, fast_size = 0;
+    std::vector<float> values;     // current parameter values (host view)
+    int midi_ch = 0;               // 0 = omni
+    // checks
+    uint64_t subnormals = 0, nonfinite = 0, overs = 0;   // in this slot's outputs after process()
+    double peak = 0;
+};
+
+class SlotHost {
+  public:
+    explicit SlotHost(float sample_rate = 44100.0f, uint32_t block = 32);
+    ~SlotHost();
+    SlotHost(const SlotHost &) = delete;
+    SlotHost &operator=(const SlotHost &) = delete;
+
+    // returns the slot index; throws std::runtime_error (mem_req/init failure, API version)
+    int add(const amyx_dsp_plugin_t *p, const std::string &label = "");
+    size_t size() const { return slots_.size(); }
+    Slot &slot(size_t i) { return slots_[i]; }
+    int find_slot(const std::string &label_or_index) const;
+    int find_param(int slot, const std::string &name) const;
+
+    // dry routing: out bus <- in bus (-1 = silence). Default dac_l<-usb1, dac_r<-usb2,
+    // usb_in1<-adc_l, usb_in2<-adc_r (the board's mix=usb_only / source=adc).
+    std::array<int, AMYX_DSP_NUM_OUT> dry;
+    float bend_range = 2.0f;       // semitones
+    std::vector<CcMap> cc_maps;
+    float cv_in[2] = {0, 0};
+    float cv_out[2];               // last values written by the slots (NaN = untouched)
+
+    // immediate (only from the processing thread, or before processing starts)
+    void apply(const Event &e);
+    void set_param_now(int slot, uint32_t idx, float v);
+    // thread-safe from ONE producer thread: queued, applied before the next block
+    bool post(const Event &e);
+    void post_midi(const uint8_t *m, size_t n, int slot = -1);
+    void post_param(int slot, uint32_t idx, float v);
+
+    // one block: in[6] (nullptr = silence), out[4] (may be nullptr = discarded), n <= block
+    void process_block(const float *const in[AMYX_DSP_NUM_IN], float *const out[AMYX_DSP_NUM_OUT], uint32_t n);
+    // any length: splits into blocks of `block`
+    void process(const float *const in[AMYX_DSP_NUM_IN], float *const out[AMYX_DSP_NUM_OUT], size_t frames);
+    void reset_all();
+
+    uint64_t frame() const { return frame_; }
+    uint32_t block() const { return block_; }
+    float sample_rate() const { return sr_; }
+    float tempo() const { return tempo_; }
+    bool check_outputs = true;     // count subnormal/non-finite/over-range samples per slot
+
+  private:
+    void dispatch_midi(const uint8_t *m, size_t n, int only_slot);
+    float sr_;
+    uint32_t block_;
+    uint64_t frame_ = 0;
+    std::vector<Slot> slots_;
+    std::vector<float> zero_, scratch_[AMYX_DSP_NUM_OUT];
+    // SPSC queue
+    std::vector<Event> q_;
+    std::atomic<uint32_t> qh_{0}, qt_{0};
+    // MIDI clock -> tempo
+    double clock_t0_ = -1;
+    uint32_t clock_ticks_ = 0;
+    float tempo_ = 120.0f;
+};
+
+void *aligned_zalloc(size_t n);    // 16-byte aligned, zeroed (free with aligned_free)
+void aligned_free(void *p);
+
+} // namespace amyx_dsp

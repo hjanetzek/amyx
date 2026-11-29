@@ -15,4 +15,12 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # The USB ISR runs during flash writes (NVS); keep the UART/I2S drivers IRAM-safe too.
 CONFIG_UART_ISR_IN_IRAM=y
 CONFIG_I2S_ISR_IRAM_SAFE=y
-CONFIG_SPIRAM=n
+# Octal PSRAM (N16R8): only for explicit heap_caps allocations (the DSP slot
+# arena); malloc, stacks, .bss and everything the USB ISR touches stay internal.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y

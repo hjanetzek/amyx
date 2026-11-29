@@ -81,3 +81,9 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/amyx.pc DESTINATION ${CMAKE_INSTALL_LI
 
 enable_testing()
 add_test(NAME selftest COMMAND amyx-test selftest)
+
+# --- amyx-dsp: DSP slot plugin harness (dsp-host/, plugins in tulip/amyboard/dsp) ------
+option(AMYX_BUILD_DSP "Build the DSP slot harness amyx-dsp and its plugin tests" ON)
+if(AMYX_BUILD_DSP)
+  add_subdirectory(dsp-host)
+endif()

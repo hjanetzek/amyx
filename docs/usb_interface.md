@@ -59,7 +59,8 @@ esptool's DTR/RTS sequence, or SysEx `B0`. The CDC port is a console: ESP log ou
 commands `info`, `stats [reset]`, `audio [k=v;...]`, `log <0..5>`, `reboot`, `bootloader`.
 Differences from the dev build:
 
-- `I` reports `fw=amyboard-native ...;caps=rid,cv_in_cal;synth=none`.
+- `I` reports `fw=amyboard-native ...;caps=rid,cv_in_cal,dsp;synth=none`.
+- DSP slots (§5b), with octal PSRAM for their memory.
 - `A`: only `mix=usb_only`; `ch34=amy` and the AMY mix modes are refused.
 - `M`: reports `din_to_synth=0;amy_to_din=0`; setting is refused (no synth). TRS MIDI in goes
   to cable 1 only.
@@ -272,6 +273,66 @@ being the fixed ADS1015 mapping). It applies to everything that reads CV in: CV 
 On the test board, the automatic fit gave gains of 1.006 / 1.008 and offsets of −6 / +9 mV
 (reading error at ±5 V before: about 30–50 mV).
 
+## 5b. DSP slots (native firmware)
+
+The native firmware hosts up to **4 DSP plugins** ("slots") written against the plain-C API
+`tulip/amyboard/dsp/amyx_dsp.h` (API 2), the same source the Linux host harness
+(`tools/amyboard-usbif/dsp-host`) runs. Plugins are built in from
+`tulip/amyboard/dsp/plugins.list` (one directory per line, `dir == <name>` of
+`amyx_dsp_plugin_<name>`), plus the built-in test plugin `burn`. Control is SysEx `D`
+(`amyx-test dsp ...`, `amyx::Control::dsp_*`).
+
+**Signal flow, per block** (32 frames at 32 × 4, 0.73 ms):
+
+1. Float busses, −1 … +1. Inputs: ADC L/R, USB OUT 1–4. Outputs, pre-filled with the dry
+   routing of the current `A` settings: DAC = USB 1/2 (+ 3/4 with `ch34=dry`; silent with
+   `source=loopback`), USB IN 1/2 = the IN source (`adc`/`loopback`/`sine`).
+2. **Inline slots** (core 1, the audio task), in slot order:
+   - `mode=ser` (default): in series; each slot sees the output busses as the previous one
+     left them (insert effects on the DAC, FX sends that add to it).
+   - `mode=par`: runs on a copy of the busses from before the inline chain; its change is
+     added after the serial slots.
+3. **Worker slots** (`core=0`): a core-0 task runs them in series on the inline chain's
+   output, **one block behind** (+0.73 ms while a worker slot is loaded). A missed deadline
+   outputs the delayed dry signal (no time jump) and counts a miss. Loading the first / unloading
+   the last worker slot shifts the output by one block (an audible tick on tones);
+   `D O delay=on` keeps the delayed path engaged so worker slots load without it.
+4. DAC = the DAC busses (never exact zero), USB IN 1/2 = the USB IN busses, or with
+   `D O cap=dac` a copy of the DAC busses (**device compare**: feed a test signal on USB OUT 1/2,
+   capture the board's processed result on USB IN and compare it with the host harness).
+
+**Budget and safety:**
+
+- At load, the host measures the plugin's cost on −20 dBFS noise (16 blocks; initial
+  parameters from the load command apply) and refuses it if the inline slots would exceed
+  **70 %** of a block (core 1; 174 150 cycles at 32 frames) or the worker slots **85 %**.
+- At run time: when the inline chain takes more than 85 % of a block, the costliest inline
+  slot gets an overrun; 8 in a row **auto-bypass** it (5.8 ms crossfade). Sustained worker
+  misses (leaky bucket, about 8–16 blocks) auto-bypass the costliest worker slot.
+  `bypass <slot> off` re-enables it.
+- Per-slot cycles (mean/max in % of the budget), overruns and misses are in `D S` and in the
+  `S` reply (`dsp=`, `dsp_total=`, `dsp_worker=`, `dsp_miss=`, `dsp_over=`), next to
+  `i2s_late` and `i2s_period_max`.
+- Memory: each slot gets 1 MB of PSRAM (`mem`) and 16 KB of internal SRAM (`fast_mem`),
+  zeroed on every (re)load. The slot host's real-time code and all plugins run from IRAM.
+- Bypass, load, unload and auto-bypass crossfade over 5.8 ms. Loading/unloading while
+  streaming is glitch-free (measured: 0 discontinuities for gain, EQ and reverb load/unload
+  cycles on a 1 kHz tone).
+
+**MIDI and CV control:**
+
+- Maps `D M src=cc|nrpn|pb|cv0|cv1,ch=0..16,num=N,slot=S,param=P[,lo=,hi=,curve=lin|log|sq]`:
+  cable-0 CC (7-bit), NRPN (14-bit: CC 99/98, then 6/38), pitch bend, or CV in 1/2 (−5 … +5 V,
+  sampled per block) → a parameter between `lo` and `hi` (default: the parameter's range,
+  log curve for `LOG` parameters).
+- `D F <slot> 1` forwards cable 0 to the slot, parsed into the API's events: note on
+  (velocity 0 → note off), note off, all notes off (CC 120/123), pitch bend (in semitones, after
+  the `bend=` range, default ±2), tempo (from MIDI clock F8 or `D O tempo=`), and the rest as
+  raw `midi()` (unmapped CC, aftertouch, program change; not SysEx). Mapped CCs are not
+  forwarded. Cable-0 messages that no map or slot takes count as `c0_ignored`.
+- A plugin's `cv_out` values go to the CV outs through the CV writer (a cable-2 mapping on
+  that output wins).
+
 ## 6. SysEx control reference
 
 The control channel is on cable 0 (AMYboard Synth). Requests and replies are 7-bit ASCII
@@ -293,8 +354,8 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 
 | cmd | args | reply |
 |---|---|---|
-| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` (native: `fw=amyboard-native ...;caps=rid,cv_in_cal;synth=none`) |
-| `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx;c0_ignored=;missed=out/in;incomplete=out/in;late=out/in;corr_range=min/max;in_avg=;i2s_late=;i2s_period_max=<us>;i2s_lost=` (`missed`: USB frames without a packet; `late`: iso re-arms after the next SOF; `i2s_lost`: blocks lost in stalls longer than the DMA queue, rings resynced) |
+| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` (native: `fw=amyboard-native ...;caps=rid,cv_in_cal,dsp;synth=none`) |
+| `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx;c0_ignored=;missed=out/in;incomplete=out/in;late=out/in;corr_range=min/max;in_avg=;i2s_late=;i2s_period_max=<us>;i2s_lost=` (native with DSP slots also `;dsp=<slot>:..|..;dsp_total=;dsp_worker=;dsp_miss=;dsp_over=`) (`missed`: USB frames without a packet; `late`: iso re-arms after the next SOF; `i2s_lost`: blocks lost in stalls longer than the DMA queue, rings resynced) |
 | `A` | `[k=v;...]` (§3) | current settings: `mix=..;ch34=..;source=..;prefill=..;in_target=..;alt_out=..;alt_in=..` or `error: bad 'k=v'` |
 | `C` `G` | | the CV config text |
 | `C` `S` | `<config text>` | `ok` / `error: ...` |
@@ -307,6 +368,16 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `C` `A` | `[mask]` (1 = in 1, 2 = in 2, 3 = both, default) | automatic CV-in calibration (§5): the `C L` text, or `error -3: input did not follow ...` / `error -4: no ADC reads` |
 | `C` `P` | `<ch>,<point 0\|1>,<volts>` | manual CV-in point: `ok point 0`, then the `C L` text after point 1, or `error <n>` |
 | `C` `X` | `o<ch>` \| `i<ch>` | clear one calibration (RAM): the `C L` text |
+| `D` `L` | | `n=;plugins=<name>:<category>:<ver>,...;slots=4;block=;budget=<cycles>;mem=;fast=;psram=` (native) |
+| `D` `P` | `<plugin>` | `name=;cat=;ver=;license=;desc=;api=;events=<nbtmsr>;presets=<n>[:a\|b];p<i>=<name>,<unit>,<min>,<max>,<def>,<flags>` |
+| `D` `S` | | per slot `s<i>=<plugin>,cat=,core=,mode=ser\|par,state=,bypass=,auto=,fwd=,est=,mean=,max=,over=,miss=,autocount=,qdrop=,fade=` (or `s<i>=-`); `total=;worker=;miss=;over=;cap=;bend=` |
+| `D` `A` | `<slot> <plugin> [core=0\|1] [mode=par] [fwd=1] [<param>=<value>...]` | `ok slot=.. est=<%>` or `error: over budget ...` / `needs mem ...` |
+| `D` `U` / `Z` | `<slot>` | unload / reset the plugin's state (tails) |
+| `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` |
+| `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |
+| `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list |
+| `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on]` | the options |
+| `D` `R` / `Q` | — / `[n] [calls]` | reset the stats / calibration-kernel cycles (`kernels.c`, IRAM and flash copies) |
 | `R` | | `reboot`, then a plain restart about 100 ms later |
 | `B` `0` | | `rom bootloader`: restart into the ESP32-S3 ROM's USB download mode (for esptool) |
 | `B` `1` | | `booting ota_1 (...)`: boot the other OTA slot (the stock firmware), or `error: no valid app in the other OTA slot` |
@@ -339,7 +410,7 @@ cv.note_on(1, 72, 100);                           // CV out 1 = +1 V, CV out 2 =
 ```
 
 `examples/amyx_play.cpp` is a complete template. amyx-test commands: `list`, `info`, `stats`,
-`audio`, `cv`, `midi-route`, `reboot`, `meter`, `loopback`, `monitor`, `midi-mon`, `midi-send`,
+`audio`, `cv`, `midi-route`, `dsp`, `reboot`, `meter`, `loopback`, `monitor`, `midi-mon`, `midi-send`,
 `ctl-stress`, `selftest`.
 See its README.
 
