@@ -580,9 +580,9 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
         case 'I': {
             const esp_app_desc_t *d = esp_app_get_description();
             const esp_partition_t *run = esp_ota_get_running_partition();
-            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;caps=%s",
+            snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;rate=%d;caps=%s",
                 AMYX_FW_NAME, d->idf_ver, d->date, d->time, run ? run->label : "?", (int)AMYX_BLOCK_FRAMES,
-                (int)AMYX_DMA_BLOCKS, AMYX_MIDI_CABLES,
+                (int)AMYX_DMA_BLOCKS, AMYX_MIDI_CABLES, (int)AMYX_SAMPLE_RATE,
 #if AMYX_HAVE_AMY
                 "rid,midi_route,cv_in_cal"
 #else

@@ -35,10 +35,15 @@
 #define CFG_TUD_AUDIO_FUNC_1_CTRL_BUF_SZ             64
 #define CFG_TUD_AUDIO_ENABLE_EP_IN                   1
 #define CFG_TUD_AUDIO_ENABLE_EP_OUT                  1
-#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX            184
-#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX           368
-#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ         (8 * 184)
-#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ        (4 * 368)
+// TUD_AUDIO_EP_SIZE(rate, 2, 2 / 4): 184 / 368 at 44.1 kHz, 196 / 392 at 48 kHz
+#ifndef AMYX_SAMPLE_RATE
+#define AMYX_SAMPLE_RATE 44100
+#endif
+#define AMYX_TUSB_FRAMES_MAX                         ((AMYX_SAMPLE_RATE + 999) / 1000 + 1)
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX            (AMYX_TUSB_FRAMES_MAX * 4)
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX           (AMYX_TUSB_FRAMES_MAX * 8)
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ         (8 * CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX)
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ        (4 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX)
 #define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP             0
 #define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL             0
 #define CFG_TUD_AUDIO_ENABLE_ENCODING                0

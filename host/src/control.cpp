@@ -254,6 +254,7 @@ BoardInfo Control::info()
     i.block = (int)ul(i.raw, "block");
     i.dma_blocks = (int)ul(i.raw, "dma");
     i.cables = (int)ul(i.raw, "cables");
+    i.rate = (unsigned)ul(i.raw, "rate");
     return i;
 }
 

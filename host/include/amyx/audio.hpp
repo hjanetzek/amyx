@@ -1,7 +1,8 @@
 // libamyx audio: RtAudio on the board's hw: PCM, with the settings measured good on Linux
 // (usb-expander-plan.md §4.1): one output-only and one input-only stream (never RtAudio's
-// linked duplex stream, which silently starves playback), S16_LE, 44100 Hz exactly (refused
-// otherwise: RtAudio would pick the nearest rate), 2 or 4 output channels, 2 input channels,
+// linked duplex stream, which silently starves playback), S16_LE at the board's native rate
+// exactly (44100, or 48000 with the 48 kHz firmware; anything else is refused: RtAudio would
+// pick the nearest rate, and nothing here resamples), 2 or 4 output channels, 2 input channels,
 // SCHED_RR realtime threads, and an xrun monitor reading /proc/asound (RtAudio's own status
 // flags never report ALSA xruns, because it sets stop_threshold = boundary).
 //
@@ -23,6 +24,8 @@ struct Board;
 enum class AudioApi { Alsa, Jack };
 
 struct AudioOptions {
+    unsigned rate = 0;            // 0 = the board's native rate (Board::rate, else 44100);
+                                  // explicit: must be what the board runs (else open() throws)
     unsigned frames = 128;        // period size (RtAudio bufferFrames); 64..1024
     unsigned periods = 2;         // ALSA periods (RtAudio numberOfBuffers)
     unsigned out_channels = 2;    // 2 or 4 (4 selects the board's 4-ch alt: OUT 3/4 = FX send)

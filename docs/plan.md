@@ -750,6 +750,27 @@ without a display (no video subsystem).
 - No flash writes while streaming (uploads only when idle).
 - The ELF loader's maturity.
 - logue units hard-code 48 kHz (retune or flag). | A logue modfx/revfx unit and an own plugin built for Xtensa, uploaded and loaded twice as separate instances, run within budget at 32×4; upload refused while streaming; a crashing test plugin is recoverable. Measure the PSRAM vs IRAM execution cost. |
+| **4e. 48 kHz mode: ESP32-S3 as I2S master** ✅ steps 1+2 (2026-11-29) | **Why:** the codec clock is a 22.5792 MHz SM77H oscillator (T1) on the PCM9211 XTI pin (512 × 44.1 kHz), so 48 kHz can't be derived from it; the user chose option B over swapping the oscillator.
+
+**Step 1, 48 kHz playback:**
+- The PCM9211 stops driving BCLK/LRCK (MPIO_C as inputs / hi-Z), and the ESP drives BCLK (IO8) and LRCK (IO2) from its PLL (fractional divider, no APLL on the S3).
+- The PCM5101A runs from BCK through its own PLL.
+- UAC2 at 48 kHz (48/49-frame packets), steering/prefill/plugins at sample_rate 48000; logue units then run natively.
+- IN stream: cap=dac / loopback / silence (the ADC is asynchronous at 44.1 kHz).
+
+**Step 2:** ADC capture at 48 kHz, via an ASRC on the ESP or a PCM9211 ADC slave mode if one exists.
+
+**Optional:** one UAC2 clock with both rates; SET_CUR switches between PCM9211-master 44.1 and ESP-master 48.
+
+**Watch:** BCLK jitter vs THD+N; S/PDIF out (the DIT is clocked from XTI) at 48 kHz; the FIFO budget at 49-frame packets (4/2 ≈ 241 of 256 words). | Step 1: 48 kHz playback clean for a 10 min soak, restart 6/6; THD+N and noise floor at 48 kHz measured and compared with 44.1 kHz crystal mode; host tooling rate-configurable. Step 2: ADC capture at 48 kHz with documented quality and latency. **Done:**
+- Datasheet (TI SBAS495D): `6Dh=0x0E` puts SCKO/BCK/LRCK in Hi-Z, `42h=0x04` makes the ADC a slave from AUXIN1 (the ESP's clocks), `61h=0x10` clocks the DIT from AUXIN1 at 256 fs.
+- The ESP is the master: MCLK 12.288 MHz = 160 MHz/(13+1/48), BCLK 64 fs; steering within −23…+44 ppm against the host.
+- **The ADC is synchronous at 48k too**, so step 2 needs no ASRC.
+- UAC2 47/48/49-frame packets, FIFO 241/256 words; the `I` reply reports `rate=`; host tooling is rate-aware.
+- Results: 10-min 4-ch soak clean, restart 6/6; six logue units + EQ at 54%; logue units native (waves 439.97 Hz; pluck no longer 147 cents flat as at 44.1k).
+- Quality through the analog loop: **48k THD+N −63.5 dB / noise −91.9 dBFS vs 44.1k −63.6 / −91.0**, so no visible jitter sidebands.
+- **48 kHz is the default** (user decision); 44.1k stays as a build option, byte-identical to before.
+- **Open:** S/PDIF out unverified at 48k; a DAC-only measurement via the Scarlett (optional); runtime switching of both rates via one UAC2 clock (optional). |
 | **4b (overall)** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 

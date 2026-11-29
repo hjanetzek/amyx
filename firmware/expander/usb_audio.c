@@ -407,19 +407,24 @@ static uint32_t in_accum;         // micro-frames
 static int32_t in_avg_q8 = -1;    // smoothed in_ring fill, frames << 8; -1 = not running
 static uint32_t in_seen_gen;
 
+// Packet-size range under the +-1000 ppm steering: 44..45 at 44.1 kHz,
+// 47..49 at 48 kHz (nominal exactly 48, so the correction goes both ways).
+#define STEER_N_LO ((uint32_t)((uint64_t)AMYX_SAMPLE_RATE * (1000000 - STEER_MAX_PPM) / 1000000000))
+#define STEER_N_HI ((uint32_t)(((uint64_t)AMYX_SAMPLE_RATE * (1000000 + STEER_MAX_PPM) + 999999999) / 1000000000))
+
 static uint32_t steer_next_frames(void) {
-    in_accum += 44100000u + (uint32_t)((stats.in_corr_ppm * 441) / 10);
+    in_accum += (uint32_t)AMYX_SAMPLE_RATE * 1000u + (uint32_t)((stats.in_corr_ppm * (AMYX_SAMPLE_RATE / 100)) / 10);
     uint32_t n = in_accum / 1000000u;
     in_accum -= n * 1000000u;
-    // UAC2 at 44.1 kHz Full Speed: every packet is 44 or 45 frames (one slot
-    // around the nominal), never anything else -- the correction only moves the
-    // 45-frame ratio. With |ppm| <= 1000 the accumulator can't leave that range;
-    // this is a guard.
-    if (n < 44) {
-        n = 44;
+    // UAC2 at Full Speed: every packet is within one slot of the nominal rate
+    // (44/45 frames at 44.1 kHz), never anything else -- the correction only
+    // moves the ratio. With |ppm| <= 1000 the accumulator can't leave that
+    // range; this is a guard.
+    if (n < STEER_N_LO) {
+        n = STEER_N_LO;
         in_accum = 0;
-    } else if (n > 45) {
-        n = 45;
+    } else if (n > STEER_N_HI) {
+        n = STEER_N_HI;
         in_accum = 0;
     }
     return n;
@@ -617,9 +622,9 @@ bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uin
         uint32_t n = in_next_packet(buf);
         stats.in_packets++;
         stats.in_frames += n;
-        if (n == 44) {
+        if (n == AMYX_FRAMES_NOM) {
             stats.in_n44++;
-        } else if (n == 45) {
+        } else if (n == AMYX_FRAMES_NOM + 1) {
             stats.in_n45++;
         }
 
@@ -728,7 +733,7 @@ static void in_push_block(const uint32_t *frames) {
 // Test sine for AMYX_SRC_SINE (task context): 440 Hz, -12 dBFS, phase continuous.
 #define SINE_TAB_BITS  10
 #define SINE_TAB_N     (1u << SINE_TAB_BITS)
-#define SINE_PHASE_INC 42852282u      // round(440 * 2^32 / 44100)
+#define SINE_PHASE_INC ((uint32_t)(440.0 * 4294967296.0 / AMYX_SAMPLE_RATE + 0.5))   // 42852282 at 44.1 kHz
 static int16_t sine_tab[SINE_TAB_N + 1];
 static bool sine_tab_ready;
 static uint32_t sine_phase;
@@ -1068,7 +1073,7 @@ bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t func_id, uint8_t ep_i
         tu_fifo_clear(ff);
     }
 
-    static const uint32_t silence[44] = { 0 };
+    static const uint32_t silence[AMYX_FRAMES_NOM] = { 0 };
     uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();
     in_last_fn = -1;
     DWC2_GINTSTS = GINTSTS_IISOIXFR;

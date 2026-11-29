@@ -33,6 +33,8 @@ typedef struct {
     uint8_t notes[16];
     int nnotes;
     float vel, env, env_att, env_rel, bend;
+    float retune;            /* osc: context pitch offset (1/256 semitone) when the unit runs at
+                              * another rate than the host (forced_48k on a 44.1 kHz host) */
 } st_t;
 
 #define ST_SIZE ((sizeof(st_t) + 15u) & ~(size_t)15u)
@@ -82,12 +84,12 @@ static void rt_reset(const amyx_logue_unit_t *u)
         u->rt_reset_fx();
 }
 
-static void fill_desc(st_t *s, const amyx_logue_unit_t *u, uint32_t max_block)
+static void fill_desc(st_t *s, const amyx_logue_unit_t *u, uint32_t max_block, uint32_t unit_sr)
 {
     memset(&s->desc, 0, sizeof s->desc);
     s->desc.target = u->header->target;
     s->desc.api = UNIT_API_VERSION;
-    s->desc.samplerate = u->run_sr;
+    s->desc.samplerate = unit_sr;
     s->desc.frames_per_buffer = (uint16_t)max_block;
     s->desc.input_channels = (uint8_t)u->in_ch;
     s->desc.output_channels = (uint8_t)u->out_ch;
@@ -121,7 +123,18 @@ int amyx_logue_init(const amyx_logue_unit_t *u, void *mem, void *fast_mem, float
     s->arena_size = u->sdram_need + 64u;
     s->env_att = 1.0f - expf(-1.0f / (0.002f * sr));
     s->env_rel = 1.0f - expf(-1.0f / (0.05f * sr));
-    fill_desc(s, u, max_block);
+    /* the unit's rate: 48000 on a 48 kHz host (the logue platform's own rate), else the probed
+     * run_sr (44100, or 48000 for units that refuse 44100) */
+    uint32_t unit_sr = fabsf(sr - 48000.0f) < 1.0f ? 48000u : u->run_sr;
+    /* a constant for the one real case: libm's log2f may differ in the last bit between glibc
+     * and newlib, which would break host/board parity */
+    if (fabsf((float)unit_sr - sr) < 1.0f)
+        s->retune = 0.0f;
+    else if (unit_sr == 48000u && fabsf(sr - 44100.0f) < 1.0f)
+        s->retune = 375.7884f;   /* 12 * log2(48000 / 44100) * 256 */
+    else
+        s->retune = 12.0f * log2f((float)unit_sr / sr) * 256.0f;
+    fill_desc(s, u, max_block, unit_sr);
     if (u->state_start && u->snap && u->snap_done && u->state_end > u->state_start) {
         size_t len = (size_t)(u->state_end - u->state_start);
         if (!*u->snap_done) {
@@ -153,7 +166,7 @@ int amyx_logue_probe(const amyx_logue_unit_t *u, uint32_t sample_rate, uint32_t 
     amyx_logue_unit_t tmp = *u;
     tmp.run_sr = sample_rate;
     memset(&s, 0, sizeof s);
-    fill_desc(&s, &tmp, 32);
+    fill_desc(&s, &tmp, 32, sample_rate);
     g_probe = 1;
     g_probe_bytes = 0;
     g_probe_n = 0;
@@ -172,8 +185,7 @@ static void set_osc_pitch(st_t *s)
 {
     float note = s->nnotes ? (float)s->notes[s->nnotes - 1] : 60.0f;
     float p = (note + s->bend) * 256.0f;
-    if (s->u->forced_48k)
-        p += 375.7884f;   /* 12 * log2(48000 / 44100) * 256 */
+    p += s->retune;
     p = p < 0.0f ? 0.0f : p > 32767.0f ? 32767.0f : p;
     s->ctx.pitch = (uint16_t)lrintf(p);
 }

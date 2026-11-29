@@ -325,6 +325,19 @@ static void console_task(void *arg) {
             }
             cprintf("nvstest: %d writes of %u B, %d errors, mean %lld us, max %lld us (usb irq %s)\r\n", n,
                     (unsigned)sizeof(blob), err, n ? sum / n : 0, worst, AMYX_USB_IRAM ? "IRAM" : "flash");
+        } else if (!strcmp(c, "fifo")) {
+            // DWC2 FIFO RAM allocation (words of 4 bytes; 256 words on the S3)
+            volatile uint32_t *r = (volatile uint32_t *)0x60080000UL;
+            uint32_t rx = r[0x024 / 4] & 0xFFFF, np = r[0x028 / 4];
+            cprintf("GRXFSIZ %lu | EP0 TX start %lu depth %lu", (unsigned long)rx, (unsigned long)(np & 0xFFFF),
+                    (unsigned long)(np >> 16));
+            uint32_t used = rx + (np >> 16);
+            for (int n = 1; n <= 4; n++) {
+                uint32_t t = r[(0x104 + 4 * (n - 1)) / 4];
+                cprintf(" | EP%d TX start %lu depth %lu", n, (unsigned long)(t & 0xFFFF), (unsigned long)(t >> 16));
+                used += t >> 16;
+            }
+            cprintf(" | used %lu of 256 words\r\n", (unsigned long)used);
         } else if (!strncmp(c, "log ", 4)) {
             // log <level 0..5>: ESP log level for all tags (0 = none, 3 = info)
             esp_log_level_set("*", (esp_log_level_t)(c[4] - '0'));
@@ -334,7 +347,7 @@ static void console_task(void *arg) {
             usb_audio_ctrl(c[5] == ' ' ? c + 6 : "", out, sizeof(out));
             cprintf("%s\r\n", out);
         } else {
-            cprintf("commands: info | stats [reset] | audio [k=v;...] | log <0..5> | reboot | bootloader\r\n");
+            cprintf("commands: info | stats [reset] | audio [k=v;...] | fifo | log <0..5> | nvstest [n] | reboot | bootloader\r\n");
         }
         cmd_pending = false;
     }

@@ -10,6 +10,12 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(AMYX_BLOCK_FRAMES 32 CACHE STRING "I2S block size in frames")
+# 44100: PCM9211 is the I2S master (22.5792 MHz crystal); 48000: the ESP32-S3 is the
+# I2S master (PLL), PCM9211 main-port clocks Hi-Z (Phase 4e)
+# Default 48000 (user decision 2026-11-29): ESP32-S3 is I2S master (PLL), PCM9211 ADC as
+# slave from AUXIN1; measured quality equal to the 44.1 kHz crystal mode. 44100 = PCM9211
+# master from the 22.5792 MHz XTI oscillator (the original mode).
+set(AMYX_SAMPLE_RATE 48000 CACHE STRING "audio sample rate: 48000 (ESP I2S master) or 44100 (PCM9211 crystal master)")
 set(AMYX_DMA_BLOCKS 4 CACHE STRING "I2S DMA descriptors (blocks)")
 set(AMYX_USB_IRAM 1 CACHE STRING "USB ISR path in IRAM (ESP_INTR_FLAG_IRAM)")
 set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IRAM")

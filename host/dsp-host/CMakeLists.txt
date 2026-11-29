@@ -188,8 +188,10 @@ target_link_options(amyx-dsp-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOU
 target_link_libraries(amyx-dsp-test PRIVATE amyx_dsp_host)
 target_compile_options(amyx-dsp-test PRIVATE ${SAN})
 add_test(NAME dsp_plugins COMMAND amyx-dsp-test)
+add_test(NAME dsp_plugins_48k COMMAND amyx-dsp-test --rate 48000)   # Phase 4e: the 48 kHz firmware
 foreach(p ${AMYX_DSP_PLUGINS})
   add_test(NAME dsp_so_${p} COMMAND amyx-dsp-test --so $<TARGET_FILE:amyx_dsp_${p}>)
+  add_test(NAME dsp_so_${p}_48k COMMAND amyx-dsp-test --rate 48000 --so $<TARGET_FILE:amyx_dsp_${p}>)
 endforeach()
 # static lints
 find_package(Python3 COMPONENTS Interpreter)

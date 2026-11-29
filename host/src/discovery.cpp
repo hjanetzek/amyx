@@ -3,9 +3,9 @@
 
 #include "amyx_card.h"
 
+#include <algorithm>
 #include <alsa/asoundlib.h>
 
-#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -62,16 +62,28 @@ static std::string slurp(const std::string &path)
     return ss.str();
 }
 
-// "Channels: N" per direction in /proc/asound/cardN/stream0 (max over the alt settings)
-static void stream_channels(int card, unsigned *out, unsigned *in)
+// "Channels: N" per direction in /proc/asound/cardN/stream0 (max over the alt settings), and
+// the "Rates:" lists (union over the alts); rate = the single common rate, if there is one
+static void stream_channels(int card, unsigned *out, unsigned *in, std::vector<unsigned> *rates, unsigned *rate)
 {
     std::istringstream s(slurp("/proc/asound/card" + std::to_string(card) + "/stream0"));
     std::string line;
     int dir = -1;
     *out = *in = 0;
+    std::vector<unsigned> rd[2];
     while (std::getline(s, line)) {
         if (line.rfind("Playback:", 0) == 0) dir = 0;
         else if (line.rfind("Capture:", 0) == 0) dir = 1;
+        auto r = line.find("Rates:");
+        if (r != std::string::npos && dir >= 0) {
+            std::istringstream rs(line.substr(r + 6));
+            std::string tok;
+            while (std::getline(rs, tok, ',')) {
+                unsigned v = (unsigned)atoi(tok.c_str());
+                if (v && std::find(rd[dir].begin(), rd[dir].end(), v) == rd[dir].end())
+                    rd[dir].push_back(v);
+            }
+        }
         auto p = line.find("Channels:");
         if (p != std::string::npos && dir >= 0) {
             unsigned c = (unsigned)atoi(line.c_str() + p + 9);
@@ -79,6 +91,19 @@ static void stream_channels(int card, unsigned *out, unsigned *in)
             if (c > *t) *t = c;
         }
     }
+    rates->clear();
+    for (int k = 0; k < 2; k++)
+        for (unsigned v : rd[k])
+            if (std::find(rates->begin(), rates->end(), v) == rates->end())
+                rates->push_back(v);
+    std::sort(rates->begin(), rates->end());
+    std::vector<unsigned> common;
+    for (unsigned v : rd[0])
+        if (rd[1].empty() || std::find(rd[1].begin(), rd[1].end(), v) != rd[1].end())
+            common.push_back(v);
+    if (rd[0].empty())
+        common = rd[1];
+    *rate = common.size() == 1 ? common[0] : 0;
 }
 
 static Role role_for(const std::string &subname, int sub)
@@ -188,7 +213,7 @@ std::vector<Board> discover()
         std::string base = "/proc/asound/card" + std::to_string(c.index);
         b.pcm_playback = access((base + "/pcm0p").c_str(), F_OK) == 0;
         b.pcm_capture = access((base + "/pcm0c").c_str(), F_OK) == 0;
-        stream_channels(c.index, &b.max_out_channels, &b.max_in_channels);
+        stream_channels(c.index, &b.max_out_channels, &b.max_in_channels, &b.rates, &b.rate);
         rawmidi_ports(b);
         std::sort(b.midi.begin(), b.midi.end(),
                   [](const MidiPortInfo &x, const MidiPortInfo &y) { return (int)x.role < (int)y.role; });

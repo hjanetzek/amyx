@@ -36,11 +36,11 @@ static double gain_at(const amyx_dsp_plugin_t *p, const std::vector<std::pair<ui
     // sine on all inputs; RMS of DAC L over the last 0.5 s vs the input RMS
     static double ff;
     ff = f;
-    Run r = run(p, 32, 44100, [](size_t i, int) { return (float)(0.25 * sin(2 * M_PI * ff * (double)i / 44100.0)); }, prm, false);
+    Run r = run(p, 32, g_sr, [](size_t i, int) { return (float)(0.25 * sin(2 * M_PI * ff * (double)i / (double)g_sr)); }, prm, false);
     double s = 0;
-    for (size_t i = 22050; i < 44100; i++)
+    for (size_t i = g_sr / 2; i < g_sr; i++)
         s += (double)r.out[0][i] * r.out[0][i];
-    return 20 * log10(sqrt(s / 22050.0) / (0.25 / sqrt(2.0)));
+    return 20 * log10(sqrt(s / (double)(g_sr - g_sr / 2)) / (0.25 / sqrt(2.0)));
 }
 
 static int param_index(const amyx_dsp_plugin_t *p, const char *name)
@@ -57,7 +57,7 @@ static int param_index(const amyx_dsp_plugin_t *p, const char *name)
 static void test_exact_settle(const amyx_dsp_plugin_t *wb, int (*settled)(const void *), const char *nm)
 {
     for (float pos : {0.37f, 0.91f, 0.05f}) {
-        SlotHost h(44100.0f, 32);
+        SlotHost h((float)g_sr, 32);
         h.add(wb);
         for (uint32_t i = 0; i < wb->num_params; i++) {
             const amyx_dsp_param_t &q = wb->params[i];
@@ -68,7 +68,7 @@ static void test_exact_settle(const amyx_dsp_plugin_t *wb, int (*settled)(const 
         const float *ip[AMYX_DSP_NUM_IN];
         for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
             ip[i] = z.data();
-        for (int b = 0; b < 2 * 44100 / 32; b++)
+        for (int b = 0; b < (int)(2 * g_sr / 32); b++)
             h.process_block(ip, nullptr, 32);
         char d[64];
         snprintf(d, sizeof d, "params at %.0f%% of their range, 2 s", pos * 100.0);
@@ -106,17 +106,17 @@ static void test_plugin(const amyx_dsp_plugin_t *p, bool third_party)
     if (!strcmp(nm, "mi_reverb")) {
         int mix = param_index(p, "mix"), src = param_index(p, "src"), tim = param_index(p, "time");
         // mix 0 as an insert: output == input (the dry pre-fill)
-        Run r = run(p, 32, 44100, f_music, {{(uint32_t)mix, 0.0f}, {(uint32_t)src, 1.0f}}, false);
+        Run r = run(p, 32, g_sr, f_music, {{(uint32_t)mix, 0.0f}, {(uint32_t)src, 1.0f}}, false);
         double d = 0;
-        for (size_t i = 13230; i < 44100; i++)   // after the 10 ms smoothing has snapped
+        for (size_t i = g_sr * 3 / 10; i < g_sr; i++)   // after the 10 ms smoothing has snapped
             d = std::max(d, fabs((double)r.out[0][i] - f_music(i, AMYX_DSP_IN_USB_1)));
         check(d < 1e-6, nm, "mix=0 insert is transparent (after 0.3 s)", std::to_string(d));
         // decay: energy in 0.2-0.4 s vs 1.0-1.2 s with time 0.5 vs 0.9
         auto energy_ratio = [&](float t) {
-            Run x = run(p, 32, 2 * 44100, f_impulse, {{(uint32_t)mix, 1.0f}, {(uint32_t)tim, t}}, false);
+            Run x = run(p, 32, 2 * g_sr, f_impulse, {{(uint32_t)mix, 1.0f}, {(uint32_t)tim, t}}, false);
             double e1 = 0, e2 = 0;
             for (size_t i = 8820; i < 17640; i++) e1 += (double)x.out[0][i] * x.out[0][i];
-            for (size_t i = 44100; i < 52920; i++) e2 += (double)x.out[0][i] * x.out[0][i];
+            for (size_t i = g_sr; i < g_sr * 6 / 5; i++) e2 += (double)x.out[0][i] * x.out[0][i];
             return 10 * log10((e1 + 1e-30) / (e2 + 1e-30));
         };
         double d5 = energy_ratio(0.5f), d9 = energy_ratio(0.9f);
@@ -137,10 +137,10 @@ struct Inst {
 static bool inst_init(Inst &x, const amyx_dsp_plugin_t *p)
 {
     x.p = p;
-    amyx_dsp_mem_req_t r = p->mem_req(44100.0f, 32);
+    amyx_dsp_mem_req_t r = p->mem_req((float)g_sr, 32);
     x.mem.assign(r.mem / sizeof(float) + 16, 0.0f);
     x.fmem.assign(r.fast_mem / sizeof(float) + 16, 0.0f);
-    return p->init(x.mem.data(), x.fmem.data(), 44100.0f, 32) == 0;
+    return p->init(x.mem.data(), x.fmem.data(), (float)g_sr, 32) == 0;
 }
 static void inst_block(Inst &x, uint64_t frame, float seed, std::vector<float> &l, std::vector<float> &r)
 {
@@ -175,7 +175,7 @@ static void test_instances(const std::vector<const amyx_dsp_plugin_t *> &list)
                 b = q;
         if (!b)
             continue;
-        const int blocks = 44100 / 32;   // 1 s
+        const int blocks = g_sr / 32;   // 1 s
         auto drive = [&](Inst &x, int blk) {
             if (x.p->note_on && blk == 0)
                 x.p->note_on(x.mem.data(), 60, 1.0f);
@@ -224,7 +224,7 @@ static void test_reinit(const std::vector<const amyx_dsp_plugin_t *> &list)
         // state snapshot there; every load is a fresh copy instead)
         if (!a->license || strncmp(a->license, "see logue/", 10) || !strncmp(a->name, "logue_", 6))
             continue;
-        const int blocks = 44100 / 32;
+        const int blocks = g_sr / 32;
         auto runit = [&](std::vector<float> &l, std::vector<float> &r, int note) {
             Inst x;
             bool ok = inst_init(x, a);
@@ -247,10 +247,70 @@ static void test_reinit(const std::vector<const amyx_dsp_plugin_t *> &list)
     }
 }
 
+// compiled-in logue oscillators: note 69 must sound at the unit's own (48 kHz, native) pitch at
+// the harness rate too: at 44100 that is the forced_48k retune through the context pitch, at
+// 48000 nothing to do. Units that take their pitch from the note number instead of the context
+// (pluck: note_to_hz(note)) can't be retuned: a warning. Pitch: autocorrelation peak, parabolic.
+static double osc_pitch(const amyx_dsp_plugin_t *a, unsigned sr)
+{
+    unsigned keep = g_sr;
+    g_sr = sr;
+    Inst x;
+    std::vector<float> l, r;
+    double f = 0;
+    if (inst_init(x, a)) {
+        const int blocks = (int)sr / 32;
+        for (int k = 0; k < blocks; k++) {
+            if (k == 0)
+                x.p->note_on(x.mem.data(), 69, 0.8f);
+            inst_block(x, (uint64_t)k * 32, 0.0f, l, r);
+        }
+        size_t s0 = sr / 4, N = sr / 2;   // 0.25..0.75 s
+        double p0 = sr / 440.0;
+        int lo = (int)(p0 * 0.85), hi = (int)(p0 * 1.15) + 1;
+        std::vector<double> ac((size_t)hi + 2, 0.0);
+        for (int lag = lo - 1; lag <= hi + 1; lag++)
+            for (size_t i = s0; i < s0 + N; i++)
+                ac[(size_t)lag] += (double)l[i] * l[i + (size_t)lag];
+        int best = lo;
+        for (int lag = lo; lag <= hi; lag++)
+            if (ac[(size_t)lag] > ac[(size_t)best])
+                best = lag;
+        double y0 = ac[(size_t)best - 1], y1 = ac[(size_t)best], y2 = ac[(size_t)best + 1];
+        double d = (y0 - 2 * y1 + y2) != 0 ? 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2) : 0;
+        f = sr / (best + d);
+    }
+    g_sr = keep;
+    return f;
+}
+static void test_logue_pitch(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *a : list) {
+        if (!a->license || strncmp(a->license, "see logue/", 10) || a->category != AMYX_DSP_CAT_OSC)
+            continue;
+        double fn = osc_pitch(a, 48000), f = osc_pitch(a, g_sr);
+        double c = 1200 * log2(f / fn);
+        std::string d = std::to_string(f) + " Hz at " + std::to_string(g_sr) + " Hz, native (48 kHz) " +
+                        std::to_string(fn) + " Hz (" + std::to_string(1200 * log2(fn / 440.0)) + " cents vs 440): " +
+                        std::to_string(c) + " cents";
+        if (fabs(c) < 2.0)
+            check(true, a->name, "note 69 at the unit's native pitch (forced_48k retune)", d);
+        else
+            g_rep.warn++, printf("WARN %-14s note 69 not at the native pitch (pitch from the note number, not the "
+                                 "context: can't be retuned at this rate): %s\n", a->name, d.c_str());
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<const amyx_dsp_plugin_t *> list;
     bool third = false;
+    if (argc >= 3 && !strcmp(argv[1], "--rate")) {   // --rate HZ [other args]
+        g_sr = (unsigned)atoi(argv[2]);
+        argv += 2;
+        argc -= 2;
+        printf("sample rate %u Hz\n", g_sr);
+    }
     if (argc == 4 && (!strcmp(argv[3], "--warn-subnormals") || !strcmp(argv[3], "--third-party"))) {
         third = true;
         argc = 3;
@@ -273,6 +333,7 @@ int main(int argc, char **argv)
     }
     test_instances(list);
     test_reinit(list);
+    test_logue_pitch(list);
     for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
         test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);

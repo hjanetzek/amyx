@@ -3,6 +3,7 @@
 
 #include "amyx_card.h"
 
+#include <algorithm>
 #include <RtAudio.h>
 
 #include <atomic>
@@ -162,18 +163,24 @@ void Audio::open(const Board &board, const AudioOptions &opt, OutputFn out, Inpu
         so.flags |= RTAUDIO_SCHEDULE_REALTIME;
         so.priority = opt.rt_priority;
     }
+    // the rate: the board's native one (stream0 "Rates:"), or the requested one, which must match
+    unsigned rate = opt.rate ? opt.rate : board.rate ? board.rate : kSampleRate;
+    if (opt.rate && opt.api == AudioApi::Alsa && !board.rates.empty() &&
+        std::find(board.rates.begin(), board.rates.end(), opt.rate) == board.rates.end())
+        throw Error("board " + board.id + " runs at " + (board.rate ? std::to_string(board.rate) : std::string("?")) +
+                    " Hz, " + std::to_string(opt.rate) + " Hz requested (no resampling; refusing)");
     auto open_one = [&](RtAudio &a, unsigned id, bool play) {
         RtAudio::StreamParameters p;
         p.deviceId = id;
         p.nChannels = play ? opt.out_channels : 2;
         unsigned frames = opt.frames;
         RtAudio::StreamOptions o = so;
-        if (a.openStream(play ? &p : nullptr, play ? nullptr : &p, RTAUDIO_SINT16, kSampleRate, &frames,
+        if (a.openStream(play ? &p : nullptr, play ? nullptr : &p, RTAUDIO_SINT16, rate, &frames,
                          play ? &Impl::out_cb : &Impl::in_cb, &d, &o) != RTAUDIO_NO_ERROR)
             throw Error(std::string(play ? "playback" : "capture") + " open failed: " + a.getErrorText());
-        if (a.getStreamSampleRate() != kSampleRate)
-            throw Error("stream runs at " + std::to_string(a.getStreamSampleRate()) +
-                        " Hz, not 44100 (RtAudio would not resample; refusing)");
+        if (a.getStreamSampleRate() != rate)
+            throw Error("stream runs at " + std::to_string(a.getStreamSampleRate()) + " Hz, not " +
+                        std::to_string(rate) + " (RtAudio would not resample; refusing)");
         return frames;
     };
     try {
@@ -191,7 +198,7 @@ void Audio::open(const Board &board, const AudioOptions &opt, OutputFn out, Inpu
         d.info.periods = opt.periods;
         d.info.out_channels = opt.playback ? opt.out_channels : 0;
         d.info.in_channels = opt.capture ? 2 : 0;
-        d.info.host_latency_ms = 1000.0 * f * opt.periods / kSampleRate;
+        d.info.host_latency_ms = 1000.0 * f * opt.periods / rate;
     } catch (...) {
         close();
         throw;

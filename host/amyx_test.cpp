@@ -110,6 +110,10 @@ struct Args {
 };
 
 // Common: --board SEL, --midi auto|seq|rawmidi, --timeout MS
+// the board's sample rate (44100, or 48000 with the 48 kHz firmware): set when a board is
+// selected (Board::rate from stream0), refined from the opened stream (AudioInfo::rate)
+static unsigned g_rate = amyx::kSampleRate;
+
 struct Common {
     std::string board;
     amyx::MidiApi midi = amyx::MidiApi::Auto;
@@ -134,6 +138,8 @@ struct Common {
         if (!b)
             throw amyx::Error(board.empty() ? "no AMYboard found (USB caf0, ALSA card AMYboard*)"
                                             : "no AMYboard matching '" + board + "'");
+        if (b->rate)
+            g_rate = b->rate;
         return *b;
     }
 };
@@ -219,8 +225,9 @@ static int cmd_list(Args &a)
         printf("card %d  id %s  serial %s  usb %04x:%04x bcd %04x at %s  \"%s\" / \"%s\"%s\n", b.card, b.id.c_str(),
                b.serial.c_str(), b.vid, b.pid, b.bcd, b.usb_path.c_str(), b.usb_manufacturer.c_str(),
                b.usb_product.c_str(), b.expander ? "  [expander]" : "  [default firmware]");
-        printf("  pcm  %s  playback %s (max %u ch)  capture %s (max %u ch)\n", b.pcm_name().c_str(),
-               b.pcm_playback ? "yes" : "no", b.max_out_channels, b.pcm_capture ? "yes" : "no", b.max_in_channels);
+        printf("  pcm  %s  playback %s (max %u ch)  capture %s (max %u ch)  rate %s\n", b.pcm_name().c_str(),
+               b.pcm_playback ? "yes" : "no", b.max_out_channels, b.pcm_capture ? "yes" : "no", b.max_in_channels,
+               b.rate ? (std::to_string(b.rate) + " Hz").c_str() : "?");
         for (auto &p : b.midi) {
             char seq[32] = "no sequencer";
             if (p.seq_client >= 0)
@@ -236,8 +243,9 @@ static int cmd_list(Args &a)
                 ctl.timeout = 500ms;
                 amyx::BoardInfo i = ctl.info();
                 amyx::AudioSettings s = ctl.audio();
-                printf("  firmware %s (%s), %s, partition %s, AMY block %d x %d DMA, %d cables\n", i.firmware.c_str(),
-                       i.date.c_str(), i.mode.c_str(), i.partition.c_str(), i.block, i.dma_blocks, i.cables);
+                printf("  firmware %s (%s), %s, partition %s, AMY block %d x %d DMA, %d cables%s\n", i.firmware.c_str(),
+                       i.date.c_str(), i.mode.c_str(), i.partition.c_str(), i.block, i.dma_blocks, i.cables,
+                       i.rate ? (", " + std::to_string(i.rate) + " Hz").c_str() : "");
                 printf("  audio mix=%s ch34=%s source=%s prefill=%u in_target=%u alt %u/%u   (control via %s)\n",
                        s.mix.c_str(), s.ch34.c_str(), s.source.c_str(), s.prefill, s.in_target, s.alt_out, s.alt_in,
                        synth.description().c_str());
@@ -932,12 +940,12 @@ struct Analyzer {
 
     Analyzer()
     {
-        coef[0] = coef[1] = 2.0 * cos(2 * M_PI * 440.0 / amyx::kSampleRate);
+        coef[0] = coef[1] = 2.0 * cos(2 * M_PI * 440.0 / g_rate);
     }
     void set_goertzel(int i, double f)
     {
         gf[i] = f;
-        gk[i] = 2.0 * cos(2 * M_PI * f / amyx::kSampleRate);
+        gk[i] = 2.0 * cos(2 * M_PI * f / g_rate);
     }
     void feed(const int16_t *x, int frames)
     {
@@ -991,7 +999,7 @@ struct Analyzer {
     {
         if (crossings[ch] < 3 || last_cross[ch] <= first_cross[ch])
             return 0;
-        return (crossings[ch] - 1) * (double)amyx::kSampleRate / (last_cross[ch] - first_cross[ch]);
+        return (crossings[ch] - 1) * (double)g_rate / (last_cross[ch] - first_cross[ch]);
     }
     double rms(int ch) const { return wframes ? sqrt(sumsq[ch] / (double)wframes) : 0; }
     // amplitude (peak, LSB) of frequency g on channel ch over the window
@@ -1012,7 +1020,7 @@ struct Analyzer {
                 valid = false;
             detect[ch] = valid;
             if (valid) {
-                coef[ch] = 2.0 * cos(2 * M_PI * f / amyx::kSampleRate);
+                coef[ch] = 2.0 * cos(2 * M_PI * f / g_rate);
                 thresh[ch] = fmax(8.0, g_disc_frac * peak[ch]);
                 hyst[ch] = fmax(16.0, peak[ch] / 8.0);
             }
@@ -1036,10 +1044,10 @@ static int cmd_selftest()
     c.set_goertzel(0, 440);
     c.set_goertzel(1, 1000);
     int16_t blk[256 * 2];
-    double ph = 0, inc = 2 * M_PI * 440.0 / amyx::kSampleRate;
+    double ph = 0, inc = 2 * M_PI * 440.0 / g_rate;
     int fails = 0;
     long n = 0;
-    const long R = amyx::kSampleRate;
+    const long R = g_rate;
     for (int w = 0; w < 3; w++) {
         while (n < (long)(w + 1) * R) {
             int k = 0;
@@ -1106,8 +1114,8 @@ static bool write_wav(const char *path, const int16_t *x, uint64_t frames)
     put_le(f, 16, 4);
     put_le(f, 1, 2);
     put_le(f, 2, 2);
-    put_le(f, amyx::kSampleRate, 4);
-    put_le(f, amyx::kSampleRate * 4, 4);
+    put_le(f, g_rate, 4);
+    put_le(f, g_rate * 4, 4);
     put_le(f, 4, 2);
     put_le(f, 16, 2);
     fwrite("data", 1, 4, f);
@@ -1158,7 +1166,7 @@ struct ToneGen {
     double phase = 0, inc = 0, amp = 0;
     void set(double f, double level_db, bool on)
     {
-        inc = 2 * M_PI * f / amyx::kSampleRate;
+        inc = 2 * M_PI * f / g_rate;
         amp = on ? 32767.0 * pow(10.0, level_db / 20.0) : 0;
     }
     int16_t next()
@@ -1276,7 +1284,7 @@ static int cmd_meter(Args &a)
             m.cap.set_goertzel(1, f34);
     }
     if (!dump_path.empty())
-        m.dump.assign((size_t)(seconds + 2) * amyx::kSampleRate * 2, 0);
+        m.dump.assign((size_t)(seconds + 2) * g_rate * 2, 0);
 
     // control client (board-side stats); optional
     amyx::MidiPort synth;
@@ -1312,7 +1320,7 @@ static int cmd_meter(Args &a)
             amyx_rt_config rc{};
             rc.api = backend == "rtaudio-jack" ? AMYX_RT_JACK : AMYX_RT_ALSA;
             rc.card = &card;
-            rc.rate = amyx::kSampleRate;
+            rc.rate = g_rate;
             rc.frames = frames;
             rc.nbuffers = periods;
             rc.rt_prio = rt;
@@ -1347,6 +1355,7 @@ static int cmd_meter(Args &a)
             audio.open(board, opt, out_fn, in_fn);
             audio.start();
             amyx::AudioInfo ai = audio.info();
+            g_rate = ai.rate;
             printf("backend rtaudio-%s (split streams): \"%s\" S16 %u Hz, out %u ch, in %u ch, %u frames x %u periods "
                    "(%.1f ms host buffer), RT out %s / in %s\n",
                    ai.api.c_str(), ai.device.c_str(), ai.rate, ai.out_channels, ai.in_channels, ai.frames, ai.periods,
@@ -1363,6 +1372,7 @@ static int cmd_meter(Args &a)
         amyx_audio_config cfg{};
         cfg.card_sel = board.id.c_str();
         cfg.sample_frames = (int)frames;
+        cfg.rate = (int)g_rate;
         cfg.route = AMYX_ROUTE_AUTO;
         cfg.playback = !no_playback;
         cfg.capture = !no_capture;
@@ -1453,7 +1463,7 @@ static int cmd_meter(Args &a)
                     printf(" t12 %5.1f%s", dbfs(w.tone(0, ch)),
                            out_ch == 4 ? (" t34 " + std::to_string((int)lrint(dbfs(w.tone(1, ch))))).c_str() : "");
             }
-            double el = w.t0 ? now_s() - w.t0 : 0, exp = el * amyx::kSampleRate,
+            double el = w.t0 ? now_s() - w.t0 : 0, exp = el * g_rate,
                    d = (double)w.total_frames - exp;
             printf(" | cap %+.0f ppm gap %.1f ms", exp > 0 ? d / exp * 1e6 : 0.0, gap * 1e3);
         }
@@ -1535,7 +1545,7 @@ static int cmd_meter(Args &a)
         else
             fprintf(stderr, "meter: cannot write %s\n", dump_path.c_str());
     }
-    double exp_frames = cap_el * amyx::kSampleRate;
+    double exp_frames = cap_el * g_rate;
     double ppm = exp_frames > 0 ? ((double)fin.total_frames - exp_frames) / exp_frames * 1e6 : 0;
     unsigned long bu = 0, bo = 0;
     if (have_end) {
@@ -1591,7 +1601,7 @@ static int cmd_loopback(Args &a)
     printf("board: mix=usb_only ch34=off source=%s (was mix=%s ch34=%s source=%s)\n", digital ? "loopback" : "adc",
            saved.mix.c_str(), saved.ch34.c_str(), saved.source.c_str());
 
-    const double R = amyx::kSampleRate;
+    const double R = g_rate;
     const int16_t amp = (int16_t)lrint(32767 * pow(10.0, level / 20.0));
     const int thr = (int)lrint(32768 * pow(10.0, thr_db / 20.0));
     std::mutex mtx;

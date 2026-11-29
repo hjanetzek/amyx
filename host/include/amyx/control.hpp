@@ -39,6 +39,7 @@ KeyValues parse_kv(const std::string &text, const char *seps = ";");
 struct BoardInfo {
     std::string firmware, date, mode, partition;
     int block = 0, dma_blocks = 0, cables = 0;
+    unsigned rate = 0;            // "rate=" (sample rate), 0 if the firmware doesn't report it
     KeyValues raw;
 };
 

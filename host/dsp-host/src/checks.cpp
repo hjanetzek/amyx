@@ -15,6 +15,8 @@
 
 namespace amyx_dsp {
 
+unsigned g_sr = 44100;
+
 void CheckReport::ok(const char *p, const std::string &w, const std::string &d)
 {
     pass++;
@@ -65,14 +67,14 @@ float sig_noise(size_t i, int b)
 }
 float sig_music(size_t i, int b)
 {
-    double t = (double)i / 44100.0;
+    double t = (double)i / (double)g_sr;
     return (float)(0.3 * sin(2 * M_PI * (220.0 + 110.0 * b) * t) + 0.1 * sig_noise(i, b) * (fmod(t, 0.25) < 0.02 ? 1 : 0));
 }
 
 Run run_plugin(const amyx_dsp_plugin_t *p, uint32_t n, size_t frames, float (*fn)(size_t, int),
                const std::vector<std::pair<uint32_t, float>> &params, bool note)
 {
-    SlotHost h(44100.0f, n);
+    SlotHost h((float)g_sr, n);
     int s = h.add(p);
     for (auto &kv : params)
         h.set_param_now(s, kv.first, kv.second);
@@ -151,7 +153,7 @@ struct Driver {
     const float *ip[AMYX_DSP_NUM_IN];
     float *op[AMYX_DSP_NUM_OUT];
     size_t pos = 0;
-    explicit Driver(const amyx_dsp_plugin_t *p) : h(44100.0f, 32), in(32)
+    explicit Driver(const amyx_dsp_plugin_t *p) : h((float)g_sr, 32), in(32)
     {
         h.check_outputs = false;
         h.add(p);
@@ -174,7 +176,7 @@ struct Driver {
     }
     void run(double sec)
     {
-        for (size_t b = 0; b < (size_t)(sec * 44100.0 / 32.0); b++)
+        for (size_t b = 0; b < (size_t)(sec * (double)g_sr / 32.0); b++)
             block();
     }
     double median(int blocks)
@@ -219,7 +221,7 @@ static std::string cnt_detail(const unsigned long long *before, double blocks)
 void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
 {
     const char *nm = p->name;
-    const double budget_ns = 32.0 / 44100.0 * 1e9;
+    const double budget_ns = 32.0 / (double)g_sr * 1e9;
     // ---- descriptor
     r.check(p->api_version == AMYX_DSP_API_VERSION, nm, "descriptor: api_version");
     bool params_ok = true;
@@ -229,7 +231,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
     }
     r.check(params_ok, nm, "descriptor: parameter table (min <= def <= max)");
     if (p->param_str) {
-        SlotHost h(44100.0f, 32);
+        SlotHost h((float)g_sr, 32);
         int s = h.add(p);
         bool ok = true;
         for (uint32_t i = 0; i < p->num_params; i++) {
@@ -241,11 +243,11 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         r.check(ok, nm, "descriptor: param_str terminates within len");
     }
     // ---- stability
-    Run ir = run_plugin(p, 32, 3 * 44100, sig_impulse);
+    Run ir = run_plugin(p, 32, 3 * g_sr, sig_impulse);
     r.check(ir.nonfinite == 0 && ir.subnormals == 0, nm, "impulse response finite, no subnormals",
             fmt("peak %.3f, subnormals %llu", ir.peak, (unsigned long long)ir.subnormals));
     double tail = 0;
-    for (size_t i = 3 * 44100 - 4410; i < 3 * 44100; i++)
+    for (size_t i = 3 * g_sr - g_sr / 10; i < 3 * g_sr; i++)
         tail = std::max(tail, (double)fabsf(ir.out[0][i]));
     if (p->category != AMYX_DSP_CAT_OSC && p->category != AMYX_DSP_CAT_SYNTH)
         r.check(tail < 0.05, nm, "impulse response decays (last 0.1 s of 3 s)", fmt("max %.4f", tail));
@@ -259,18 +261,20 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             float v = mode == 0 ? q.min : mode == 1 ? q.max : q.min + (q.max - q.min) * std::uniform_real_distribution<float>(0, 1)(rng);
             prm.emplace_back(i, v);
         }
-        Run x = run_plugin(p, 32, 2 * 44100, sig_noise, prm);
-        r.check(x.nonfinite == 0 && x.peak < 100.0, nm, mn[mode], fmt("peak %.2f", x.peak));
+        Run x = run_plugin(p, 32, 2 * g_sr, sig_noise, prm);
+        // bounded, not unity: all-max gain bands stack (biquad_eq all at max: 90 at 44.1k, 105 at
+        // 48k on this noise); a blow-up is orders of magnitude beyond (or non-finite)
+        r.check(x.nonfinite == 0 && x.peak < 1000.0, nm, mn[mode], fmt("peak %.2f", x.peak));
     }
     // ---- block-size independence
     {
-        Run ref = run_plugin(p, 32, 44100, sig_music);
+        Run ref = run_plugin(p, 32, g_sr, sig_music);
         double worst = 0;
         uint32_t worst_n = 0;
         for (uint32_t n = 1; n <= 64; n++) {
             if (n == 32 || (o.quick && n % 7 != 1))
                 continue;
-            Run x = run_plugin(p, n, 44100, sig_music);
+            Run x = run_plugin(p, n, g_sr, sig_music);
             for (int b = 0; b < AMYX_DSP_NUM_OUT; b++)
                 for (size_t i = 0; i < ref.out[(size_t)b].size(); i++) {
                     double d = fabs((double)x.out[(size_t)b][i] - ref.out[(size_t)b][i]);
@@ -288,7 +292,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
     }
     // ---- denormal tail
     {
-        SlotHost h(44100.0f, 32);
+        SlotHost h((float)g_sr, 32);
         h.add(p);
         std::vector<float> imp(32, 0.0f), z(32, 0.0f), ob[AMYX_DSP_NUM_OUT];
         imp[0] = 1.0f;
@@ -303,7 +307,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         h.process_block(ip, op, 32);
         for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
             ip[i] = z.data();
-        for (size_t b = 0; b < (size_t)((o.quick ? 10 : 30) * 44100 / 32); b++)
+        for (size_t b = 0; b < (size_t)((o.quick ? 10 : 30) * g_sr / 32); b++)
             h.process_block(ip, op, 32);
         uint64_t sn = h.slot(0).subnormals;
         if (sn && o.third_party && !h.slot(0).nonfinite)
@@ -326,7 +330,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             double t = 0;
             const double win = 0.1;
             while (t < o.settle_s + 2.0) {
-                pr.emplace_back(t, a.median((int)(win * 44100 / 32)));
+                pr.emplace_back(t, a.median((int)(win * g_sr / 32)));
                 t += win;
             }
             double va = a.median(2000);
@@ -373,7 +377,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         unsigned long long snap[AMYX_CNT_N];
         memcpy(snap, amyx_cnt, sizeof snap);
         a.change_params(0.63f);
-        const int after_blocks = (int)(0.1 * 44100 / 32);
+        const int after_blocks = (int)(0.1 * g_sr / 32);
         for (int b = 0; b < after_blocks; b++)
             a.block();
         std::string after = cnt_detail(snap, after_blocks);
@@ -404,7 +408,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         // sweep every parameter min -> max over 0.5 s, one at a time
         for (uint32_t i = 0; i < pp->num_params; i++) {
             const amyx_dsp_param_t &q = pp->params[i];
-            int nb = (int)(0.5 * 44100 / 32);
+            int nb = (int)(0.5 * g_sr / 32);
             for (int b = 0; b < nb; b++) {
                 float v = q.min + (q.max - q.min) * (float)b / (float)(nb - 1);
                 a.h.set_param_now(0, i, (q.flags & AMYX_DSP_PARAM_STEPPED) ? floorf(v + 0.5f) : v);
@@ -416,7 +420,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         for (uint32_t k = 0; k < pp->num_presets * 3; k++) {
             if (pp->load_preset)
                 pp->load_preset(a.h.slot(0).mem, k % pp->num_presets);
-            for (int b = 0; b < (int)(0.1 * 44100 / 32); b++)
+            for (int b = 0; b < (int)(0.1 * g_sr / 32); b++)
                 t.push_back(a.block());
         }
         // note bursts: 16 notes on in one block, off in the next

@@ -17,15 +17,23 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+// 44100: the PCM9211 is the I2S master from its 22.5792 MHz crystal (default).
+// 48000: native firmware only, the ESP32-S3 is the I2S master (Phase 4e).
+#ifndef AMYX_SAMPLE_RATE
 #define AMYX_SAMPLE_RATE        44100
+#endif
 #define AMYX_N_CHANNELS         2
 #define AMYX_BYTES_PER_SAMPLE   2
 #define AMYX_BYTES_PER_FRAME    (AMYX_N_CHANNELS * AMYX_BYTES_PER_SAMPLE)
-// TUD_AUDIO_EP_SIZE(44100, 2, 2): one frame more than ceil(44.1) per 1 ms USB frame.
-#define AMYX_EP_SIZE            184
+// Frames per 1 ms packet: nominal AMYX_FRAMES_NOM (44 / 48); the max is
+// TUD_AUDIO_EP_SIZE's one frame more than ceil(rate / 1000): 46 / 49.
+#define AMYX_FRAMES_NOM         (AMYX_SAMPLE_RATE / 1000)
+#define AMYX_FRAMES_MAX         ((AMYX_SAMPLE_RATE + 999) / 1000 + 1)
+// TUD_AUDIO_EP_SIZE(rate, 2, 2): 184 at 44.1 kHz, 196 at 48 kHz.
+#define AMYX_EP_SIZE            (AMYX_FRAMES_MAX * 4)
 // OUT alt 2: 4 channels (OUT 1/2 = dry to the DAC, OUT 3/4 = FX send / extra).
 #define AMYX_OUT_MAX_CHANNELS   4
-#define AMYX_EP_OUT4_SIZE       368     // TUD_AUDIO_EP_SIZE(44100, 2, 4)
+#define AMYX_EP_OUT4_SIZE       (AMYX_FRAMES_MAX * 8)   // TUD_AUDIO_EP_SIZE(rate, 2, 4): 368 / 392
 
 // Interface numbers in the expander configuration descriptor.
 #define AMYX_ITF_CDC            0   // + 1 = CDC data
@@ -103,7 +111,7 @@ typedef struct {
     int32_t in_corr_ppm;        // current IN packet-rate correction, ppm (+ = more frames)
     int32_t in_corr_min;        // min / max while running since reset
     int32_t in_corr_max;
-    uint32_t in_n44, in_n45;    // packets of 44 / 45 frames (other sizes counted in neither)
+    uint32_t in_n44, in_n45;    // packets of AMYX_FRAMES_NOM / +1 frames (44/45 at 44.1 kHz, 48/49 at 48 kHz)
     // I2S side
     uint32_t i2s_blocks_out;    // blocks written to the DAC by AMY's fill task
     uint32_t i2s_blocks_in;     // blocks read from the ADC

@@ -57,6 +57,7 @@ struct Opts {
     bool s16 = false, f32 = true, self_test = false, denormal = false, verbose = false;
     unsigned frames = 128, periods = 2, out_channels = 0;
     int rt = 70, midi_ch = 0;
+    unsigned rate = 0;   // --rate (0 = 44100, or the board's rate for compare/compare-osc/realtime)
     std::vector<std::string> pos;
 };
 
@@ -76,6 +77,7 @@ static void usage()
         "options:\n"
         "  -p NAME[:PRESET][@LABEL] | -p path/to/plugin.so     add a slot (in series)\n"
         "  -n N                block size (default 32)\n"
+        "  --rate HZ           sample rate (default 44100; compare/compare-osc/realtime: the board's)\n"
         "  --set SLOT.PARAM=V  (at t=0)   --at T SLOT.PARAM=V   --script FILE   --midi-file FILE.mid\n"
         "  --map ccN[:chC]=SLOT.PARAM[:LO:HI]   (also bend=..., pressure=...)\n"
         "  --in-map BUS,BUS..  WAV channels -> input busses (adc_l adc_r usb1..usb4)\n"
@@ -126,6 +128,7 @@ static Opts parse(int argc, char **argv)
         else if (a == "--self-test") o.self_test = true;
         else if (a == "--denormal") o.denormal = true;
         else if (a == "--warm") o.warm = atof(val().c_str());
+        else if (a == "--rate") o.rate = (unsigned)atoi(val().c_str());
         else if (a == "-v" || a == "--verbose") o.verbose = true;
         else if (a.size() > 1 && a[0] == '-') throw std::runtime_error("unknown option " + a);
         else o.pos.push_back(a);
@@ -274,7 +277,7 @@ static int cmd_list(const Opts &o)
             all.push_back(p);
     }
     for (auto *p : all) {
-        amyx_dsp_mem_req_t r = p->mem_req(44100.0f, 32);
+        amyx_dsp_mem_req_t r = p->mem_req((float)g_sr, 32);
         printf("%-14s v%u.%u.%u  %-8s %-6s mem %zu + fast %zu B  %s\n", p->name, p->version >> 16,
                (p->version >> 8) & 255, p->version & 255, category_name(p->category), p->license, r.mem, r.fast_mem,
                p->description);
@@ -307,9 +310,9 @@ static int cmd_offline(const Opts &o)
         return 1;
     }
     Wav in = wav_read(o.in);
-    if (in.rate != 44100)
-        fprintf(stderr, "warning: %s is %u Hz; processing at 44100 Hz without resampling\n", o.in.c_str(), in.rate);
-    SlotHost h(44100.0f, o.n);
+    if (in.rate != g_sr)
+        fprintf(stderr, "warning: %s is %u Hz; processing at %u Hz without resampling\n", o.in.c_str(), in.rate, g_sr);
+    SlotHost h((float)g_sr, o.n);
     add_plugins(h, o);
     Schedule sc;
     build_schedule(sc, h, o);
@@ -322,10 +325,10 @@ static int cmd_offline(const Opts &o)
     std::vector<int> omap;
     for (auto &b : split(o.out_map.empty() ? "dac_l,dac_r" : o.out_map, ','))
         omap.push_back(bus_out_from(b));
-    size_t frames = in.frames() + (size_t)(o.tail * 44100.0);
+    size_t frames = in.frames() + (size_t)(o.tail * (double)g_sr);
     double ev_end = sc.end_time();
-    if ((double)frames / 44100.0 < ev_end)
-        frames = (size_t)(ev_end * 44100.0) + 1;
+    if ((double)frames / (double)g_sr < ev_end)
+        frames = (size_t)(ev_end * (double)g_sr) + 1;
     std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(frames, 0.0f));
     for (size_t c = 0; c < in.ch.size() && c < imap.size(); c++)
         if (imap[c] >= 0)
@@ -346,7 +349,7 @@ static int cmd_offline(const Opts &o)
     }
     double dt = (now_ns() - t0) / 1e9;
     Wav out;
-    out.rate = 44100;
+    out.rate = g_sr;
     for (int b : omap) {
         out.ch.push_back(b >= 0 ? ob[(size_t)b] : std::vector<float>(frames, 0.0f));
         if (o.s16)
@@ -355,7 +358,7 @@ static int cmd_offline(const Opts &o)
     }
     wav_write(o.out, out, o.f32);
     printf("%s: %zu frames (%.2f s) in %.3f s (%.0fx real time), %zu slots, n=%u, %zu events -> %s\n", o.in.c_str(),
-           frames, (double)frames / 44100.0, dt, (double)frames / 44100.0 / dt, h.size(), o.n, sc.size(),
+           frames, (double)frames / (double)g_sr, dt, (double)frames / (double)g_sr / dt, h.size(), o.n, sc.size(),
            o.out.c_str());
     print_checks(h);
     for (size_t i = 0; i < h.size(); i++)
@@ -403,7 +406,7 @@ static int cmd_realtime(const Opts &o)
         usage();
         return 1;
     }
-    SlotHost h(44100.0f, o.n);
+    SlotHost h((float)g_sr, o.n);
     add_plugins(h, o);
     Schedule sc;
     build_schedule(sc, h, o);
@@ -564,21 +567,21 @@ static int cmd_realtime(const Opts &o)
         op.nChannels = out_ch;
         unsigned f = o.frames;
         if (rin->getDeviceInfo(id_in).inputChannels >= 2 &&
-            rin->openStream(nullptr, &ip, RTAUDIO_SINT16, 44100, &f, [](void *, void *in, unsigned n, double, RtAudioStreamStatus, void *u) {
+            rin->openStream(nullptr, &ip, RTAUDIO_SINT16, g_sr, &f, [](void *, void *in, unsigned n, double, RtAudioStreamStatus, void *u) {
                 Ctx *c = static_cast<Ctx *>(u);
                 (*c->c)(static_cast<const int16_t *>(in), n, 2);
                 return 0;
             }, &ctx, &so) != RTAUDIO_NO_ERROR)
             throw std::runtime_error("capture: " + rin->getErrorText());
         f = o.frames;
-        if (rout->openStream(&op, nullptr, RTAUDIO_SINT16, 44100, &f, [](void *out, void *, unsigned n, double, RtAudioStreamStatus, void *u) {
+        if (rout->openStream(&op, nullptr, RTAUDIO_SINT16, g_sr, &f, [](void *out, void *, unsigned n, double, RtAudioStreamStatus, void *u) {
                 Ctx *c = static_cast<Ctx *>(u);
                 (*c->r)(static_cast<int16_t *>(out), n, c->och);
                 return 0;
             }, &ctx, &so) != RTAUDIO_NO_ERROR)
             throw std::runtime_error("playback: " + rout->getErrorText());
-        if (rout->getStreamSampleRate() != 44100)
-            throw std::runtime_error("device runs at " + std::to_string(rout->getStreamSampleRate()) + " Hz, need 44100");
+        if (rout->getStreamSampleRate() != g_sr)
+            throw std::runtime_error("device runs at " + std::to_string(rout->getStreamSampleRate()) + " Hz, need " + std::to_string(g_sr));
         if (rin->isStreamOpen())
             rin->startStream();
         rout->startStream();
@@ -588,7 +591,7 @@ static int cmd_realtime(const Opts &o)
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     double t0 = now_ns();
-    double budget = (double)o.n / 44100.0 * 1e9;
+    double budget = (double)o.n / (double)g_sr * 1e9;
     while (!g_stop && (o.seconds <= 0 || (now_ns() - t0) / 1e9 < o.seconds)) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         std::lock_guard<std::mutex> l(stat_mtx);
@@ -645,8 +648,8 @@ static BenchResult time_blocks(std::function<void()> fn, size_t blocks)
 
 static int cmd_bench(const Opts &o)
 {
-    const double budget = (double)o.n / 44100.0 * 1e9;
-    const size_t blocks = (size_t)((o.seconds > 0 ? o.seconds : 5.0) * 44100.0 / o.n);
+    const double budget = (double)o.n / (double)g_sr * 1e9;
+    const size_t blocks = (size_t)((o.seconds > 0 ? o.seconds : 5.0) * (double)g_sr / o.n);
     printf("host bench: n=%u, budget %.1f us/block (%.3f ms), %zu blocks per test\n", o.n, budget / 1e3, budget / 1e6, blocks);
     // reference kernels
     std::vector<float> kb(AMYX_KERNEL_MAX_N, 0.0f);
@@ -696,7 +699,7 @@ static int cmd_bench(const Opts &o)
         Opts one = o;
         one.plugins = {nm};
         one.maps.clear();
-        SlotHost h(44100.0f, o.n);
+        SlotHost h((float)g_sr, o.n);
         h.check_outputs = false;
         add_plugins(h, one);
         for (auto &s : o.sets) {
@@ -715,7 +718,7 @@ static int cmd_bench(const Opts &o)
         for (auto &f : o.scripts)
             sc.add_script_file(f);
         sc.resolve(h);
-        for (size_t b = 0; b < (size_t)(o.warm * 44100.0 / o.n); b++) {
+        for (size_t b = 0; b < (size_t)(o.warm * (double)g_sr / o.n); b++) {
             sc.run_until(h, h.frame());
             for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
                 for (uint32_t k = 0; k < o.n; k++)
@@ -738,15 +741,15 @@ static int cmd_bench(const Opts &o)
                mean, r.p99, r.max, 100.0 * mean / budget);
         if (!ratios.empty()) {
             double med = ratios[ratios.size() / 2];
-            printf("\n  %-14s ESP ESTIMATE: %.0f%% of 174150 cycles/block at n=32-equivalent (range %.0f..%.0f%%, "
+            printf("\n  %-14s ESP ESTIMATE: %.0f%% of %.0f cycles/block at n=%u, %u Hz (range %.0f..%.0f%%, "
                    "ratio %.1fx; estimate only: caches/PSRAM/IRAM differ)",
-                   "", 100.0 * mean * med / budget, 100.0 * mean * ratios.front() / budget,
+                   "", 100.0 * mean * med / budget, 240e6 * o.n / g_sr, o.n, g_sr, 100.0 * mean * ratios.front() / budget,
                    100.0 * mean * ratios.back() / budget, med);
         }
         printf("\n");
         if (o.denormal) {
             // impulse, then silence: a feedback path drifting into subnormals slows down on x86
-            SlotHost d(44100.0f, o.n);
+            SlotHost d((float)g_sr, o.n);
             add_plugins(d, one);
             d.post_midi(on, 3);
             std::vector<float> z(o.n, 0.0f), imp(o.n, 0.0f);
@@ -759,7 +762,7 @@ static int cmd_bench(const Opts &o)
                 zi[i] = z.data();
             const uint8_t off[3] = {0x80, 60, 0};
             d.post_midi(off, 3);
-            size_t silent = (size_t)(60.0 * 44100.0 / o.n);   // 60 s of silence
+            size_t silent = (size_t)(60.0 * (double)g_sr / o.n);   // 60 s of silence
             double first = 0, last = 0;
             size_t chunk = silent / 10;
             for (size_t b = 0; b < silent; b++) {
@@ -785,15 +788,15 @@ static int cmd_bench(const Opts &o)
 
 static void test_signal(std::vector<float> &x, double seconds)
 {
-    size_t n = (size_t)(seconds * 44100.0);
+    size_t n = (size_t)(seconds * (double)g_sr);
     x.assign(n, 0.0f);
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
     double ph = 0;
     for (size_t i = 0; i < n; i++) {
-        double t = (double)i / 44100.0;
+        double t = (double)i / (double)g_sr;
         double f = 40.0 * pow(400.0, t / seconds);   // 40 Hz .. 16 kHz log sweep
-        ph += 2 * M_PI * f / 44100.0;
+        ph += 2 * M_PI * f / (double)g_sr;
         float v = 0.25f * (float)sin(ph);
         if (fmod(t, 1.0) < 0.05)                      // noise bursts: transients for alignment
             v += 0.2f * u(rng);
@@ -812,7 +815,7 @@ static long best_lag2(const std::vector<float> &a, const std::vector<float> &b)
     for (size_t i = 0; i < eb.size(); i++)
         for (size_t k = 0; k < D; k++)
             eb[i] += fabsf(b[i * D + k]);
-    long maxl = (long)eb.size() - (long)std::min<size_t>(ea.size(), 44100 / D);
+    long maxl = (long)eb.size() - (long)std::min<size_t>(ea.size(), g_sr / D);
     double best = -1;
     long bl = 0;
     for (long l = 0; l < maxl; l++) {
@@ -827,7 +830,7 @@ static long best_lag2(const std::vector<float> &a, const std::vector<float> &b)
     long lo = std::max(0L, bl * (long)D - 64), hi = bl * (long)D + 64;
     best = -1e300;
     long fl = lo;
-    size_t len = std::min<size_t>(a.size(), 44100 * 2);
+    size_t len = std::min<size_t>(a.size(), g_sr * 2);
     for (long l = lo; l <= hi; l++) {
         double sum = 0;
         for (size_t i = 0; i < len && i + (size_t)l < b.size(); i++)
@@ -856,7 +859,7 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
     amyx::Control ctl(synth);
     ctl.timeout = std::chrono::milliseconds(3000);
     // the host-side chain tells us the input busses and the slot labels
-    SlotHost probe(44100.0f, o.n);
+    SlotHost probe((float)g_sr, o.n);
     add_plugins(probe, o);
     std::vector<int> im = default_in_map(probe, 2);
     bool use34 = im[0] == AMYX_DSP_IN_USB_3;
@@ -895,7 +898,7 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
             printf("board slot %zu: %s\n", i, r.c_str());
         }
         // play: 0.3 s silence, the signal, 1 s tail; capture everything
-        const size_t pre = 13230, total = pre + sig.size() + 44100;
+        const size_t pre = g_sr * 3 / 10, total = pre + sig.size() + g_sr;
         std::vector<float> capl, capr;
         capl.reserve(total + 88200);
         capr.reserve(total + 88200);
@@ -903,6 +906,7 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
         size_t pos = 0;
         std::atomic<bool> done{false};
         amyx::AudioOptions ao;
+        ao.rate = g_sr;
         ao.out_channels = use34 ? 4 : 2;
         amyx::Audio au;
         au.open(*board, ao,
@@ -1003,7 +1007,7 @@ static int cmd_compare(const Opts &o)
     // reset and the signal; output dropped), then the test signal on the plugin's default input
     // busses (USB OUT 1/2, or 3/4 for fx)
     auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r) {
-        SlotHost h(44100.0f, n);
+        SlotHost h((float)g_sr, n);
         add_plugins(h, o);
         Schedule sc;
         build_schedule(sc, h, o);
@@ -1080,7 +1084,7 @@ static int cmd_compare(const Opts &o)
             }
         }
     };
-    size_t max_pre = std::min<size_t>((size_t)lag + 44100, 4 * 44100);
+    size_t max_pre = std::min<size_t>((size_t)lag + g_sr, 4 * g_sr);
     for (size_t pre = 1024; pre <= max_pre; pre += 1024)
         try_pre(pre);
     size_t c = best_pre;
@@ -1112,10 +1116,10 @@ struct OscInst {
 };
 static std::vector<float> osc_render(const OscInst &x, int note, size_t k, size_t frames)
 {
-    amyx_dsp_mem_req_t r = x.p->mem_req(44100.0f, 32);
+    amyx_dsp_mem_req_t r = x.p->mem_req((float)g_sr, 32);
     void *mem = aligned_zalloc(r.mem + 16), *fm = aligned_zalloc(r.fast_mem + 16);
     std::vector<float> out;
-    if (x.p->init(mem, fm, 44100.0f, 32) == 0) {
+    if (x.p->init(mem, fm, (float)g_sr, 32) == 0) {
         for (auto &s : x.sets)
             x.p->set_param(mem, s.first, s.second);
         static float zin[AMYX_DSP_NUM_IN][32];
@@ -1182,13 +1186,14 @@ static int cmd_compare_osc(const Opts &o)
     std::vector<double> t_load(insts.size()), t_note(insts.size());
     std::vector<int> loaded;
     bool ok = true;
-    const size_t total = (size_t)(3.0 * 44100);
+    const size_t total = (size_t)(3.0 * g_sr);
     try {
         ctl.audio_set("mix=usb_only;ch34=off");
         ctl.dsp_options("cap=dac");
         std::mutex m;
         std::atomic<size_t> pos{0};
         amyx::AudioOptions ao;
+        ao.rate = g_sr;
         ao.out_channels = 2;
         amyx::Audio au;
         au.open(*board, ao, [&](int16_t *out, unsigned n, unsigned ch) { memset(out, 0, sizeof(int16_t) * n * ch); },
@@ -1218,7 +1223,7 @@ static int cmd_compare_osc(const Opts &o)
         // (checks the channel filter of D F)
         size_t nn = insts.size() + (getenv("AMYX_OSC_EXTRA_NOTE") ? 1 : 0);
         for (size_t i = 0; i < nn; i++) {
-            while (pos < base + (size_t)((0.3 + 0.5 * (double)i) * 44100))
+            while (pos < base + (size_t)((0.3 + 0.5 * (double)i) * g_sr))
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const char *only = getenv("AMYX_OSC_ONLY");   // debug: notes only for this slot
             if (!only || atoi(only) == (int)i)
@@ -1226,7 +1231,7 @@ static int cmd_compare_osc(const Opts &o)
             if (i < insts.size())
                 t_note[i] = now();
         }
-        while (pos < base + (size_t)(2.3 * 44100))
+        while (pos < base + (size_t)(2.3 * g_sr))
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         for (size_t i = 0; i < nn; i++)
             synth.note_off((int)i + 1, 60 + 7 * (int)i);
@@ -1266,7 +1271,7 @@ static int cmd_compare_osc(const Opts &o)
             continue;
         }
         double dt = t_note[i] - t_load[i];
-        size_t kest = (size_t)(dt * 44100.0 / 32.0);
+        size_t kest = (size_t)(dt * (double)g_sr / 32.0);
         size_t kmax = kest + 1500;
         const size_t W = 1024;
         double bestE = 1e30;
@@ -1299,7 +1304,7 @@ static int cmd_compare_osc(const Opts &o)
     long first = -1;
     for (size_t j = 0; j < model.size(); j++)
         if (model[j] != 0.0f) { first = (long)j; break; }
-    long end = std::min<long>((long)cap.size(), (long)(2.25 * 44100));
+    long end = std::min<long>((long)cap.size(), (long)(2.25 * g_sr));
     double maxd = 0, sse = 0, ssig = 0;
     long nd = 0, firstbad = -1;
     for (long j = std::max(0L, first); j < end; j++) {
@@ -1376,6 +1381,22 @@ int main(int argc, char **argv)
         Opts o = parse(argc - 2, argv + 2);
         if (o.n < 1 || o.n > 1024)
             throw std::runtime_error("-n 1..1024");
+        if (o.rate)
+            g_sr = o.rate;
+        // the board's rate for the commands that run against it (Phase 4e: 44100 or 48000)
+        bool on_board = ((cmd == "compare" && !o.self_test) || cmd == "compare-osc" ||
+                         ((cmd == "realtime" || cmd == "rt") && o.device == "amyboard"));
+        if (on_board) {
+            auto b = amyx::find_board("");
+            if (b && b->rate) {
+                if (o.rate && o.rate != b->rate)
+                    throw std::runtime_error("--rate " + std::to_string(o.rate) + ": the board runs at " +
+                                             std::to_string(b->rate) + " Hz (no resampling)");
+                g_sr = b->rate;
+            }
+        }
+        if (g_sr != 44100)
+            fprintf(stderr, "amyx-dsp: %u Hz\n", g_sr);
         if (cmd == "list") return cmd_list(o);
         if (cmd == "offline") return cmd_offline(o);
         if (cmd == "realtime" || cmd == "rt") return cmd_realtime(o);

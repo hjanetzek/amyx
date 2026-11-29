@@ -8,15 +8,16 @@
 #include "freertos/FreeRTOS.h"
 #include "amyx_port.h"
 #include "amyx_dsp.h"
+#include "usb_audio.h"   // AMYX_SAMPLE_RATE
 
 #define DSP_SLOTS        8
 #define DSP_MAX_PARAMS   32
 #define DSP_MAPS         32
 #define DSP_QN           64          // per-slot event queue entries (power of 2)
 #define DSP_B            AMYX_BLOCK_FRAMES
-#define DSP_SR           44100.0f
+#define DSP_SR           ((float)AMYX_SAMPLE_RATE)
 #define DSP_CPU_HZ       240000000u
-#define DSP_BLOCK_CYCLES ((uint32_t)((uint64_t)DSP_CPU_HZ * DSP_B / 44100u))
+#define DSP_BLOCK_CYCLES ((uint32_t)((uint64_t)DSP_CPU_HZ * DSP_B / AMYX_SAMPLE_RATE))
 #define DSP_FADE_BLOCKS  ((256 + DSP_B - 1) / DSP_B)   // ~5.8 ms crossfades
 #define DSP_INLINE_PCT   70          // admission: inline slots <= 70 % of a block (core 1)
 #define DSP_WORKER_PCT   85          // admission: worker slots <= 85 % (core 0)

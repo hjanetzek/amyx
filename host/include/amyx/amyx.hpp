@@ -28,7 +28,8 @@
 
 namespace amyx {
 
-constexpr unsigned kSampleRate = 44100;
+constexpr unsigned kSampleRate = 44100;   // the default firmware's rate; use Board::rate /
+                                          // AudioInfo::rate (a 48 kHz build exists, Phase 4e)
 constexpr unsigned kUsbVendor = 0xcaf0;
 constexpr unsigned kExpanderProduct = 0x4019;
 
@@ -67,6 +68,9 @@ struct Board {
     bool pcm_playback = false, pcm_capture = false;  // PCM device 0 present
     unsigned max_out_channels = 0;   // from /proc/asound/cardN/stream0 (4 with the 4-ch alt)
     unsigned max_in_channels = 0;
+    std::vector<unsigned> rates;     // sample rates of the PCM ("Rates:" in stream0, all alts)
+    unsigned rate = 0;               // the native rate: the one rate both directions offer
+                                     // (0 = unknown/ambiguous; the AMYboard has exactly one)
     std::vector<MidiPortInfo> midi;  // one per cable, sorted by role
 
     std::string pcm_name() const;    // "hw:CARD=<id>,DEV=0"

@@ -47,11 +47,22 @@ It runs with smaller audio blocks (default 32 frames × 4 DMA) for lower latency
 
 ```
 cd tulip/amyboard-native
-idf.py -B build build                                                  # 32 x 4
+idf.py -B build build                                                  # 32 x 4, 48 kHz
 idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build  # other block sizes
 esptool --chip esp32s3 -p /dev/ttyACM0 --before no-reset --after hard-reset \
     write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyboard_native.bin
 ```
+
+**Sample rate: 48 kHz is the default** (`AMYX_SAMPLE_RATE=48000`); `-DAMYX_SAMPLE_RATE=44100` gives the
+original crystal mode (PCM9211 master from the 22.5792 MHz oscillator). Measured through the analog
+loop, both have the same THD+N (about −63.5 dB) and noise floor (about −91 dBFS). In 48 kHz mode the ESP32-S3 becomes the I2S
+master (PLL: MCLK 12.288 MHz = 160 MHz / (13 + 1/48), BCLK = MCLK / 4) and drives BCLK (IO8),
+LRCK (IO2) and MCLK (IO3). The PCM9211's main-port SCKO/BCK/LRCK go Hi-Z (register 6Dh = 0x0E).
+Its ADC runs from AUXIN1 (42h ADCLK = 100: the ESP's MCLK/BCK/LRCK on MPIO_C0..2), so line in
+stays synchronous, and the DIT (S/PDIF out) runs from AUXIN1 at 256 fs (61h = 0x10). UAC2 then
+offers 48000 Hz only (196/392-byte iso endpoints, 48/49-frame packets; FIFO 241 of 256 words),
+`I` reports `rate=48000`, and DSP plugins and logue units run at 48 kHz (no logue retune). The
+44.1 kHz build is unchanged byte for byte (descriptors verified).
 
 Flash it like the dev build: the app goes to `ota_0`, the stock firmware stays in `ota_1`
 (`B1`). The ROM bootloader is reachable as before: the 1200-bps touch on the console port,

@@ -106,6 +106,21 @@ The slot host semantics are the same as on the board:
   `all_notes_off`, bend × range, tempo from MIDI clock or `--tempo`);
 - `mem`/`fast_mem` are zeroed and 16-byte aligned.
 
+### Sample rate (Phase 4e)
+
+Every mode runs at 44100 Hz unless `--rate 48000` is given. compare, compare-osc and realtime
+(on the AMYboard) take the rate from the board: libamyx reads it from the USB stream
+(`Board::rate`). They refuse a `--rate` that doesn't match, because nothing resamples. The
+ESP budget and estimates use the actual block period (n / rate): 174150 cycles at 44.1 kHz
+and 160000 at 48 kHz, for n = 32. ctest runs the plugin tests at both rates
+(`amyx-dsp-test --rate 48000`).
+
+logue units run at the host rate when it is 48000, so `forced_48k` needs no retune there. At
+44100, oscillators that take their pitch from the runtime context are retuned (waves within
+1 cent). Units that compute their pitch from the note number can't be retuned: pluck sounds
+147 cents flat at 44.1 kHz (a test warning). At 48 kHz pluck is 15 cents flat, which is its
+own tuning.
+
 ### `amyx-dsp check` and the tests
 
 | check | fails on |

@@ -13,6 +13,7 @@
 #include "pins.h"
 #include "usb_midi.h"
 #include "board.h"
+#include "usb_audio.h"   // AMYX_SAMPLE_RATE
 
 static const char *TAG = "board";
 
@@ -56,7 +57,13 @@ int board_pcm9211_init(void) {
         { 0x60, 0x44 },  // DIT sends S/PDIF from AUXIN1 through MPO0
         { 0x61, 0x20 },  // DIT SCK ratio = 512fs
         { 0x78, 0x3D },  // MPO0 = TXOUT, MPO1 = VOUT
-        { 0x6F, 0x40 },  // MPIO_A = CLKST / MPIO_B = AUXIN2 / MPIO_C = AUXIN1
+        { 0x6F, 0x40 },  // MPIO_A = CLKST / MPIO_B = AUXIN2 / MPIO_C = AUXIN1 (inputs)
+#if AMYX_SAMPLE_RATE != 44100
+        // 48 kHz, ESP32-S3 as the I2S master (Phase 4e; PCM9211 datasheet SBAS495D):
+        { 0x6D, 0x0E },  // main port SCKOHZ/BCKHZ/LRCKHZ = Hi-Z: the ESP drives BCLK/LRCK/MCLK; DOUT stays driven
+        { 0x42, 0x04 },  // ADCLK = AUXIN1: the ADC runs from the ESP's MCLK/BCK/LRCK (MPIO_C0..2), synchronous
+        { 0x61, 0x10 },  // DIT system clock 256 fs (the ESP's MCLK on ASCKI1); source stays AUXIN1 (60h = 0x44)
+#endif
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {

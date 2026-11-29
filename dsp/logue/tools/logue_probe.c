@@ -56,6 +56,11 @@ int main(void)
         fprintf(stderr, "logue_probe: unit_init() = %d\n", e);
         return 3;
     }
+    if (sr == 44100) {   /* a 48 kHz host runs it at 48000: the SDRAM need is the larger one */
+        uint32_t b48 = 0;
+        if (amyx_logue_probe(&u, 48000, &b48) == k_unit_err_none && b48 > bytes)
+            bytes = b48;
+    }
     unsigned np = unit_header.num_params < AMYX_LOGUE_MAX_PARAMS ? unit_header.num_params : AMYX_LOGUE_MAX_PARAMS;
     printf("{\"name\": ");
     jstr(unit_header.name);

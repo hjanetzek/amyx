@@ -20,6 +20,11 @@
 
 namespace amyx_dsp {
 
+// the sample rate of every harness run (offline, bench, check, compare, tests): 44100 by
+// default, --rate, or the board's rate for compare/compare-osc/realtime. Durations are in
+// seconds and scale with it; the ESP budget is n / g_sr seconds per block.
+extern unsigned g_sr;
+
 struct CheckReport {
     int pass = 0, warn = 0, fail = 0;
     bool verbose = true;

@@ -13,7 +13,8 @@
  * on top of the functions below.
  *
  * Mapping (amyx_dsp.h API v2 <-> logue SDK v2):
- *   unit_runtime_desc_t  samplerate 44100 (48000 for units that refuse 44100: "forced_48k"),
+ *   unit_runtime_desc_t  samplerate = the host's (44100 or 48000); at 44100, units that refuse
+ *                        it run at 48000 ("forced_48k": osc retuned, fx 8.8 % slow),
  *                        frames_per_buffer = n, fx 2 in/2 out, osc 2 in/1 out (interleaved);
  *                        hooks.sdram_alloc -> a bump arena inside our mem (size probed at
  *                        build time), hooks.runtime_context -> an osc context inside our mem.
@@ -30,8 +31,9 @@
  *                        init after the first (snapshot), so a reload starts as after boot;
  *                        the runtime noise generator is also reseeded at reset() (rt_reset_*)
  *                        -- output is reproducible from init/reset, as the host's.
- *   48 kHz units         run at 48000: an osc is retuned through the context pitch (+1.468
- *                        semitones), fx run 8.8 % slow (flagged in the description).
+ *   48 kHz units         on a 44.1 kHz host, run at 48000: an osc is retuned through the context
+ *                        pitch (+1.468 semitones), fx run 8.8 % slow (flagged in the
+ *                        description). On a 48 kHz host (Phase 4e firmware) they run natively.
  * Mutable global: one pointer to the instance whose unit_init() is running (sdram_alloc has no
  * context argument); set and cleared inside amyx_logue_init(), which the amyx_dsp contract
  * runs on one thread. Whitelisted (esp-lint), like the units' own globals after prefixing. */
@@ -55,7 +57,8 @@ typedef struct {
     const unit_header_t *header;       /* the prefixed instance's unit_header */
     uint32_t module;                   /* k_unit_module_* */
     uint32_t in_ch, out_ch;
-    uint32_t run_sr;                   /* 44100, or 48000 when forced */
+    uint32_t run_sr;                   /* the rate at a 44.1 kHz host: 44100, or 48000 when forced
+                                        * (a 48 kHz host always runs units at 48000) */
     uint32_t forced_48k;
     uint32_t sdram_need;               /* bytes, probed */
     uint32_t nparams;                  /* unit params (without "route") */
