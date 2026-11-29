@@ -1,0 +1,6 @@
+# One plugin source directory per line, relative to tulip/amyboard/dsp/plugins/.
+# Rules (both the ESP firmware and the host harness):
+#  - directory name == <name> in the exported `const amyx_dsp_plugin_t amyx_dsp_plugin_<name>`
+#  - all *.c/*.cpp/*.cc in the directory are compiled, with the directory on the include path
+#  - append lines only; '#' starts a comment
+gain

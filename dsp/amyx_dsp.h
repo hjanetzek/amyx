@@ -1,0 +1,166 @@
+// amyx_dsp.h -- the AMYboard "DSP slot" plugin API (plan Phase 4c).
+//
+// ONE contract, compiled unchanged by
+//   - the native expander firmware (tulip/amyboard-native, ESP32-S3), and
+//   - the host harness (tools/amyboard-usbif, Linux x86_64/aarch64),
+// so a plugin is developed and measured on the host, then built into the
+// firmware without source changes. Plain C99, no platform headers, no
+// allocation, no globals with mutable state, float only.
+//
+// Changes to this file go through the plan owner (keep both sides in sync).
+
+#ifndef AMYX_DSP_H
+#define AMYX_DSP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AMYX_DSP_API_VERSION 2u   // 2: categories, events, param_str, presets (logue-style)
+
+// ---- Audio busses -----------------------------------------------------------
+// All audio is float, nominally -1..+1, non-interleaved, io->n frames.
+// The host converts from/to the board's S16 once per block.
+
+enum amyx_dsp_in {
+    AMYX_DSP_IN_ADC_L = 0,   // line in (PCM9211 ADC)
+    AMYX_DSP_IN_ADC_R,
+    AMYX_DSP_IN_USB_1,       // USB OUT (host -> board) channels 1..4
+    AMYX_DSP_IN_USB_2,
+    AMYX_DSP_IN_USB_3,
+    AMYX_DSP_IN_USB_4,
+    AMYX_DSP_NUM_IN
+};
+
+enum amyx_dsp_out {
+    AMYX_DSP_OUT_DAC_L = 0,  // line out (PCM5101A)
+    AMYX_DSP_OUT_DAC_R,
+    AMYX_DSP_OUT_USB_IN_1,   // USB IN (board -> host) channels 1..2
+    AMYX_DSP_OUT_USB_IN_2,
+    AMYX_DSP_NUM_OUT
+};
+
+typedef struct {
+    // Inputs: never NULL (an unavailable bus reads as silence).
+    const float *in[AMYX_DSP_NUM_IN];
+    // Outputs: pre-filled by the host with the dry routing of the current
+    // config (e.g. USB 1/2 -> DAC). A plugin adds to or overwrites them.
+    float *out[AMYX_DSP_NUM_OUT];
+    // Control-rate values, updated by the host once per block.
+    float cv_in[2];          // volts, calibrated
+    float cv_out[2];         // volts to write; NaN (default) = leave CV out alone
+    uint32_t n;              // frames in this block (<= max_block given to init)
+    uint64_t frame;          // running frame counter at the start of the block
+} amyx_dsp_io_t;
+
+// ---- Parameters -------------------------------------------------------------
+// Values are always in the parameter's natural units (min..max). Mapping
+// MIDI CC/NRPN/CV/pitchbend -> parameter is done by the host, not the plugin.
+
+typedef struct {
+    const char *name;        // short identifier, [a-z0-9_]
+    const char *unit;        // "", "Hz", "dB", "s", "%", ...
+    float min, max, def;
+    uint32_t flags;          // AMYX_DSP_PARAM_*
+} amyx_dsp_param_t;
+
+#define AMYX_DSP_PARAM_LOG      (1u << 0)   // host UIs/mappings use a log curve
+#define AMYX_DSP_PARAM_STEPPED  (1u << 1)   // integer steps (e.g. mode selects)
+
+// ---- Memory -----------------------------------------------------------------
+// A plugin never allocates. The host asks for sizes, then provides two zeroed,
+// 16-byte aligned blocks:
+//   mem      : bulk state, may live in PSRAM on the ESP (delay lines, tables)
+//   fast_mem : hot state, internal SRAM on the ESP (filter states, small taps)
+// Keep fast_mem small (guideline <= 16 KiB per slot).
+
+typedef struct {
+    size_t mem;
+    size_t fast_mem;
+} amyx_dsp_mem_req_t;
+
+// ---- Plugin descriptor ------------------------------------------------------
+// Threading/ordering contract (both hosts guarantee this):
+//   - init() runs before any other call, on the audio thread or with audio stopped.
+//   - set_param(), midi() and process() are called from ONE thread and never
+//     concurrently; the host queues control changes and applies them between
+//     blocks. Plugins smooth parameter changes themselves where zipper noise
+//     matters.
+//   - process() must be real-time safe: no blocking, no allocation, no I/O,
+//     bounded time. Use float math (no double: it is soft-float on the ESP32-S3).
+//   - Denormals: plugins must not rely on flush-to-zero; add an anti-denormal
+//     offset or flush in feedback paths.
+
+// Module category, modelled on the Korg logue SDK v2 unit modules
+// (osc/modfx/delfx/revfx/synth/masterfx), so logue units map 1:1 and hosts can
+// offer sensible default routings per category.
+enum amyx_dsp_category {
+    AMYX_DSP_CAT_UTIL = 0,   // gain, router, meter, ...
+    AMYX_DSP_CAT_OSC,        // sound source driven by notes (mono/para)
+    AMYX_DSP_CAT_SYNTH,      // complete (poly) instrument
+    AMYX_DSP_CAT_MODFX,      // chorus/flanger/phaser/filter/...
+    AMYX_DSP_CAT_DELFX,      // delays
+    AMYX_DSP_CAT_REVFX,      // reverbs
+    AMYX_DSP_CAT_MASTERFX,   // EQ/dynamics/saturation on the main out
+};
+
+typedef struct amyx_dsp_plugin {
+    uint32_t api_version;                    // AMYX_DSP_API_VERSION
+    const char *name;                        // unique id, [a-z0-9_], e.g. "mi_reverb"
+    const char *description;                 // one line
+    const char *license;                     // SPDX id of the plugin code, e.g. "MIT"
+    uint32_t version;                        // plugin version, (major<<16)|(minor<<8)|patch
+    uint32_t category;                       // enum amyx_dsp_category
+    uint32_t num_params;
+    const amyx_dsp_param_t *params;
+
+    amyx_dsp_mem_req_t (*mem_req)(float sample_rate, uint32_t max_block);
+    // Returns 0 on success. state = mem (the host passes the same pointer back).
+    // Plugins must honour sample_rate (44100 on the AMYboard) -- don't assume 48k.
+    int  (*init)(void *mem, void *fast_mem, float sample_rate, uint32_t max_block);
+    void (*process)(void *mem, amyx_dsp_io_t *io);
+
+    // ---- Everything below is optional (NULL = not supported) ----
+    void (*reset)(void *mem);                                    // clear tails/state
+    void (*set_param)(void *mem, uint32_t index, float value);
+    // Human-readable value for UIs ("12.0 dB", "Hall"); writes <= len bytes incl. NUL.
+    void (*param_str)(void *mem, uint32_t index, float value, char *buf, uint32_t len);
+
+    // Musical events, already parsed by the host from the mapped MIDI port
+    // (logue-style). note: MIDI note number, vel: 0..1 (note_on with vel 0 is never sent).
+    void (*note_on)(void *mem, uint8_t note, float velocity);
+    void (*note_off)(void *mem, uint8_t note);
+    void (*all_notes_off)(void *mem);
+    void (*pitch_bend)(void *mem, float semitones);             // after the host's bend range
+    void (*tempo)(void *mem, float bpm);                         // from MIDI clock or host setting
+    // Raw MIDI for anything else (CC not mapped to params, SysEx, aftertouch).
+    void (*midi)(void *mem, const uint8_t *msg, uint32_t len);
+
+    // Presets (plugin-defined parameter sets).
+    uint32_t num_presets;
+    const char *(*preset_name)(uint32_t index);
+    void (*load_preset)(void *mem, uint32_t index);
+} amyx_dsp_plugin_t;
+
+// A logue SDK v2 unit (BSD-3-Clause SDK, https://github.com/korginc/logue-sdk) is
+// hosted through an adapter plugin that fills unit_runtime_desc_t (samplerate,
+// frames_per_buffer, channels, hooks -> host mem), maps the busses to
+// unit_render(), int16 unit params to float params, and these events to
+// unit_note_on/off, unit_all_note_off, unit_set_tempo. logue units are global
+// singletons: the ESP build prefixes each unit's symbols; the host dlopen()s them.
+
+// ---- Registration -------------------------------------------------------------
+// Each plugin source defines exactly one descriptor:
+//   const amyx_dsp_plugin_t amyx_dsp_plugin_mi_reverb = { ... };
+// and is listed in tulip/amyboard/dsp/plugins.list. Both hosts build a static
+// registry from that list (the host harness may additionally dlopen()
+// plugins that export the symbol `amyx_dsp_plugin`).
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // AMYX_DSP_H
