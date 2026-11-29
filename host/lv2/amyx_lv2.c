@@ -27,6 +27,11 @@
  *     run, as the contract allows), else synchronously in run() before the next chunk
  *     (deterministic: offline hosts).
  *   - output params -> their mon_ ports (get_param); meters are computed here.
+ *   - CV (cv_in_1/2, cv_out_1/2, volts): io->cv_in of a block is the mean of the CV input over
+ *     the previous block (one block, 0.67 ms, of CV latency; less aliasing than one sample, and
+ *     the same for any host period, which a block's own mean -- split over two periods -- would
+ *     not be); unconnected inputs read 0 V. io->cv_out is written to the CV outputs, held per
+ *     block (NaN = keep the last value; 0 V at the start).
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -58,6 +63,9 @@
 extern const amyx_dsp_plugin_t AMYX_LV2_DESC;
 #define P (&AMYX_LV2_DESC)
 #define AMYX_LV2_BLOCK 32u   /* the board's block */
+#ifndef AMYX_LV2_CV_PARAMS
+#define AMYX_LV2_CV_PARAMS 1   /* ports for the board-CV-only params (amyx_lv2_layout.h) */
+#endif
 
 #define AMYX_LV2_QUEUE 256   /* events carried to the next block boundary */
 typedef struct {
@@ -92,6 +100,11 @@ typedef struct {
     uint64_t frame;
     pend_t q[AMYX_LV2_QUEUE];
     uint32_t nq;
+    /* CV: the mean of each CV input over a block, summed exactly (double: 32 floats), is
+     * io->cv_in for the next block; cv_out is held per block (NaN from the plugin = keep) */
+    double cv_sum[2];
+    uint32_t cv_cnt;
+    float cv_cur[2], cv_hold[2];
 } inst_t;
 
 static void *amem(size_t n)
@@ -154,7 +167,7 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
         free(s);
         return NULL;
     }
-    amyx_lv2_layout(P, s->mem, &s->L);
+    amyx_lv2_layout(P, s->mem, AMYX_LV2_CV_PARAMS, &s->L);
     if (s->L.route_param >= 0 && P->set_param)
         P->set_param(s->mem, (uint32_t)s->L.route_param, (float)s->L.route_value);
     s->bg_dirty = 1;
@@ -330,6 +343,21 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
     memcpy(s->sink[1], ir, n * sizeof(float));
     io.out[AMYX_DSP_OUT_USB_IN_1] = s->sink[0];
     io.out[AMYX_DSP_OUT_USB_IN_2] = s->sink[1];
+    if (s->frame % s->max_block == 0 && s->cv_cnt) {   /* a block start: the last block's mean */
+        for (int c = 0; c < 2; c++) {
+            s->cv_cur[c] = (float)(s->cv_sum[c] / (double)s->cv_cnt);
+            s->cv_sum[c] = 0.0;
+        }
+        s->cv_cnt = 0;
+    }
+    for (int c = 0; c < 2; c++) {
+        const float *x = s->port[L->cv_in[c]];
+        io.cv_in[c] = s->cv_cur[c];
+        if (x)   /* unconnected: 0 V */
+            for (uint32_t i = 0; i < n; i++)
+                s->cv_sum[c] += (double)x[off + i];
+    }
+    s->cv_cnt += n;
     io.cv_out[0] = io.cv_out[1] = NAN;
     io.n = n;
     io.frame = s->frame;
@@ -338,6 +366,14 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
         meter(s, &s->m[1], ir, n);
     }
     P->process(s->mem, &io);
+    for (int c = 0; c < 2; c++) {
+        float *y = s->port[L->cv_out[c]];
+        if (!isnan(io.cv_out[c]))
+            s->cv_hold[c] = io.cv_out[c];
+        if (y)
+            for (uint32_t i = 0; i < n; i++)
+                y[off + i] = s->cv_hold[c];
+    }
     meter(s, &s->m[2], ol, n);
     meter(s, &s->m[3], orr, n);
     s->frame += n;

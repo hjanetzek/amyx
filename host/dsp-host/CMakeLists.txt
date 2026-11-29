@@ -250,6 +250,17 @@ if(PkgConfig_FOUND)
   pkg_check_modules(LV2 QUIET lv2)
 endif()
 set(AMYX_DSP_LV2_PLUGINS "biquad_eq;am_reverb;macro_osc_0;modal_res_0" CACHE STRING "plugins built as LV2 bundles")
+# ports for the board-CV-only params (macro_osc cv1_dest/cv2_dest), after the CV ports: useful in
+# hosts that route CV (MOD, Carla, Ardour); OFF for hosts without CV routing (Zynthian), where
+# they would only show as dead controls. Every other port index is the same either way.
+option(AMYX_LV2_CV_PARAMS "LV2: ports for the CV-only params (AMYX_DSP_PARAM_CV)" ON)
+if(AMYX_LV2_CV_PARAMS)
+  set(_lv2_cvp 1)
+  set(_lv2_cvp_flag --cv-params)
+else()
+  set(_lv2_cvp 0)
+  set(_lv2_cvp_flag --no-cv-params)
+endif()
 if(AMYX_LV2_ONLY AND NOT LV2_FOUND)
   message(FATAL_ERROR "AMYX_LV2_ONLY: the lv2 headers (pkg-config lv2) are required")
 endif()
@@ -264,7 +275,7 @@ if(LV2_FOUND)
     string(REGEX REPLACE "_[0-9]+$" "" n ${p})
     add_library(lv2_${n} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/amyx_lv2.c)
     target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${LV2_INCLUDE_DIRS})
-    target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p}
+    target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p} AMYX_LV2_CV_PARAMS=${_lv2_cvp}
                                "AMYX_LV2_URI=\"https://github.com/hjanetzek/amyboard/dsp/${n}\"")
     target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 -ffp-contract=off -Wall -Wextra)
     target_link_libraries(lv2_${n} PRIVATE amyx_dsp_host m)
@@ -284,7 +295,7 @@ if(LV2_FOUND)
                $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact)
     endif()
   endif()
-  add_custom_target(lv2 ALL COMMAND amyx-lv2gen --out ${_lv2_out} ${AMYX_DSP_LV2_PLUGINS}
+  add_custom_target(lv2 ALL COMMAND amyx-lv2gen --out ${_lv2_out} ${_lv2_cvp_flag} ${AMYX_DSP_LV2_PLUGINS}
                     DEPENDS amyx-lv2gen ${_lv2_mods} COMMENT "LV2 bundles in ${_lv2_out}" VERBATIM)
   set(AMYX_LV2_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/lv2 CACHE PATH "where cmake --install puts the LV2 bundles")
   install(DIRECTORY ${_lv2_out}/ DESTINATION ${AMYX_LV2_INSTALL_DIR})

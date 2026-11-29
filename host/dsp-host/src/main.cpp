@@ -64,6 +64,7 @@ struct Opts {
     int core = 1;        // --core: board core for compare/compare-osc slots (0 = the worker, +1 block)
     unsigned rate = 0;   // --rate (0 = 44100, or the board's rate for compare/compare-osc/realtime)
     std::vector<std::string> pos;
+    bool lv2_cv_params = true;
 };
 
 static void usage()
@@ -80,7 +81,7 @@ static void usage()
         "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
         "           category stimulus, inline + worker wdelay 1/2, defaults -> profiles/esp32s3_<rate>_<block>x<dma>.txt\n"
         "  bench    --stimulus [-p P...] [--calib F]      the profile stimulus on the host, next to the board profile\n"
-        "  lv2      --out DIR [PLUGIN...]                LV2 bundle TTL (4h); binaries: the lv2_<name> targets\n"
+        "  lv2      --out DIR [--no-cv-params] [PLUGIN...]  LV2 bundle TTL (4h); binaries: the lv2_<name> targets\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
         "options:\n"
@@ -145,6 +146,8 @@ static Opts parse(int argc, char **argv)
         else if (a == "--check") o.check = true;
         else if (a == "--stimulus") o.stimulus = true;
         else if (a == "--out") o.out_profile = val();
+        else if (a == "--cv-params") o.lv2_cv_params = true;
+        else if (a == "--no-cv-params") o.lv2_cv_params = false;
         else if (a == "--dsp-dir") o.dsp_dir = val();
         else if (a == "-v" || a == "--verbose") o.verbose = true;
         else if (a.size() > 1 && a[0] == '-') throw std::runtime_error("unknown option " + a);
@@ -1481,7 +1484,7 @@ int main(int argc, char **argv)
             std::vector<std::string> names = o.plugins;
             for (auto &x : o.pos)
                 names.push_back(x);
-            return cmd_lv2(names, o.out.empty() ? o.out_profile : o.out);   // --out
+            return cmd_lv2(names, o.out.empty() ? o.out_profile : o.out, o.lv2_cv_params);   // --out
         }
         if (cmd == "profile" || (cmd == "bench" && o.stimulus)) {
             ProfileOpts po;

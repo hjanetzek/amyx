@@ -46,8 +46,8 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
 1. One control input per input param, in param order, with two exceptions:
    - `route`: the wrapper always runs a plugin as an insert, so `route` is fixed to its insert
      value and has no port.
-   - Board-CV-only params, such as macro_osc's `cv1_dest`/`cv2_dest`: the wrapper has no CV
-     inputs, so these have no port and the plugin keeps their default. The rule is
+   - Board-CV-only params, such as macro_osc's `cv1_dest`/`cv2_dest`: these are appended
+     after the CV ports instead (item 10), or have no port when built without them. The rule is
      `amyx_lv2_board_only()`: params named flagged `AMYX_DSP_PARAM_CV` (API v5, flags bit 8; set on
      macro_osc's `cv1_dest`/`cv2_dest`), or, for older plugins, named `cv<digit>_*`.
 2. `midi_in`: an atom sequence carrying MIDI and `time:Position` (for bpm). It exists if the
@@ -60,6 +60,19 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
    `mon_out_l`, `mon_out_r`. Peak dBFS over -60..+6, held for 300 ms, then falling at 60 dB/s.
 8. `latency` (`lv2:reportsLatency`): present if the plugin reports a latency; macro_osc
    reports 16.
+9. `cv_in_1`, `cv_in_2`, `cv_out_1`, `cv_out_2`: `lv2:CVPort`s in every bundle, in volts,
+   declared -10..+10, in group "CV". These are the board's two CV ins and outs: the outs span
+   ±10 V, and the ins read -10..+6.3 V. The plugin's `io->cv_in` for a block is the mean of
+   the CV input over the previous 32-frame block. That costs one block of latency (0.67 ms),
+   but it aliases less than a single sample, and it is the same at any host period (a block's
+   own mean would be split across two periods). Unconnected CV inputs read 0 V. `io->cv_out`
+   is written to the CV outputs and held per block; NaN keeps the last value, and the start
+   is 0 V.
+10. The CV-only params (`AMYX_DSP_PARAM_CV`, for example macro_osc's `cv1_dest`/`cv2_dest`)
+    get control ports here, after the CV ports, when the build has `AMYX_LV2_CV_PARAMS=ON`
+    (the default; `amyx-lv2gen --cv-params`). Hosts without CV routing, such as Zynthian,
+    build with `-DAMYX_LV2_CV_PARAMS=OFF` (`--no-cv-params`): the params then have no port
+    and keep their default (off). Every other index is the same either way.
 
 Each param group (at most 4 controls) becomes a `pg:Group`. Stepped params become
 `lv2:enumeration` with the plugin's labels as scale points. Log params get `pprops:logarithmic`.
@@ -82,6 +95,11 @@ The wrapper behaves like the board's slot host:
 - Inputs are copied before processing, so in-place buffers are safe. The input feeds every
   input bus. The DAC busses, which become the outputs, are pre-filled with the input (the
   board's dry insert route), or with silence for oscillators.
+
+## Future work
+
+- CV → param maps, like the board's `D M src=cv0`: a CV input driving any param, scaled.
+  Today only plugins that read `io->cv_in` themselves use CV (macro_osc via `cv1_dest`/`cv2_dest`).
 
 ## modal_res
 

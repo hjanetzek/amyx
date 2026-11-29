@@ -16,6 +16,12 @@
  *   7. meters (computed by the wrapper): "mon_in_l", "mon_in_r" (with audio inputs),
  *      "mon_out_l", "mon_out_r": peak dBFS, -60..+6, 300 ms hold then 60 dB/s decay
  *   8. "latency": control output (lv2:reportsLatency), if latency > 0
+ *   9. "cv_in_1", "cv_in_2": CV inputs, "cv_out_1", "cv_out_2": CV outputs (volts, -10..+10),
+ *      every bundle (the board's two CV ins and outs; group "CV")
+ *  10. with cv_params (AMYX_LV2_CV_PARAMS, generator --cv-params): one control input per
+ *      board-CV-only param (amyx_lv2_board_only, e.g. macro_osc cv1_dest/cv2_dest), in param
+ *      order -- appended here, not at their descriptor position, so every other index is the
+ *      same with and without them
  */
 #ifndef AMYX_LV2_LAYOUT_H
 #define AMYX_LV2_LAYOUT_H
@@ -34,6 +40,7 @@ typedef struct {
     int32_t route_param, route_value;          /* the fixed route (-1 = none) */
     int32_t midi_in, in_l, in_r, out_l, out_r, bend_range;
     int32_t mon_in_l, mon_in_r, mon_out_l, mon_out_r, latency;
+    int32_t cv_in[2], cv_out[2];
 } amyx_lv2_layout_t;
 
 static inline int amyx_lv2_has_midi(const amyx_dsp_plugin_t *p)
@@ -77,8 +84,9 @@ static inline int32_t amyx_lv2_insert_route(const amyx_dsp_plugin_t *p, uint32_t
     return 0;
 }
 
-/* mem: an initialized instance (for the insert route's label) */
-static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, amyx_lv2_layout_t *L)
+/* mem: an initialized instance (for the insert route's label); cv_params: ports for the
+ * board-CV-only params (after the CV ports) */
+static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv_params, amyx_lv2_layout_t *L)
 {
     memset(L, 0, sizeof *L);
     L->route_param = -1;
@@ -117,6 +125,14 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, amyx_l
     L->mon_out_l = (int32_t)k++;
     L->mon_out_r = (int32_t)k++;
     L->latency = p->latency ? (int32_t)k++ : -1;
+    L->cv_in[0] = (int32_t)k++;
+    L->cv_in[1] = (int32_t)k++;
+    L->cv_out[0] = (int32_t)k++;
+    L->cv_out[1] = (int32_t)k++;
+    for (uint32_t i = 0; cv_params && i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
+        if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
+            amyx_lv2_board_only(&p->params[i]))
+            L->param_port[i] = (int32_t)k++;
     L->n_ports = k;
     L->route_value = L->route_param >= 0 ? amyx_lv2_insert_route(p, (uint32_t)L->route_param, mem) : 0;
 }

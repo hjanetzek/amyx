@@ -54,6 +54,31 @@ for sr in 48000 44100; do
             --script oscn_$sr.txt --ref ref_oscn_$sr.wav
     done
 done
+# CV (cv_in_1/2; with the CV-only param ports, macro_osc cv1_dest/cv2_dest): a CV ramp on
+# cv_in_1 -> timbre, steps on cv_in_2 -> FM. The plugin sees the previous block's mean;
+# lv2_offline --emit-cv writes those values as `amyx-dsp offline` cv events for the reference.
+# Params only at t = 0, so any period. Unconnected CV inputs = 0 V = no CV at all.
+if grep -q '"cv1_dest"' "$B/macro_osc.lv2/macro_osc.ttl"; then
+    for sr in 48000 44100; do
+        printf '0.0503 note 48 100 0.8\n0.1 cvramp 1 -5 5 2.0\n0.3011 cvin 2 0.5\n0.9 note 55 110 0.6\n1.0 cvin 2 -0.25\n1.5 note 60 90 0.6\n1.6 cvin 2 1.0\n' > cv_$sr.txt
+        cvp="--set cv1_dest=1 --set cv2_dest=3 --set timbre_mod=1 --set fm_amount=1"
+        "$H" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 $cvp --script cv_$sr.txt --emit-cv cvev_$sr.txt >/dev/null
+        (grep -vE 'cvin|cvramp' cv_$sr.txt; cat cvev_$sr.txt) > cvoff_$sr.txt
+        "$D" offline -i sil_$sr.wav -o ref_cv_$sr.wav -p macro_osc_0 --rate $sr -n 32 --set 0.cv1_dest=1 --set 0.cv2_dest=3 \
+            --set 0.timbre_mod=1 --set 0.fm_amount=1 --script cvoff_$sr.txt >/dev/null 2>&1
+        grep -vE 'cvin|cvramp' cv_$sr.txt > cvnone_$sr.txt
+        "$D" offline -i sil_$sr.wav -o ref_cvnone_$sr.wav -p macro_osc_0 --rate $sr -n 32 --set 0.cv1_dest=1 \
+            --set 0.cv2_dest=3 --set 0.timbre_mod=1 --set 0.fm_amount=1 --script cvnone_$sr.txt >/dev/null 2>&1
+        for m in "-n 32" "-n 256" "-n 7" "-n 300 --var" "-n 4096 --max-block 4096"; do
+            check "macro_osc $sr CV $m" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m $cvp \
+                --script cv_$sr.txt --ref ref_cv_$sr.wav
+        done
+        check "macro_osc $sr CV unconnected" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 -n 256 $cvp \
+            --cv-unconnected --script cv_$sr.txt --ref ref_cvnone_$sr.wav
+        check "macro_osc $sr CV connected, 0 V" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 -n 256 $cvp \
+            --script cvnone_$sr.txt --ref ref_cvnone_$sr.wav
+    done
+fi
 # modal_res: audio in (exciter In L / In L+R / internal), notes, bend, strum, chord, and model /
 # polyphony changes (background preparation, swap 96 blocks later + crossfade). Control changes on
 # 4096-frame boundaries (every tested period sees them at a period start). Without a worker and

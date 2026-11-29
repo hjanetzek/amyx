@@ -135,6 +135,10 @@ static const char *param_comment(const std::string &n, const std::string &param)
         {"macro_osc.timbre_mod", "Envelope modulation of timbre (bipolar)."},
         {"macro_osc.morph_mod", "Envelope modulation of morph (bipolar)."},
         {"macro_osc.env_mode", "How notes trigger the envelope and low-pass gate."},
+        {"macro_osc.cv1_dest", "Destination of cv_in_1: off, timbre, morph, FM (1 V/oct), harmonics or level; "
+                               "+-5 V = the full range. Timbre/morph/FM CV replaces the envelope modulation, scaled by "
+                               "timbre_mod/morph_mod/fm_amount."},
+        {"macro_osc.cv2_dest", "Destination of cv_in_2, as cv1_dest."},
         {"modal_res.structure", "Model-dependent: material and inharmonicity (modal), chord spread (sympathetic), "
                                 "stiffness (string), frequency ratio (FM voice); see models.json."},
         {"modal_res.brightness", "Brightness of the resonance: more high partials."},
@@ -367,7 +371,7 @@ static void write_models(const std::string &dir, const std::string &n, const amy
     f << "  ]\n}\n";
 }
 
-static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
+static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, bool cv_params)
 {
     std::string n = lv2_name(p->name), dir = out + "/" + n + ".lv2", uri = kLv2UriBase + n;
     mkdir(out.c_str(), 0755);
@@ -377,7 +381,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
     h.add(p, "0");
     void *mem = h.slot(0).mem;
     amyx_lv2_layout_t L;
-    amyx_lv2_layout(p, mem, &L);
+    amyx_lv2_layout(p, mem, cv_params ? 1 : 0, &L);
     bool presets = p->num_presets && p->load_preset && p->get_param;
     {
         std::ofstream f(dir + "/manifest.ttl");
@@ -420,6 +424,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
         f << "<" << uri << "#g_in>\n    a pg:StereoGroup, pg:InputGroup ;\n    lv2:symbol \"g_in\" ;\n    rdfs:label \"Audio In\" .\n\n";
     f << "<" << uri << "#g_out>\n    a pg:StereoGroup, pg:OutputGroup ;\n    lv2:symbol \"g_out\" ;\n    rdfs:label \"Audio Out\" .\n\n";
     f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
+    f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
     // the plugin
     uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
     f << "<" << uri << ">\n    a lv2:Plugin, " << lv2_class(p, n) << " ;\n";
@@ -514,6 +519,21 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
                               " ;\n        lv2:symbol \"latency\" ;\n        lv2:name \"Latency\" ;\n"
                               "        lv2:designation lv2:latency ;\n        lv2:portProperty lv2:reportsLatency, lv2:integer ;\n"
                               "        lv2:minimum 0.0 ;\n        lv2:maximum 4096.0 ;\n        units:unit units:frame");
+    // CV (volts; the board: CV outs +-10 V, CV ins -10..+6.3 V -- declared -10..+10)
+    for (int c = 0; c < 2; c++)
+        for (int out = 0; out < 2; out++) {
+            int idx = out ? L.cv_out[c] : L.cv_in[c];
+            std::string sym = std::string(out ? "cv_out_" : "cv_in_") + std::to_string(c + 1);
+            simple(idx, std::string("        a lv2:") + (out ? "OutputPort" : "InputPort") + ", lv2:CVPort ;\n        lv2:index " +
+                            std::to_string(idx) + " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" +
+                            (out ? "CV Out " : "CV In ") + std::to_string(c + 1) +
+                            "\" ;\n        rdfs:comment \"Volts" +
+                            (out ? std::string(", held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
+                                 : std::string("; the plugin sees the mean over each 32-frame block, one block later (the "
+                                               "board's CV in ") + std::to_string(c + 1) + ")") +
+                            "\" ;\n        lv2:default 0.0 ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"
+                            "        pg:group <" + uri + "#g_cv>");
+        }
     for (size_t k = 0; k < ports.size(); k++)
         f << ports[k] << (k + 1 < ports.size() ? ", " : " .\n");
     f.close();
@@ -541,7 +561,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out)
            (n == "macro_osc" || n == "modal_res") ? ", models.json" : "");
 }
 
-int cmd_lv2(const std::vector<std::string> &names, const std::string &out)
+int cmd_lv2(const std::vector<std::string> &names, const std::string &out, bool cv_params)
 {
     if (out.empty())
         throw std::runtime_error("lv2: --out <dir>");
@@ -559,7 +579,7 @@ int cmd_lv2(const std::vector<std::string> &names, const std::string &out)
     }
     printf("LV2 bundles (URIs %s<name>):\n", kLv2UriBase);
     for (auto *p : list)
-        write_bundle(p, out);
+        write_bundle(p, out, cv_params);
     return 0;
 }
 

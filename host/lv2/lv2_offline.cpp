@@ -11,6 +11,10 @@
 // --worker sync|thread: provide the LV2 worker (sync: work() inside schedule_work, as offline
 // hosts may; thread: a worker thread, as jalv). Without it the wrapper runs background() itself.
 // --trace SYMBOL: print the frames where that output port changes.
+// CV: script lines `T cvin CH V` (CV in CH = 1|2 steps to V volts) and `T cvramp CH V0 V1 DUR`
+// (a per-sample ramp); --cv-unconnected leaves the CV inputs unconnected (NULL: 0 V).
+// --emit-cv FILE: the CV the plugin sees per block (the previous block's mean, as the wrapper
+// computes it) as `amyx-dsp offline` script lines `T cv CH-1 V`, for the reference.
 //
 // --ref: compare the output with REF.wav sample by sample; exit 1 unless bit-identical.
 //
@@ -207,7 +211,15 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "--gen"))
         return argc > 2 ? gen(argv[2], argc > 3 ? atoi(argv[3]) : 48000, argc > 4 ? argv[4] : "")
                         : die("--gen FILE [RATE [silence|dup3]]");
-    std::string uri = argv[1], in_path, out_path, script, ref, trace;
+    std::string uri = argv[1], in_path, out_path, script, ref, trace, emit_cv;
+    bool cv_unconnected = false;
+    struct CvSeg {
+        uint64_t f0, f1;
+        int ch;
+        float v0, v1;
+        bool ramp;
+    };
+    std::vector<CvSeg> cvsegs;
     Worker worker;
     double rate = 48000, seconds = 2.0;
     uint32_t hb = 32, maxb = 32, quant = 32;
@@ -231,6 +243,8 @@ int main(int argc, char **argv)
         else if (a == "--var") var = true;
         else if (a == "--ref") ref = val();
         else if (a == "--trace") trace = val();
+        else if (a == "--emit-cv") emit_cv = val();
+        else if (a == "--cv-unconnected") cv_unconnected = true;
         else if (a == "--worker") {
             std::string m = val();
             worker.mode = m == "sync" ? 1 : m == "thread" ? 2 : 0;
@@ -295,6 +309,15 @@ int main(int argc, char **argv)
                 s >> v;
                 v += 8192;
                 evs.push_back({at(t), 0, {0xE0, (uint8_t)(v & 127), (uint8_t)(v >> 7)}, "", 0});
+            } else if (cmd == "cvin" || cmd == "cvramp") {
+                int ch;
+                float v0, v1 = 0;
+                double dur = 0;
+                s >> ch >> v0;
+                if (cmd == "cvramp")
+                    s >> v1 >> dur;
+                uint64_t f0 = (uint64_t)std::llround(t * rate);
+                cvsegs.push_back({f0, (uint64_t)std::llround((t + dur) * rate), (ch - 1) & 1, v0, v1, cmd == "cvramp"});
             } else if (cmd == "set") {
                 std::string sp;
                 float v;
@@ -305,6 +328,34 @@ int main(int argc, char **argv)
         }
     }
     std::stable_sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.frame < b.frame; });
+    // CV inputs, per sample: steps hold, ramps run linearly from f0 to f1 and then hold v1
+    std::vector<float> cvbuf[2] = {std::vector<float>(frames, 0.0f), std::vector<float>(frames, 0.0f)};
+    for (auto &g : cvsegs)
+        for (uint64_t f = g.f0; f < frames; f++) {
+            float v = g.v0;
+            if (g.ramp)
+                v = f >= g.f1 ? g.v1 : g.v0 + (g.v1 - g.v0) * (float)((double)(f - g.f0) / (double)(g.f1 - g.f0));
+            cvbuf[g.ch][f] = v;
+        }
+    if (!emit_cv.empty()) {   // what the wrapper hands the plugin: block b sees the mean of b-1
+        FILE *ef = fopen(emit_cv.c_str(), "w");
+        if (!ef)
+            return die("cannot write " + emit_cv);
+        const uint64_t B = maxb < 32 ? maxb : 32;
+        for (int c = 0; c < 2; c++) {
+            float last = 0.0f;
+            for (uint64_t b = 1; b * B < frames; b++) {
+                double sum = 0.0;
+                for (uint64_t f = (b - 1) * B; f < b * B; f++)
+                    sum += (double)cvbuf[c][f];
+                float v = (float)(sum / (double)B);
+                if (v != last)
+                    fprintf(ef, "%.10f cv %d %.9g\n", ((double)(b * B) - 0.25) / rate, c, (double)v);
+                last = v;
+            }
+        }
+        fclose(ef);
+    }
     // plugin
     LilvWorld *w = lilv_world_new();
     lilv_world_load_all(w);
@@ -366,7 +417,14 @@ int main(int argc, char **argv)
         ctl[it->second] = s.second;
     }
     uint32_t cap = std::max(hb, 1u);
-    std::vector<float> bil(cap), bir(cap), bol(cap), bor(cap);
+    std::vector<float> bil(cap), bir(cap), bol(cap), bor(cap), bcv[2] = {std::vector<float>(cap), std::vector<float>(cap)},
+        bcvo[2] = {std::vector<float>(cap), std::vector<float>(cap)};
+    int pcv_in[2] = {-1, -1}, pcv_out[2] = {-1, -1};
+    for (int c = 0; c < 2; c++) {
+        auto a = sym2port.find("cv_in_" + std::to_string(c + 1)), b = sym2port.find("cv_out_" + std::to_string(c + 1));
+        if (a != sym2port.end()) pcv_in[c] = (int)a->second;
+        if (b != sym2port.end()) pcv_out[c] = (int)b->second;
+    }
     std::vector<uint8_t> abuf(65536);
     for (uint32_t k = 0; k < np; k++)
         lilv_instance_connect_port(inst, k, &ctl[k]);
@@ -376,6 +434,12 @@ int main(int argc, char **argv)
     lilv_instance_connect_port(inst, (uint32_t)pout_r, bor.data());
     if (patom >= 0)
         lilv_instance_connect_port(inst, (uint32_t)patom, abuf.data());
+    for (int c = 0; c < 2; c++) {
+        if (pcv_in[c] >= 0)
+            lilv_instance_connect_port(inst, (uint32_t)pcv_in[c], cv_unconnected ? nullptr : bcv[c].data());
+        if (pcv_out[c] >= 0)
+            lilv_instance_connect_port(inst, (uint32_t)pcv_out[c], bcvo[c].data());
+    }
     lilv_instance_activate(inst);
     LV2_Atom_Forge forge;
     lv2_atom_forge_init(&forge, &map);
@@ -420,6 +484,8 @@ int main(int argc, char **argv)
         }
         std::copy(inl.begin() + (long)pos, inl.begin() + (long)(pos + n), bil.begin());
         std::copy(inr.begin() + (long)pos, inr.begin() + (long)(pos + n), bir.begin());
+        for (int c = 0; c < 2; c++)
+            std::copy(cvbuf[c].begin() + (long)pos, cvbuf[c].begin() + (long)(pos + n), bcv[c].begin());
         lilv_instance_run(inst, n);
         if (worker.mode)
             w_after_run(&worker);
