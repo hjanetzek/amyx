@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""mi_prepare.py -- stage the eurorack (MIT) sources of one MI-based plugin for a build.
+
+  mi_prepare.py --src SRC --family plaits|rings --out DIR
+
+SRC is the fetch dir (fetch.sh: SRC/eurorack, SRC/stmlib). Prints lines "<kind> <path>":
+  include  DIR/inc            put first on the include path (patched headers shadow the originals,
+                              since MI includes everything by full path, "plaits/dsp/dsp.h")
+  include  SRC                (stmlib/...)
+  include  SRC/eurorack       (plaits/..., rings/...)
+  instance <file.cc>          code with state: compiled into every instance, symbols prefixed
+  shared   <file.cc>          const tables only (resources, LUTs): compiled once
+The source list is read from the module's own test makefile (CC_FILES), minus the test driver,
+the user-data/bootloader receiver, and (rings) the string-synth easter-egg part.
+
+Patches (copies under DIR/inc; the fetched checkout stays untouched):
+  rings/resources.{h,cc}  the table-of-tables pointer arrays (lookup_table_table[] etc.) become
+                    "* const": they are never written, but as declared they'd be mutable .data
+  plaits/dsp/dsp.h  kCorrectedSampleRate 47872.34 (the module's STM32 I2S clock divider error)
+                    -> 48000: we run at exactly 48 kHz; at 44.1 kHz the plugin retunes the note
+                    (forced_48k, see macro_osc.cc)
+SPDX-License-Identifier: MIT
+"""
+import argparse
+import os
+import re
+import sys
+
+SHARED = {"resources.cc", "units.cc", "atan.cc"}
+SKIP = {"plaits_test.cc", "rings_test.cc", "user_data_receiver.cc", "packet_decoder.cc",
+        "string_synth_part.cc"}
+
+
+def write_if_changed(path, text):
+    if os.path.exists(path) and open(path).read() == text:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True)
+    ap.add_argument("--family", required=True, choices=["plaits", "rings"])
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    er = os.path.join(a.src, "eurorack")
+    mk = open(os.path.join(er, a.family, "test", "makefile")).read()
+    m = re.search(r"CC_FILES\s*=\s*((?:.*\\\n)*.*)", mk)
+    files = re.findall(r"[\w.]+\.cc", m.group(1))
+    pk = re.search(r"PACKAGES\s*=\s*(.*)", mk).group(1).split()
+    out = ["include " + os.path.join(a.out, "inc"), "include " + a.src, "include " + er]
+    for f in files:
+        if f in SKIP:
+            continue
+        path = None
+        for p in pk:
+            base = a.src if p.startswith("stmlib") else er
+            c = os.path.join(base, p, f)
+            if os.path.exists(c):
+                path = c
+                break
+        if not path:
+            sys.exit("mi_prepare: %s: %s not found in %s" % (a.family, f, pk))
+        out.append(("shared " if f in SHARED else "instance ") + path)
+    if a.family == "rings":
+        for f in ("resources.h", "resources.cc"):
+            t = open(os.path.join(er, "rings", f)).read()
+            t2 = re.sub(r"^((?:extern )?const \w+)\* (lookup_table_\w*table)\[\]", r"\1* const \2[]", t, flags=re.M)
+            if t2 == t:
+                sys.exit("mi_prepare: rings/%s changed upstream; update the patch" % f)
+            write_if_changed(os.path.join(a.out, "inc", "rings", f), t2)
+        out = [("shared " + os.path.join(a.out, "inc", "rings", "resources.cc")) if l.endswith("rings/resources.cc") else l
+               for l in out]
+    if a.family == "plaits":
+        p = os.path.join(er, "plaits", "dsp", "dsp.h")
+        t = open(p).read()
+        t2 = t.replace("kCorrectedSampleRate = 47872.34f;", "kCorrectedSampleRate = 48000.0f;  // amyx: exact 48 kHz")
+        if t2 == t:
+            sys.exit("mi_prepare: plaits/dsp/dsp.h changed upstream; update the patch")
+        write_if_changed(os.path.join(a.out, "inc", "plaits", "dsp", "dsp.h"), t2)
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

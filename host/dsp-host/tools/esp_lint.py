@@ -53,7 +53,7 @@ LIBM = re.compile(r"^(powf|expf|exp2f|expm1f|logf|log2f|log10f|log1pf|sinf|cosf|
 ALLOC = re.compile(r"^(malloc|calloc|realloc|free|heap_caps_\w+|printf|sprintf|snprintf|vsnprintf|fprintf|"
                    r"puts|putchar|esp_log_\w+|_printf_float|__ssputs_r|_svfprintf_r|_vfprintf_r)$")
 # snprintf in param_str (UI, not real time) is fine; inside process it is not
-PROC_FIELD_OFFSET = 40   # offsetof(amyx_dsp_plugin_t, process) on the 32-bit ESP (11th pointer-size field)
+PROC_FIELD_OFFSET = 44   # offsetof(amyx_dsp_plugin_t, process) on the 32-bit ESP (12th 32-bit field; API v3 added flags)
 
 
 def tool(name):
@@ -319,6 +319,31 @@ def logue_main(a):
             else:
                 findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
         fma = sum(len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", o]))) for o in objs)
+        if fma:
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        rows.append((inst, report(inst, findings, sizes, proc, reach,
+                                  "  [instance state %d B (+ the same as snapshot)]" % inst_state), sizes))
+    # MI-based plugins: the instance object holds the glue too; process from its descriptor
+    mf = os.path.join(b, "mi_descriptors.txt")
+    mdescs = [d.strip() for d in open(mf).read().split(";") if d.strip()] if os.path.exists(mf) else []
+    mshared = [o for o in allobjs if re.search(r"(resources|units|mi_common)\.c+\.o(bj)?$", os.path.basename(o))
+               and os.sep + "amyx_logue" + os.sep not in o]
+    if mdescs:
+        funcs, proc, reach, sizes, gm = analyze(mshared, "mi shared")
+        f = [("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False) for sym, sec, size, _ in gm]
+        rows.append(("(mi shared)", report("mi shared", f, sizes, "-", set(), "  [const tables: resources.cc, units.cc]"),
+                     sizes))
+    for d in mdescs:
+        inst = d[len("amyx_dsp_plugin_"):]
+        unit, k = inst.rsplit("_", 1)
+        io = os.path.join(b, "amyx_mi", unit, "%s_%s.o" % (unit, k))
+        funcs, proc, reach, sizes, gm = analyze([io], inst)
+        findings = code_findings(funcs, reach, a.strict)
+        inst_state = 0
+        for sym, sec, size, o in gm:
+            inst_state += size
+            findings.append(("info", "inst-state", sym, "%s %d B" % (sec, size), False))
+        fma = len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", io])))
         if fma:
             findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
         rows.append((inst, report(inst, findings, sizes, proc, reach,

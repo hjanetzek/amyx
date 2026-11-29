@@ -7,7 +7,9 @@ linked, ld -r) object defines to <prefix><symbol>.
 Global and weak definitions (functions, objects, C++ COMDAT/inline functions and their static
 locals, vtables) are renamed, so N instances of a singleton unit don't share state; undefined
 references (libc, libm, libstdc++, the shared logue runtime osc_api/fx_api) stay as they are.
-Local symbols (static functions/objects) need no renaming. Writes OUT.o.syms (the mapping).
+Local symbols (static functions/objects) need no renaming. --bind SYM=NEW overrides the name of
+one symbol (also an undefined reference): used by tulip/amyboard/dsp/mi for the exported
+descriptor and the per-instance name/state symbols. Writes OUT.o.syms (the mapping).
 atexit/__cxa_atexit references become amyx_logue_no_atexit/_no_cxa_atexit (static destructors never run).
 
 --ld LD: the instance's whole mutable state (.data/.bss/COMMON of the unit and its runtime
@@ -35,6 +37,9 @@ def main():
     ap.add_argument("--objdump", required=True)
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--iram", action="store_true")
+    ap.add_argument("--bind", action="append", default=[], metavar="SYM=NEW",
+                    help="rename SYM (defined or referenced) to NEW instead of <prefix>SYM: exported "
+                         "descriptors (amyx_dsp_plugin_x -> amyx_dsp_plugin_x_<k>), per-instance externals")
     ap.add_argument("--ld", help="linker for the state gathering (ld -r -T)")
     ap.add_argument("--snap-section", help="section name prefix of the snapshot (default .bss.lgu_snap_; "
                     "ESP-IDF PSRAM: .ext_ram.bss.lgu_snap_, needs CONFIG_SPIRAM_ALLOW_BSS_EXT_MEM_PLACEMENT)")
@@ -51,10 +56,14 @@ def main():
             s = parts[-1]
             if s not in syms:
                 syms.append(s)
+    binds = dict(b.split("=", 1) for b in a.bind)
     mp = a.out + ".syms"
     with open(mp, "w") as f:
         for s in syms:
-            f.write("%s %s%s\n" % (s, a.prefix, s))
+            f.write("%s %s\n" % (s, binds.get(s, a.prefix + s)))
+        for s, t in binds.items():   # binds of undefined references (per-instance externals)
+            if s not in syms:
+                f.write("%s %s\n" % (s, t))
     r = subprocess.run([a.objdump, "-h", a.inp], capture_output=True, text=True)
     ren = []
     for line in r.stdout.splitlines():

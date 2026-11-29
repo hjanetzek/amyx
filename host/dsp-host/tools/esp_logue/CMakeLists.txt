@@ -15,4 +15,13 @@ target_include_directories(amyx_logue_esp PRIVATE ${DSP_DIR})
 amyx_logue_build(TARGET amyx_logue_esp SRC ${AMYX_LOGUE_SRC} OUT_DESCRIPTORS descs IRAM
                  EXTRA_FLAGS -mlongcalls -fno-jump-tables -fno-tree-switch-conversion -fstrict-volatile-bitfields
                              -mdisable-hardware-atomics -fno-builtin-memcpy -fno-builtin-memset)
+# MI-based plugins (tulip/amyboard/dsp/mi), when fetched: the same flags
+set(mi_descs "")
+if(EXISTS ${DSP_DIR}/mi/src/eurorack/plaits/dsp/voice.h)
+  include(${DSP_DIR}/mi/mi.cmake)
+  amyx_mi_build(TARGET amyx_logue_esp OUT_DESCRIPTORS mi_descs
+                EXTRA_FLAGS -mlongcalls -fno-jump-tables -fno-tree-switch-conversion -fstrict-volatile-bitfields
+                            -mdisable-hardware-atomics -fno-builtin-memcpy -fno-builtin-memset)
+endif()
 file(WRITE ${CMAKE_BINARY_DIR}/descriptors.txt "${descs}\n")
+file(WRITE ${CMAKE_BINARY_DIR}/mi_descriptors.txt "${mi_descs}\n")

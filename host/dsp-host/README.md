@@ -157,6 +157,47 @@ too (`host_esp/kernels_iram.c`, SysEx `D Q`). Its cycles per call at n=32 go int
 with the median ESP/host ratio, and also print the min..max range. They are estimates: the
 cache, PSRAM and IRAM placement of the plugin differ from the kernels.
 
+## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
+
+`tulip/amyboard/dsp/mi/` builds two native plugins on Emilie Gillet's MIT eurorack code:
+`macro_osc` (24 synthesis models) and `modal_res` (6 resonator models, polyphony 1/2/4). The
+sources are fetched by `mi/fetch.sh` at pinned commits into `mi/src/` (gitignored), and
+`mi/NOTICE` has the license. `mi/mi.cmake` (`amyx_mi_build()`) compiles them into the host's
+static registry, ON automatically once fetched, and into the firmware the same way. It uses the
+logue pipeline: each instance is its own symbol-prefixed copy, so stmlib's globals are per
+instance, with a boot-state snapshot restored at every init. The const tables
+(`resources.cc`, stmlib `units.cc`) are compiled once. `mi/mi.list` sets the instance count;
+plugin names are `<name>_<k>`.
+
+- **macro_osc:**
+  - Params: model, coarse, harmonics/timbre/morph, fm/timbre/morph amounts, decay,
+    lpg_colour, level, env (ping, gate, drone), cv1/cv2 destination (timbre, morph, FM,
+    harmonics, level), route (main/aux → DAC L/R, main → DAC, or USB IN 1/2).
+  - Events: notes give V/oct (last-note priority) and the trigger; velocity sets the level.
+  - CV: 5 V = full scale, and FM is 1 V/oct. MIDI CCs reach any param through host maps.
+- **modal_res:**
+  - Params: structure, brightness, damping, position, coarse, model, polyphony, chord,
+    exciter (ADC L, USB OUT 3+4, internal), strum (notes, input onsets), in_gain, level, route
+    (add to DAC, insert, USB IN).
+  - Odd/even outputs go to L/R.
+  - The exciter input is clipped to ±1 like the module's codec; beyond full scale the FM voice
+    can go non-finite. A ±1e-20 anti-denormal offset replaces the Cortex-M flush-to-zero.
+  - Category modfx: resonating an input is its defining use.
+- **Chunking:** both render fixed 16-frame chunks through a FIFO. That adds 16 frames
+  (0.33 ms) of latency, and the output does not depend on the host block size. 16 means exactly
+  2 chunks per 32-frame block, so the cost per block is constant. The modules' own sizes (12 and
+  24) would alternate the number of chunks per block (worst block 1.12× and 1.5× the mean).
+- **Sample rate:** 48 kHz is native. `plaits/dsp/dsp.h` `kCorrectedSampleRate` (47872.34, the
+  module's STM32 clock error) is patched to 48000. At 44.1 kHz the note is retuned (+1.468
+  semitones) and time constants run 8.8 % slow (forced_48k in the description).
+- **Tests** (`amyx-dsp-test`, at 44.1k and 48k):
+  - pitch for the plain-fundamental models: note 57 = 220 Hz within 0.3 cents (all 24 models
+    are reported);
+  - Rings modal resonance: exact at 48 kHz;
+  - polyphony 4 vs 1;
+  - re-init reproducibility;
+  - instance independence, with ×2 lists via `-DAMYX_DSP_MI_LIST=`.
+
 ## Hosting Korg logue SDK v2 units
 
 NTS-1 mkII units (osc, modfx, delfx, revfx; logue SDK v2) run as amyx_dsp plugins through one

@@ -264,7 +264,12 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         Run x = run_plugin(p, 32, 2 * g_sr, sig_noise, prm);
         // bounded, not unity: all-max gain bands stack (biquad_eq all at max: 90 at 44.1k, 105 at
         // 48k on this noise); a blow-up is orders of magnitude beyond (or non-finite)
-        r.check(x.nonfinite == 0 && x.peak < 1000.0, nm, mn[mode], fmt("peak %.2f", x.peak));
+        std::string pv;
+        if (x.nonfinite || x.peak >= 1000.0)
+            for (auto &q : prm)
+                pv += fmt(" %s=%g", p->params[q.first].name, (double)q.second);
+        r.check(x.nonfinite == 0 && x.peak < 1000.0, nm, mn[mode],
+                fmt("peak %.2f, non-finite %llu", x.peak, (unsigned long long)x.nonfinite) + pv);
     }
     // ---- block-size independence
     {

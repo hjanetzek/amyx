@@ -22,7 +22,22 @@ set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IR
 # Default on (user decision 2026-11-29): bit-exact host/board plugin parity; costs
 # ~10-20% CPU per float-heavy plugin (biquad_eq +21%, mi_reverb +10%). 0 = allow FMA.
 set(AMYX_LOGUE 1 CACHE STRING "compile the logue units of tulip/amyboard/dsp/logue/logue.list (if fetched)")
+set(AMYX_MI 1 CACHE STRING "compile the MI plugins of tulip/amyboard/dsp/mi/mi.list (if fetched)")
+set(AMYX_MI_IRAM 0 CACHE STRING "MI plugin code in IRAM (macro_osc is ~86 KB)")
 set(AMYX_DSP_STRICT_FP 1 CACHE STRING "DSP plugins + slot host without FP contraction (-ffp-contract=off)")
+
+# Larger CPU caches are the default (user decision 2026-11-29, "until we run out of heap"):
+# sdkconfig.cache = 32 KB I-cache + 64 KB D-cache. Needed for the MI plugins while USB audio
+# streams (default caches: macro_osc spikes to 119-125 % of the block); costs internal SRAM
+# (runtime heap ~104 -> ~52 KB free). Override with -DSDKCONFIG_DEFAULTS="sdkconfig.defaults".
+# One sdkconfig per build dir (not the shared project-level ./sdkconfig), so build variants
+# don't leak settings into each other and a fresh build dir always starts from the defaults.
+if(NOT DEFINED SDKCONFIG)
+    set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
+endif()
+if(NOT DEFINED SDKCONFIG_DEFAULTS)
+    set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.cache")
+endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(amyboard_native)

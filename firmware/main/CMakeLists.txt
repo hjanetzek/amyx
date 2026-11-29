@@ -143,3 +143,25 @@ if(have_logue AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     file(CONFIGURE OUTPUT ${DSP_GEN}/amyx_dsp_registry.c CONTENT "${reg}")
     message(STATUS "DSP registry: ${nreg} plugins (${dsp_names} + logue ${logue_descs})")
 endif()
+
+# MI-based plugins (4f): Plaits macro_osc, Rings modal_res; per-instance prefixed copies,
+# only when fetched (tulip/amyboard/dsp/mi/fetch.sh). Not IRAM-placed wholesale (macro_osc
+# code is ~86 KB); AMYX_MI_IRAM=1 passes IRAM to mi.cmake.
+if(EXISTS ${DSP}/mi/src/eurorack AND AMYX_MI AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    include(${DSP}/mi/mi.cmake)
+    set(mi_opts)
+    if(AMYX_MI_IRAM)
+        list(APPEND mi_opts IRAM)
+    endif()
+    amyx_mi_build(TARGET ${COMPONENT_LIB} ${mi_opts} OUT_DESCRIPTORS mi_descs OUT_OBJECTS mi_objs
+                  EXTRA_FLAGS -mlongcalls -fno-jump-tables -fno-tree-switch-conversion -fstrict-volatile-bitfields
+                              -mdisable-hardware-atomics -fno-builtin-memcpy -fno-builtin-memset)
+    foreach(d ${mi_descs})
+        string(APPEND reg_logue "extern const amyx_dsp_plugin_t ${d};\n")
+        string(APPEND arr "&${d}, ")
+        math(EXPR nreg "${nreg} + 1")
+    endforeach()
+    set(reg "${reg_head}${reg_logue}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = { ${arr}0 };\nconst uint32_t amyx_dsp_registry_n = ${nreg};\n")
+    file(CONFIGURE OUTPUT ${DSP_GEN}/amyx_dsp_registry.c CONTENT "${reg}")
+    message(STATUS "DSP registry: ${nreg} plugins (+ mi ${mi_descs})")
+endif()

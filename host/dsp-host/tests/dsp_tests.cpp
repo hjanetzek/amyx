@@ -130,6 +130,13 @@ static void test_plugin(const amyx_dsp_plugin_t *p, bool third_party)
 //      unit_init(), e.g. the runtime's noise generator): A = _0 alone, B = _1 alone (first use
 //      of each: equal only if _1 doesn't see _0's state), then C0/C1 = both interleaved block by
 //      block with the same input (equal only if neither disturbs the other).
+// compiled as per-instance prefixed copies with a boot-state snapshot (logue units, MI plugins)
+static bool instanced(const amyx_dsp_plugin_t *p)
+{
+    return (p->license && !strncmp(p->license, "see logue/", 10)) ||
+           (p->description && strstr(p->description, "Emilie Gillet"));
+}
+
 struct Inst {
     const amyx_dsp_plugin_t *p;
     std::vector<float> mem, fmem;
@@ -166,7 +173,7 @@ static void test_instances(const std::vector<const amyx_dsp_plugin_t *> &list)
 {
     for (auto *a : list) {
         std::string n = a->name;
-        if (!a->license || strncmp(a->license, "see logue/", 10) || n.size() < 3 || n.substr(n.size() - 2) != "_0")
+        if (!instanced(a) || n.size() < 3 || n.substr(n.size() - 2) != "_0")
             continue;
         std::string base = n.substr(0, n.size() - 2);
         const amyx_dsp_plugin_t *b = nullptr;
@@ -222,7 +229,7 @@ static void test_reinit(const std::vector<const amyx_dsp_plugin_t *> &list)
     for (auto *a : list) {
         // compiled-in only: a run-time loaded logue:x.so keeps its state across re-inits (no
         // state snapshot there; every load is a fresh copy instead)
-        if (!a->license || strncmp(a->license, "see logue/", 10) || !strncmp(a->name, "logue_", 6))
+        if (!instanced(a) || !strncmp(a->name, "logue_", 6))
             continue;
         const int blocks = g_sr / 32;
         auto runit = [&](std::vector<float> &l, std::vector<float> &r, int note) {
@@ -301,6 +308,130 @@ static void test_logue_pitch(const std::vector<const amyx_dsp_plugin_t *> &list)
     }
 }
 
+// ---- MI-based plugins (tulip/amyboard/dsp/mi)
+// fundamental of l[s0, s0+N) by autocorrelation in [f*0.8, f*1.25], parabolic refinement
+static double pitch_ac(const std::vector<float> &l, size_t s0, size_t N, double f_exp)
+{
+    int lo = (int)(g_sr / (f_exp * 1.25)), hi = (int)(g_sr / (f_exp * 0.8)) + 1;
+    std::vector<double> ac((size_t)hi + 2, 0.0);
+    for (int lag = lo - 1; lag <= hi + 1; lag++)
+        for (size_t i = s0; i < s0 + N && i + (size_t)lag < l.size(); i++)
+            ac[(size_t)lag] += (double)l[i] * l[i + (size_t)lag];
+    int best = lo;
+    for (int lag = lo; lag <= hi; lag++)
+        if (ac[(size_t)lag] > ac[(size_t)best])
+            best = lag;
+    double y0 = ac[(size_t)best - 1], y1 = ac[(size_t)best], y2 = ac[(size_t)best + 1];
+    double d = (y0 - 2 * y1 + y2) != 0 ? 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2) : 0;
+    return g_sr / (best + d);
+}
+static double goertzel_db(const std::vector<float> &x, size_t s0, size_t N, double f)
+{
+    double w = 2 * M_PI * f / g_sr, c = 2 * cos(w), s1 = 0, s2 = 0;
+    for (size_t i = s0; i < s0 + N && i < x.size(); i++) {
+        double y = x[i] + c * s1 - s2;
+        s2 = s1;
+        s1 = y;
+    }
+    double pw = s1 * s1 + s2 * s2 - c * s1 * s2;
+    return 10 * log10(pw / ((double)N * N) + 1e-30);
+}
+
+static void test_mi(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *p : list) {
+        std::string nm = p->name;
+        if (nm.rfind("macro_osc", 0) == 0) {
+            // pitch per model: note 57 (220 Hz), drone (no envelope), 0.25..0.75 s. Strictly
+            // checked: the models with a plain fundamental at defaults; the others are reported
+            // (string machine: detuned ensemble; chiptune: arpeggiated chord; six-op/FM: ratios;
+            // chords, swarm, noise, percussion: by design)
+            static const bool strict[24] = {1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+                                            0, 0, 0, 0, 0, 0, 0, 0};
+            int im = param_index(p, "model"), ie = param_index(p, "env");
+            std::string rep;
+            for (int m = 0; m < 24; m++) {
+                Inst x;
+                std::vector<float> l, r;
+                if (!inst_init(x, p))
+                    break;
+                p->set_param(x.mem.data(), (uint32_t)im, (float)m);
+                p->set_param(x.mem.data(), (uint32_t)ie, 2.0f);
+                p->note_on(x.mem.data(), 57, 1.0f);
+                for (int k = 0; k < (int)(g_sr * 0.8 / 32); k++)
+                    inst_block(x, (uint64_t)k * 32, 0.0f, l, r);
+                double f = pitch_ac(l, g_sr / 4, g_sr / 2, 220.0), c = 1200 * log2(f / 220.0);
+                char b[96];
+                snprintf(b, sizeof b, "%d:%+.1fc ", m, c);
+                rep += b;
+                if (strict[m])
+                    check(fabs(c) < 3.0, p->name, ("pitch, model " + std::to_string(m) + ": note 57 = 220 Hz").c_str(),
+                          std::to_string(f) + " Hz (" + std::to_string(c) + " cents) at " + std::to_string(g_sr) + " Hz");
+            }
+            g_rep.info(p->name, "pitch per model (cents vs 220 Hz; models with chords/FM ratios/noise differ by design)", rep);
+        }
+        if (nm.rfind("modal_res", 0) == 0) {
+            int ix = param_index(p, "exciter"), imod = param_index(p, "model"), ipo = param_index(p, "polyphony"),
+                ida = param_index(p, "damping");
+            // resonance frequency: modal model (the string model adds a few cents of stiffness by
+            // design: +2..5 cents), internal exciter, note 57 strummed; spectral peak (Goertzel
+            // scan +-50 cents in 0.1 cent steps over 1 s)
+            {
+                Inst x;
+                std::vector<float> l, r;
+                inst_init(x, p);
+                p->set_param(x.mem.data(), (uint32_t)ix, 2.0f);
+                p->set_param(x.mem.data(), (uint32_t)imod, 0.0f);
+                p->set_param(x.mem.data(), (uint32_t)param_index(p, "structure"), 0.0f);
+                p->set_param(x.mem.data(), (uint32_t)ida, 0.8f);
+                p->note_on(x.mem.data(), 57, 1.0f);
+                for (int k = 0; k < (int)(g_sr * 1.3 / 32); k++)
+                    inst_block(x, (uint64_t)k * 32, 0.0f, l, r);
+                double best = -1e9, bc = 0;
+                for (double c = -50; c <= 50; c += 0.1) {
+                    double e = goertzel_db(l, g_sr / 5, g_sr, 220.0 * pow(2.0, c / 1200));
+                    if (e > best) {
+                        best = e;
+                        bc = c;
+                    }
+                }
+                check(fabs(bc) < 1.0, p->name, "modal model: note 57 resonates at 220 Hz",
+                      std::to_string(220.0 * pow(2.0, bc / 1200)) + " Hz (" + std::to_string(bc) + " cents) at " +
+                          std::to_string(g_sr) + " Hz");
+            }
+            // polyphony: strum notes 48, 55, 62, 69 (0.25 s apart); after the 4th, is note 48 (130.8 Hz)
+            // still sounding? poly 4: yes, poly 1: no (each strum takes over the one voice)
+            double e48[2], e69[2];
+            for (int pi = 0; pi < 2; pi++) {
+                Inst x;
+                std::vector<float> l, r;
+                inst_init(x, p);
+                p->set_param(x.mem.data(), (uint32_t)ix, 2.0f);
+                p->set_param(x.mem.data(), (uint32_t)imod, 0.0f);
+                p->set_param(x.mem.data(), (uint32_t)ida, 0.8f);
+                p->set_param(x.mem.data(), (uint32_t)ipo, pi ? 2.0f : 0.0f);
+                const int nn[4] = {48, 55, 62, 69};
+                int step = (int)(g_sr / 4 / 32);
+                for (int k = 0; k < step * 5; k++) {
+                    if (k % step == 0 && k / step < 4)
+                        p->note_on(x.mem.data(), (uint8_t)nn[k / step], 1.0f);
+                    inst_block(x, (uint64_t)k * 32, 0.0f, l, r);
+                }
+                size_t s0 = (size_t)(step * 4 * 32) + g_sr / 20, N = g_sr / 6;
+                std::vector<float> mono(l.size());
+                for (size_t i = 0; i < l.size(); i++)
+                    mono[i] = l[i] + r[i];
+                e48[pi] = goertzel_db(mono, s0, N, 440.0 / 8 * pow(2.0, (48 - 33) / 12.0));
+                e69[pi] = goertzel_db(mono, s0, N, 440.0);
+            }
+            check(e48[1] - e69[1] > -30.0 && e48[0] - e69[0] < e48[1] - e69[1] - 20.0, p->name,
+                  "polyphony: an earlier note keeps ringing with 4 voices, not with 1",
+                  "note 48 vs note 69 after the 4th strum: poly 1 " + std::to_string(e48[0] - e69[0]) + " dB, poly 4 " +
+                      std::to_string(e48[1] - e69[1]) + " dB");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<const amyx_dsp_plugin_t *> list;
@@ -334,6 +465,7 @@ int main(int argc, char **argv)
     test_instances(list);
     test_reinit(list);
     test_logue_pitch(list);
+    test_mi(list);
     for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
         test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);

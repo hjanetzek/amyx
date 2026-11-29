@@ -1,0 +1,36 @@
+Third-party code used by the MI-based plugins (tulip/amyboard/dsp/mi: macro_osc, modal_res)
+===========================================================================================
+
+None of it is vendored in this repository: fetch.sh fetches it at pinned commits into src/
+(gitignored), and the build compiles it from there (patched header/table copies go to the build
+directory). Builds that include these plugins must carry this notice.
+
+pichenettes/eurorack -- https://github.com/pichenettes/eurorack
+  @ f4cfa7697095a28d292bff758beb51deb49b5a86
+  Used: plaits/dsp/**, plaits/resources.*, plaits/user_data.h (desktop TEST variant),
+        rings/dsp/**, rings/resources.*
+  pichenettes/stmlib -- https://github.com/pichenettes/stmlib
+  @ e3bd7c9cc00e4364166f9905c0509b6ffd0535ec
+  Used: stmlib.h, dsp/* (units.cc, headers), utils/random.cc, utils/*.h
+
+  MIT License. Copyright 2012-2021 Emilie Gillet (emilie.o.gillet@gmail.com). Every compiled
+  file carries the MIT notice in its header; the repository README states "Code (STM32F
+  projects): MIT license" (the AVR projects, which are GPL-3.0, are not used).
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+  and associated documentation files (the "Software"), to deal in the Software without
+  restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions: The above copyright
+  notice and this permission notice shall be included in all copies or substantial portions of
+  the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+
+Trademark: per the eurorack README's guidelines for derivative works, the names of the original
+modules and of their maker are not used for these plugins (macro_osc, modal_res).
+
+Our own files here (macro_osc.cc, modal_res.cc, mi_glue.h, mi_common.c, mi.cmake, tools/*) are MIT.

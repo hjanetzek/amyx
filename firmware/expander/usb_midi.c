@@ -93,6 +93,13 @@ static inline uint32_t rget(uint32_t *buf, uint32_t n, ridx_t *r) {
     return v;
 }
 
+// The SysEx control channel runs in this task, incl. the DSP slot host's loads
+// (plugin init + cost measurement run plugin code here): native builds need more.
+#if AMYX_HAVE_AMY
+#define USB_MIDI_TASK_STACK 4096
+#else
+#define USB_MIDI_TASK_STACK 12288
+#endif
 static TaskHandle_t midi_task_handle;
 static TaskHandle_t din_task_handle;
 
@@ -803,7 +810,7 @@ void usb_midi_start(void) {
         for (int c = 0; c < AMYX_MIDI_CABLES; c++) {
             stream_mutex[c] = xSemaphoreCreateRecursiveMutex();
         }
-        xTaskCreatePinnedToCore(usb_midi_task, "usb_midi", 4096, NULL, ESP_TASK_PRIO_MAX - 3, &midi_task_handle, 0);
+        xTaskCreatePinnedToCore(usb_midi_task, "usb_midi", USB_MIDI_TASK_STACK, NULL, ESP_TASK_PRIO_MAX - 3, &midi_task_handle, 0);
         xTaskCreatePinnedToCore(din_tx_task, "din_tx", 2048, NULL, ESP_TASK_PRIO_MAX - 4, &din_task_handle, 0);
     }
 }

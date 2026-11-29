@@ -1,0 +1,6 @@
+# MI-based amyx_dsp plugins (Emilie Gillet's MIT eurorack code, fetched by fetch.sh), compiled
+# into the plugin registries (host harness and native firmware) by mi.cmake.
+# <name> <family: plaits|rings> <glue source> <instances>
+# Each instance k = 0..instances-1 is its own symbol-prefixed copy: amyx_dsp_plugin_<name>_<k>.
+macro_osc  plaits  macro_osc.cc  1
+modal_res  rings   modal_res.cc  1

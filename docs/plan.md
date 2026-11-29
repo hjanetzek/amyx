@@ -771,11 +771,21 @@ without a display (no video subsystem).
 - Quality through the analog loop: **48k THD+N −63.5 dB / noise −91.9 dBFS vs 44.1k −63.6 / −91.0**, so no visible jitter sidebands.
 - **48 kHz is the default** (user decision); 44.1k stays as a build option, byte-identical to before.
 - **Open:** S/PDIF out unverified at 48k; a DAC-only measurement via the Scarlett (optional); runtime switching of both rates via one UAC2 clock (optional). |
-| **4f. MI-based plugins: macro oscillator (Plaits) and modal resonator (Rings)** (started 2026-11-29) | Native `amyx_dsp` plugins from Mutable Instruments' MIT code (pichenettes/eurorack + stmlib), fetched at pinned commits like the logue sources (NOTICE, not vendored), with no MI trademarks in plugin names (e.g. `macro_osc`, `modal_res`). They use the full I/O that logue can't offer:
+| **4f. MI-based plugins: macro oscillator (Plaits) and modal resonator (Rings)** ✅ (2026-11-29; modal_res headroom pending) | Native `amyx_dsp` plugins from Mutable Instruments' MIT code (pichenettes/eurorack + stmlib), fetched at pinned commits like the logue sources (NOTICE, not vendored), with no MI trademarks in plugin names (e.g. `macro_osc`, `modal_res`). They use the full I/O that logue can't offer:
 - **Plaits:** all models and params; V/oct via notes; timbre/morph/FM modulation from CV in 1/2 or MIDI; trigger/level from note-on/velocity; main/aux → DAC L/R or USB IN.
 - **Rings:** structure/brightness/damping/position/frequency/model/polyphony; exciter from ADC or USB OUT; strum from notes/triggers; odd/even → stereo.
 
-48 kHz native (MI's own rate); sub-block handling for MI's internal block sizes inside our 32-frame blocks; developed host-first with `amyx-dsp` (check, esp-lint, bench). Optional quick comparison: an existing logue port (e.g. eurorack-prologue) through the logue adapter. | Both pass `amyx-dsp check` and esp-lint (no FAIL); board budget at 48k/32 measured (inline or core-0 worker), with a soak clean; host↔board parity bit-exact with strict FP; CV/MIDI modulation and the Rings audio exciter demonstrated on the board |
+48 kHz native (MI's own rate); sub-block handling for MI's internal block sizes inside our 32-frame blocks; developed host-first with `amyx-dsp` (check, esp-lint, bench). Optional quick comparison: an existing logue port (e.g. eurorack-prologue) through the logue adapter. | Both pass `amyx-dsp check` and esp-lint (no FAIL); board budget at 48k/32 measured (inline or core-0 worker), with a soak clean; host↔board parity bit-exact with strict FP; CV/MIDI modulation and the Rings audio exciter demonstrated on the board **Done:**
+- `tulip/amyboard/dsp/mi/`: eurorack f4cfa76 + stmlib e3bd7c9 (MIT, fetched, NOTICE); `macro_osc` (24 models) and `modal_res` (6 models, poly 1/2/4).
+- Per-instance pipeline (prefix + boot snapshot); 16-frame chunk FIFO (+0.33 ms); native 48 kHz.
+- CV → timbre/morph and the Rings exciter (ADC, USB 3/4, internal) demonstrated on the board.
+- **Bit-exact host ↔ board** for all macro_osc models tried (ping/gate) and for modal_res poly 1/4 internal exciter. USB 3/4 exciter runs differ only in blocks with worker misses.
+- Board cost at 48k/32 (MI in flash):
+  - macro_osc 19–28% mean inline, string max 50%;
+  - modal_res 61% mean on the core-0 worker, peaks 68–82% against the 85% limit, so 1–2 misses per 3 s run → optimisation next.
+- **Big caches (32 KB I + 64 KB D) are now the native default** ("until we run out of heap"; heap about 104 → 52 KB free), and each build dir gets its own sdkconfig.
+- The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
+- Host estimates are about 2× low for MI (flash/PSRAM effects). |
 | **4b (overall)** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
 | **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 

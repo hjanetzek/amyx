@@ -1,0 +1,7 @@
+# Larger caches, applied by default via CMakeLists.txt SDKCONFIG_DEFAULTS (Phase 4f): 32 KB
+# I-cache, 64 KB D-cache, 64-byte D-cache lines (the 64-byte I-cache line setting doesn't take).
+# Costs 16 KB IRAM + 32 KB DRAM of internal SRAM.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_LINE_64B=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
