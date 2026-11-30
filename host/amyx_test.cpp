@@ -587,6 +587,8 @@ static int cmd_dsp(Args &a)
     Common c(a);
     int core = a.geti("core", -1);   // -1: the plugin's profile
     bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset"), meas = a.has("measure");
+    std::string out_opt = a.get("out", "capture.wav");   // dsp capture
+    int timeout_s = a.geti("timeout", 0);               // dsp raw / capture
     if (!a.check("dsp") || !c.ok)
         return 1;
     std::string sub = a.pos.size() > 1 ? a.pos[1] : "status";
@@ -628,6 +630,50 @@ static int cmd_dsp(Args &a)
         print_dsp_status(ctl.dsp_status());
         return 0;
     }
+    if (sub == "capture" && a.pos.size() >= 4) {   // dsp capture <plugin> <blocks> [tokens] --out f.wav: D T cap=1 + reads
+        std::string t = "T " + arg(2) + " " + arg(3) + " cap=1";
+        for (size_t i = 4; i < a.pos.size(); i++)
+            t += " " + a.pos[i];
+        std::string outf = out_opt;
+        auto t0 = std::chrono::steady_clock::now();
+        std::string r = ctl.request('D', t, std::chrono::milliseconds((timeout_s ? timeout_s : 300) * 1000));
+        if (r.rfind("error", 0) == 0) {
+            fprintf(stderr, "%s\n", r.c_str());
+            return 1;
+        }
+        amyx::KeyValues kv = amyx::parse_kv(r);
+        unsigned long total = strtoul(kv["cap"].c_str(), nullptr, 10);
+        std::vector<float> d;
+        d.reserve(2 * total);
+        for (unsigned long f = 0; f < total;) {
+            amyx::KeyValues rk = amyx::parse_kv(ctl.request('D', "T read " + std::to_string(f) + " 120", std::chrono::milliseconds(5000)));
+            unsigned long n = strtoul(rk["n"].c_str(), nullptr, 10);
+            const std::string &hx = rk["d"];
+            if (!n || hx.size() < n * 16)
+                throw std::runtime_error("capture: bad read at frame " + std::to_string(f));
+            for (unsigned long i = 0; i < 2 * n; i++) {
+                uint32_t u = 0;
+                for (int b = 0; b < 4; b++)
+                    u |= (uint32_t)strtoul(hx.substr(i * 8 + b * 2, 2).c_str(), nullptr, 16) << (8 * b);
+                float x;
+                memcpy(&x, &u, 4);
+                d.push_back(x);
+            }
+            f += n;
+        }
+        FILE *fo = fopen(outf.c_str(), "wb");   // WAV, IEEE float, 2 ch, 48 kHz
+        uint32_t datab = (uint32_t)(d.size() * 4), rate = 48000;
+        auto w32 = [&](uint32_t v) { fwrite(&v, 4, 1, fo); };
+        auto w16 = [&](uint16_t v) { fwrite(&v, 2, 1, fo); };
+        fwrite("RIFF", 1, 4, fo); w32(36 + datab); fwrite("WAVEfmt ", 1, 8, fo); w32(16); w16(3); w16(2); w32(rate);
+        w32(rate * 8); w16(8); w16(32); fwrite("data", 1, 4, fo); w32(datab);
+        fwrite(d.data(), 4, d.size(), fo);
+        fclose(fo);
+        printf("  %s: %lu frames -> %s (%s, %.1f s)\n", arg(2).c_str(), total, outf.c_str(), kv["hash"].c_str(),
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        ctl.request('D', "T free");
+        return 0;
+    }
     if (sub == "rtt") {   // dsp rtt [N]: SysEx control round trips (host -> usb_midi task -> reply), us
         int n = a.pos.size() > 2 ? atoi(arg(2).c_str()) : 200;
         std::vector<double> v;
@@ -646,7 +692,7 @@ static int cmd_dsp(Args &a)
         std::string t;
         for (size_t i = 2; i < a.pos.size(); i++)
             t += (t.empty() ? "" : " ") + a.pos[i];
-        printf("%s\n", ctl.request('D', t, std::chrono::milliseconds(a.geti("timeout", 120) * 1000)).c_str());
+        printf("%s\n", ctl.request('D', t, std::chrono::milliseconds((timeout_s ? timeout_s : 120) * 1000)).c_str());
         return 0;
     }
     if (sub == "load" && a.pos.size() >= 4) {

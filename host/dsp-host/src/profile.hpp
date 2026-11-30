@@ -26,5 +26,6 @@ std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned blo
 
 int cmd_profile(const ProfileOpts &o);                       // the board runner
 int bench_stimulus(const ProfileOpts &o, const std::string &calib);   // the same stimulus on the host
+int render_stimulus(const ProfileOpts &o, const std::string &out);    // ... rendered to WAV(s)
 
 } // namespace amyx_dsp

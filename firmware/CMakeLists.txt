@@ -26,7 +26,8 @@ set(AMYX_MI 1 CACHE STRING "compile the MI plugins of tulip/amyboard/dsp/mi/mi.l
 set(AMYX_MI_IRAM 0 CACHE STRING "all MI plugin code in IRAM (macro_osc is ~86 KB)")
 set(AMYX_MI_IRAM_UNITS "" CACHE STRING "MI units whose code goes to IRAM, e.g. modal_res")
 set(AMYX_LOGUE_STATE_PSRAM "" CACHE STRING "logue units whose zero-initialized state goes to PSRAM (.ext_ram.bss; needs sdkconfig.extbss), e.g. pluck")
-set(AMYX_DSP_STRICT_FP 1 CACHE STRING "DSP plugins + slot host without FP contraction (-ffp-contract=off)")
+set(AMYX_DSP_STRICT_FP 1 CACHE STRING "legacy: 1 = AMYX_DSP_FP_MODE strict, 0 = contract (used when AMYX_DSP_FP_MODE is empty)")
+set(AMYX_DSP_FP_MODE "" CACHE STRING "FP flags of all DSP code (plugins, MI, logue, adapter, kernels, slot host): strict (-ffp-contract=off, bit-exact with the host) | contract (-ffp-contract=fast: madd.s/msub.s) | fast (-ffast-math -fno-finite-math-only)")
 
 # Larger CPU caches are the default (user decision 2026-11-29, "until we run out of heap"):
 # sdkconfig.cache = 32 KB I-cache + 64 KB D-cache. Needed for the MI plugins while USB audio

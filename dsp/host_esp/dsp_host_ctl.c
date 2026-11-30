@@ -886,9 +886,39 @@ static int test_fp(const char *t, char *out, size_t outlen) {
 // busses zeroed, background() run until it returns 0 (synchronous), then process() -- or with
 // split=1 num_parts/process_part (in part order)/process_mix. FNV-1a over the out busses' float
 // bits (bus 0..NUM_OUT-1, frame 0..B-1) -> "b<k>=<hash>" every 100 blocks (cumulative).
+// D T ... cap=1: the rendered DAC L/R (out busses 0/1) as float32, kept in PSRAM for D T read
+static float *tcap;
+static uint32_t tcap_frames;
+
+// T read <frame> [<count>]: interleaved L,R float32 (little-endian) as hex, <= 120 frames per reply
+static int test_read(const char *t, char *out, size_t outlen) {
+    size_t n = 0;
+    char *e;
+    uint32_t f = (uint32_t)strtoul(t, &e, 10), cnt = (uint32_t)strtoul(e, NULL, 10);
+    if (!tcap) { snprintf(out, outlen, "error: no capture (D T <plugin> <blocks> cap=1)"); return -1; }
+    if (!cnt || cnt > 120) cnt = 120;
+    if (f > tcap_frames) f = tcap_frames;
+    if (f + cnt > tcap_frames) cnt = tcap_frames - f;
+    APPEND("f=%lu;n=%lu;total=%lu;d=", (unsigned long)f, (unsigned long)cnt, (unsigned long)tcap_frames);
+    for (uint32_t i = 0; i < 2 * cnt && n + 9 < outlen; i++) {
+        uint32_t u = fbits(tcap[2 * f + i]);
+        APPEND("%02lx%02lx%02lx%02lx", (unsigned long)(u & 255), (unsigned long)((u >> 8) & 255),
+               (unsigned long)((u >> 16) & 255), (unsigned long)(u >> 24));
+    }
+    return 0;
+}
+
 static int test_cmd(const char *t, char *out, size_t outlen) {
     size_t n = 0;
     if (!strncmp(t, "fp", 2)) return test_fp(t + 2, out, outlen);
+    if (!strncmp(t, "read", 4)) return test_read(t + 4, out, outlen);
+    if (!strncmp(t, "free", 4)) {
+        heap_caps_free(tcap);
+        tcap = NULL;
+        tcap_frames = 0;
+        snprintf(out, outlen, "ok");
+        return 0;
+    }
     char name[32];
     int k = 0;
     while (t[k] && t[k] != ' ' && k < 31) { name[k] = t[k]; k++; }
@@ -899,6 +929,13 @@ static int test_cmd(const char *t, char *out, size_t outlen) {
     uint32_t blocks = (uint32_t)strtoul(a, (char **)&a, 10);
     if (!blocks) blocks = 2000;
     int split = opt_int(t, "split=", 0), dump = opt_int(t, "dump=", -1);
+    int cap = opt_int(t, "cap=", 0), notes = opt_int(t, "notes=", 0);   // notes=<period blocks>
+    if (cap) {
+        heap_caps_free(tcap);
+        tcap_frames = 0;
+        tcap = heap_caps_malloc(sizeof(float) * 2 * DSP_B * blocks, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!tcap) { snprintf(out, outlen, "error: T cap: no PSRAM for %lu blocks", (unsigned long)blocks); return -1; }
+    }
     if (split && (p->api_version < 6 || !p->num_parts)) { snprintf(out, outlen, "error: '%s' has no v6 parts", name); return -1; }
     if (p->flags & AMYX_DSP_FLAG_SINGLETON) {
         for (int j = 0; j < DSP_SLOTS; j++)
@@ -966,6 +1003,12 @@ static int test_cmd(const char *t, char *out, size_t outlen) {
             io.cv_in[0] = io.cv_in[1] = 0.0f;
             io.cv_out[0] = io.cv_out[1] = NAN;
             io.frame = (uint64_t)blk * DSP_B;
+            if (notes > 0 && p->note_on) {   // note 48 + 7k mod 24 on at k*period, off at k*period + period/2
+                uint32_t kq = blk / (uint32_t)notes, ph = blk % (uint32_t)notes;
+                uint8_t note = (uint8_t)(48 + (kq * 7) % 24);
+                if (ph == 0) p->note_on(mem, note, 0.8f);
+                else if (ph == (uint32_t)notes / 2 && p->note_off) p->note_off(mem, note);
+            }
             if (p->background)
                 for (int g = 0; g < 100000 && p->background(mem); g++) {
                 }
@@ -979,6 +1022,11 @@ static int test_cmd(const char *t, char *out, size_t outlen) {
             }
             for (int b = 0; b < AMYX_DSP_NUM_OUT; b++)
                 for (uint32_t i = 0; i < DSP_B; i++) h = fnv_word(h, fbits(o[b][i]));
+            if (cap && tcap)
+                for (uint32_t i = 0; i < DSP_B; i++) {
+                    tcap[2 * (blk * DSP_B + i)] = o[AMYX_DSP_OUT_DAC_L][i];
+                    tcap[2 * (blk * DSP_B + i) + 1] = o[AMYX_DSP_OUT_DAC_R][i];
+                }
             if ((int)blk == dump) {
                 APPEND("dump%lu=", (unsigned long)blk);
                 for (uint32_t i = 0; i < DSP_B; i += 4) APPEND("%s%08lx", i ? "," : "", (unsigned long)fbits(o[0][i]));
@@ -987,8 +1035,9 @@ static int test_cmd(const char *t, char *out, size_t outlen) {
             if ((blk + 1) % 100 == 0) APPEND("b%lu=%08lx;", (unsigned long)(blk + 1), (unsigned long)h);
             if ((blk & 3) == 3) vTaskDelay(1);   // core 0's lower tasks (I2C) keep running
         }
-        APPEND("plugin=%s;blocks=%lu;split=%d;hash=%08lx;ms=%lu", name, (unsigned long)blocks, split, (unsigned long)h,
-               (unsigned long)((esp_timer_get_time() - t0) / 1000));
+        if (cap && tcap) tcap_frames = blocks * DSP_B;
+        APPEND("plugin=%s;blocks=%lu;split=%d;hash=%08lx;ms=%lu;cap=%lu", name, (unsigned long)blocks, split, (unsigned long)h,
+               (unsigned long)((esp_timer_get_time() - t0) / 1000), (unsigned long)tcap_frames);
     }
 done:
     if (p->reset && mem) { /* plugin state is discarded with mem */ }
@@ -1091,6 +1140,10 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                                (unsigned long)pr->part_sp99, (unsigned long)pr->mix, (unsigned long)pr->mix_sp99);
                 }
             }
+#ifndef AMYX_DSP_FP_MODE_STR
+#define AMYX_DSP_FP_MODE_STR "strict"
+#endif
+            APPEND(";fp=%s", AMYX_DSP_FP_MODE_STR);   // the DSP code's FP mode (AMYX_DSP_FP_MODE)
             APPEND(";profiles=%s;wdelay=%d(%s)", amyx_dsp_profile_file[0] ? amyx_dsp_profile_file : "none",
                    dsp_worker_depth, dsp_wdelay_manual ? "manual" : "profile");
             APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;mem_free=%u;fast=%u;fast_free=%u;psram=%d", DSP_SLOTS, DSP_B,

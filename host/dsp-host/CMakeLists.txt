@@ -28,7 +28,29 @@ get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
 # round the same way; the firmware must use it for the plugins too (bit-exact parity, see README)
 # Packagers' CFLAGS (e.g. -O3 -funsafe-math-optimizations / -ffast-math) must not reach the DSP code:
 # they break host/board/LV2 bit-exactness. Target options come after CMAKE_<LANG>_FLAGS, so these win.
-set(AMYX_FP_STRICT -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
+# AMYX_DSP_FP_MODE (as the firmware's, tulip/amyboard-native): strict (default: bit-exact with the
+# board) | contract (-ffp-contract=fast; x86 adds -mfma, else there is nothing to fuse) | fast
+# (-ffast-math -fno-finite-math-only: cv_out uses NaN for "not set"; note: linking with -ffast-math
+# sets FTZ/DAZ on x86, which the ESP32-S3 doesn't have). Sets AMYX_DSP_FP_FLAGS, which mi.cmake and
+# logue.cmake use too. Non-strict modes are for measuring the deviation (amyx-dsp diff), not parity.
+set(AMYX_DSP_FP_MODE strict CACHE STRING "FP flags of the DSP code: strict | contract | fast")
+option(AMYX_DSP_FP_HOST_FMA "contract/fast on x86: -mfma (hardware FMA, as the ESP's madd.s)" ON)
+if(AMYX_DSP_FP_MODE STREQUAL "strict")
+  set(AMYX_DSP_FP_FLAGS -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
+elseif(AMYX_DSP_FP_MODE STREQUAL "contract")
+  set(AMYX_DSP_FP_FLAGS -ffp-contract=fast -fno-fast-math)
+elseif(AMYX_DSP_FP_MODE STREQUAL "fast")
+  set(AMYX_DSP_FP_FLAGS -ffast-math -fno-finite-math-only)
+else()
+  message(FATAL_ERROR "AMYX_DSP_FP_MODE=${AMYX_DSP_FP_MODE}: strict | contract | fast")
+endif()
+if(NOT AMYX_DSP_FP_MODE STREQUAL "strict" AND AMYX_DSP_FP_HOST_FMA AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
+  list(APPEND AMYX_DSP_FP_FLAGS -mfma)
+endif()
+if(NOT AMYX_DSP_FP_MODE STREQUAL "strict")
+  message(STATUS "amyx-dsp: FP mode ${AMYX_DSP_FP_MODE} (${AMYX_DSP_FP_FLAGS}): not bit-exact with the board's strict build")
+endif()
+set(AMYX_FP_STRICT ${AMYX_DSP_FP_FLAGS})   # (historical name)
 add_compile_options(${AMYX_FP_STRICT})   # every target below, incl. MI/logue glue and units
 set(PLUGIN_FLAGS -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror ${AMYX_FP_STRICT})
 if(AMYX_DSP_SANITIZE)
@@ -210,7 +232,7 @@ if(AMYX_DSP_REALTIME)
   if(NOT TARGET amyx)
     message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from tools/amyboard-usbif (or -DAMYX_DSP_REALTIME=OFF)")
   endif()
-  add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp)
+  add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp src/metric.cpp)
   target_include_directories(amyx-dsp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2)
   # profiles/ and the stimulus scripts (4g); overridable with --dsp-dir
   target_compile_definitions(amyx-dsp PRIVATE AMYX_DSP_DIR="${DSP_DIR}")

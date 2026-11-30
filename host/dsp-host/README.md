@@ -45,6 +45,56 @@ make -C tools/amyboard-usbif esp-lint                              # ESP32-S3 cr
 Examples: `biquad_eq` (4-band EQ, smoothed, presets), `am_reverb` (Clouds/Rings reverb, int16
 tanks, `mem` and `fast_mem`), `gain` (the firmware agent's test plugin).
 
+### FP modes and the deviation metric
+
+`-DAMYX_DSP_FP_MODE=strict|contract|fast` selects the floating-point flags of all DSP code: the
+plugins, the MI and logue builds, the adapters, and the harness. The firmware has the same knob,
+in `tulip/amyboard-native`.
+- `strict` (the default): `-ffp-contract=off -fno-fast-math`, bit-exact between board and host.
+- `contract`: `-ffp-contract=fast`, which on the ESP fuses into `madd.s`/`msub.s`. On x86 the
+  host adds `-mfma` (`AMYX_DSP_FP_HOST_FMA`), because x86 otherwise has nothing to fuse into.
+- `fast`: `-ffast-math -fno-finite-math-only`. Finite math must stay off: the hosts use NaN for
+  "cv_out not set" and test it with `isnan`, in the firmware's slot host, `SlotHost` and the LV2
+  wrapper. The plugins themselves test for NaN or infinity nowhere, and neither do the
+  Rings/Plaits/stmlib or logue sources. On x86, linking with `-ffast-math` also enables
+  FTZ/DAZ, which the ESP32-S3 lacks.
+
+Non-strict builds aren't bit-exact. They exist to measure the deviation:
+- `amyx-dsp render --all --out DIR/` renders every plugin's profile stimulus (the typical and
+  stress phases, with deterministic input) to float WAVs.
+- `amyx-dsp diff REFDIR TESTDIR` prints one row per plugin; `diff REF.wav TEST.wav` prints the
+  full report.
+- `compare --metric` computes the same metrics for board against host strict, on compare's
+  sample-aligned capture.
+
+The metrics:
+- **Null residual:** peak and RMS of test − ref in dBFS, and its RMS relative to the signal.
+- **Long-term spectrum:** a Welch estimate in 1/3-octave bands, with the max and mean |ΔdB| over
+  the bands within 80 dB of the reference's loudest band.
+- **Loudness:** BS.1770 K-weighted, ungated, as a difference in LU; plus the plain RMS difference.
+- **Spectral centroid** shift.
+- **Sanity:** NaN/inf, subnormals, DC offset, blow-up.
+
+Verdicts and why:
+- **inaudible (null):** residual below −90 dBFS, or 90 dB below the signal, and band max under
+  0.1 dB. That is under the 16-bit noise floor, so nothing can be heard regardless of character.
+  It is the criterion for linear plugins (gain, EQ, the delays at fixed settings), where a sample
+  null is meaningful.
+- **inaudible (spectral):** band max under 0.5 dB, band mean under 0.2 dB, loudness within
+  0.1 LU, centroid within 1 %. This is for chaotic plugins: feedback with modulation or
+  quantization (the reverbs' int16 tanks with LFO-read delays, resonators, FM, Plaits engines),
+  where any rounding change makes the sample-wise output diverge while it sounds the same. The
+  limits sit below the usual just-noticeable differences: about 0.5–1 dB for narrow-band level,
+  about 0.5–1 LU for loudness, and several percent for brightness.
+- **borderline:** band max under 1 dB and loudness within 0.3 LU: listen.
+- **audible?:** anything worse, or a failed sanity check.
+
+The metric was validated on pluck_0's render:
+- a +0.1 dB gain change gives 0.100 dB in every band and +0.100 LU (borderline);
+- a 1-sample delay fails the null test but its spectrum is identical (inaudible, spectral);
+- −100 dBFS of added noise gives inaudible (null);
+- a 10x level jump is flagged as a blow-up.
+
 ### Voice-parallel parts (API v6, Phase 4i)
 
 A plugin whose block splits into independent parts, such as voices, can have them rendered on

@@ -53,7 +53,10 @@ function(amyx_logue_build)
   # -fsingle-precision-constant, -fno-use-cxa-atexit: as the logue SDK's own unit Makefiles
   # (units are written for them: e.g. pluck's 2 * M_PI / x would be soft double otherwise);
   # -ffp-contract=off: bit-exact host/ESP parity (strict FP, as the firmware's plugins)
-  set(unit_flags -O2 -ffp-contract=off -fsingle-precision-constant -ffunction-sections -fdata-sections -w -include stddef.h)
+  if(NOT DEFINED AMYX_DSP_FP_FLAGS)   # the FP mode (strict: bit-exact host/ESP parity)
+    set(AMYX_DSP_FP_FLAGS -ffp-contract=off)
+  endif()
+  set(unit_flags -O2 ${AMYX_DSP_FP_FLAGS} -fsingle-precision-constant -ffunction-sections -fdata-sections -w -include stddef.h)
   set(cxx_flags -fno-exceptions -fno-rtti -fno-use-cxa-atexit)
 
   # shared runtime (once)
@@ -85,7 +88,7 @@ function(amyx_logue_build)
   set_source_files_properties(${rt_shared} PROPERTIES
     INCLUDE_DIRECTORIES "${inc}" COMPILE_OPTIONS "${unit_flags};${L_EXTRA_FLAGS}")
   set_source_files_properties(${AMYX_LOGUE_DIR}/logue_adapter.c PROPERTIES INCLUDE_DIRECTORIES "${inc}"
-    COMPILE_OPTIONS "-std=c99;-O2;-ffp-contract=off;-ffunction-sections;-fdata-sections;-Wall;-Wextra;-Wdouble-promotion;${L_EXTRA_FLAGS}")
+    COMPILE_OPTIONS "-std=c99;-O2;${AMYX_DSP_FP_FLAGS};-ffunction-sections;-fdata-sections;-Wall;-Wextra;-Wdouble-promotion;${L_EXTRA_FLAGS}")
   target_sources(${L_TARGET} PRIVATE ${rt_shared} ${AMYX_LOGUE_DIR}/logue_adapter.c)
   target_include_directories(${L_TARGET} PRIVATE ${AMYX_LOGUE_DIR} ${sdk}/platform/nts-1_mkii/common)
 

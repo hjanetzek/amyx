@@ -15,6 +15,9 @@
 //
 // Stimulus: tulip/amyboard/dsp/profiles/stimulus/<fx|osc|util>.txt (script) + stim_audio().
 #include "profile.hpp"
+#include "wav.hpp"
+
+#include <sys/stat.h>
 
 #include "checks.hpp"
 #include "schedule.hpp"
@@ -785,6 +788,63 @@ int cmd_profile(const ProfileOpts &o)
 }
 
 // ------------------------------------------------------------------- host side
+
+// the profile stimulus rendered to a WAV (DAC L/R, float32), deterministic: the reference/test
+// renders for `amyx-dsp diff` (FP-mode deviation, 2026-11-30). out: a file for one plugin, else a
+// directory (<dir>/<plugin>.wav per plugin).
+int render_stimulus(const ProfileOpts &o, const std::string &out)
+{
+    std::vector<std::string> names = o.plugins;
+    if (names.empty() || o.all) {
+        names.clear();
+        for (auto *p : registry())
+            if (strcmp(p->name, "burn"))
+                names.push_back(p->name);
+    }
+    bool dir = names.size() > 1 || (!out.empty() && out.back() == '/');
+    if (dir)
+        mkdir(out.c_str(), 0755);
+    for (auto &nm : names) {
+        const amyx_dsp_plugin_t *p = nullptr;
+        for (auto *q : registry())
+            if (nm == q->name)
+                p = q;
+        if (!p)
+            throw std::runtime_error("render: no plugin " + nm);
+        SlotHost h((float)g_sr, o.n);
+        h.add(p, "0");
+        Schedule sc;
+        sc.add_script_file(o.script.empty() ? stim_script(o.dsp_dir, p->category) : o.script);
+        sc.resolve(h);
+        double secs = o.seconds > 0 ? o.seconds : sc.end_time() + 1.0;
+        if (sc.end_time() + 1.0 > secs)
+            sc.scale_time((secs - 1.0) / sc.end_time());
+        size_t blocks = (size_t)(secs * g_sr / o.n);
+        std::vector<std::vector<float>> ib(AMYX_DSP_NUM_IN, std::vector<float>(o.n)), ob(AMYX_DSP_NUM_OUT, std::vector<float>(o.n));
+        const float *ip[AMYX_DSP_NUM_IN];
+        float *op[AMYX_DSP_NUM_OUT];
+        for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+            ip[i] = ib[(size_t)i].data();
+        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+            op[k] = ob[(size_t)k].data();
+        Wav w;
+        w.rate = g_sr;
+        w.ch.assign(2, std::vector<float>());
+        for (size_t b = 0; b < blocks; b++) {
+            sc.run_until(h, h.frame());
+            for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
+                for (uint32_t k = 0; k < o.n; k++)
+                    ib[(size_t)i][k] = stim_audio(p->category, b * o.n + k, i, g_sr);
+            h.process_block(ip, op, o.n);
+            w.ch[0].insert(w.ch[0].end(), ob[AMYX_DSP_OUT_DAC_L].begin(), ob[AMYX_DSP_OUT_DAC_L].end());
+            w.ch[1].insert(w.ch[1].end(), ob[AMYX_DSP_OUT_DAC_R].begin(), ob[AMYX_DSP_OUT_DAC_R].end());
+        }
+        std::string path = dir ? out + "/" + nm + ".wav" : out;
+        wav_write(path, w, true);
+        printf("  %-16s %.1f s -> %s\n", nm.c_str(), secs, path.c_str());
+    }
+    return 0;
+}
 
 int bench_stimulus(const ProfileOpts &o, const std::string &calib)
 {

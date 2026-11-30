@@ -34,7 +34,10 @@ function(amyx_mi_build)
   set(bdir ${CMAKE_CURRENT_BINARY_DIR}/amyx_mi)
   # as the MI module makefiles (-O2, sections) + strict FP; TEST: the desktop build of the
   # modules (no flash user data); no exceptions/RTTI/static destructors
-  set(mi_flags -O2 -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
+  if(NOT DEFINED AMYX_DSP_FP_FLAGS)   # the FP mode (strict: bit-exact host/ESP parity)
+    set(AMYX_DSP_FP_FLAGS -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
+  endif()
+  set(mi_flags -O2 ${AMYX_DSP_FP_FLAGS} -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
                -fno-use-cxa-atexit -fno-threadsafe-statics -DTEST -include cstdio -w ${M_EXTRA_FLAGS})
   set(extra "")
   if(M_SNAP_PSRAM)

@@ -204,16 +204,32 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-variable -Wno-unused
 # Plugins: find double-precision slips (soft-float on the S3). AMYX_DSP_STRICT_FP=1:
 # no a*b+c -> madd.s/msub.s contraction in the plugins and the slot host's float
 # path, so results match the host harness (built with -ffp-contract=off) bit for bit.
-set(dsp_fp_opts -Wdouble-promotion)
-if(AMYX_DSP_STRICT_FP)
-    list(APPEND dsp_fp_opts -ffp-contract=off)
+# AMYX_DSP_FP_MODE (strict | contract | fast) -> AMYX_DSP_FP_FLAGS, used here and by mi.cmake/logue.cmake
+set(fp_mode "${AMYX_DSP_FP_MODE}")
+if(fp_mode STREQUAL "")
+    if(AMYX_DSP_STRICT_FP)
+        set(fp_mode strict)
+    else()
+        set(fp_mode contract)
+    endif()
 endif()
+if(fp_mode STREQUAL "strict")
+    set(AMYX_DSP_FP_FLAGS -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
+elseif(fp_mode STREQUAL "contract")
+    set(AMYX_DSP_FP_FLAGS -ffp-contract=fast)
+elseif(fp_mode STREQUAL "fast")
+    set(AMYX_DSP_FP_FLAGS -ffast-math -fno-finite-math-only)   # cv_out uses NaN ("not set")
+else()
+    message(FATAL_ERROR "AMYX_DSP_FP_MODE=${fp_mode}: strict | contract | fast")
+endif()
+message(STATUS "DSP FP mode: ${fp_mode} (${AMYX_DSP_FP_FLAGS})")
+set(dsp_fp_opts -Wdouble-promotion ${AMYX_DSP_FP_FLAGS})
 if(dsp_srcs)
     set_source_files_properties(${dsp_srcs} PROPERTIES COMPILE_OPTIONS "${dsp_fp_opts}")
 endif()
-if(AMYX_DSP_STRICT_FP)
-    set_source_files_properties(${DSP}/host_esp/dsp_host_rt.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-endif()
+set_source_files_properties(${DSP}/host_esp/dsp_host_rt.c ${DSP}/host_esp/kernels_iram.c ${DSP}/host_esp/kernels_flash.c
+                            PROPERTIES COMPILE_OPTIONS "${AMYX_DSP_FP_FLAGS}")
+target_compile_definitions(${COMPONENT_LIB} PRIVATE AMYX_DSP_FP_MODE_STR="${fp_mode}")
 
 # logue units: compiled per instance with prefixed symbols, IRAM-placed, added to
 # the registry after the amyx_dsp plugins.

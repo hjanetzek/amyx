@@ -9,6 +9,7 @@
 #include "kernels.h"
 #include "profile.hpp"
 #include "lv2gen.hpp"
+#include "metric.hpp"
 #include "schedule.hpp"
 #include "slot_host.hpp"
 #include "wav.hpp"
@@ -66,6 +67,7 @@ struct Opts {
     std::vector<std::string> pos;
     bool lv2_cv_params = true;
     bool split = true;          // API v6 parts (--split on|off)
+    bool metric = false;        // compare --metric: the deviation metrics (amyx-dsp diff) host vs board
     long board_x = -1, board_y = -1;   // compare --board-frames X,Y: the board ran X frames from load to
                                        // the reset, then Y frames to the signal (exact host emulation)
     int parts_threads = 1;      // --parts-threads 2: the parts on two threads (TSan test)
@@ -80,11 +82,14 @@ static void usage()
         "  realtime -p P... [--device amyboard|<RtAudio name substring>] [--midi-in amyboard|<port>]\n"
         "           [--play in.wav] [--frames N] [--periods N] [--rt PRIO] [--seconds N]\n"
         "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
-        "  compare  -p P... [--self-test] [--seconds S] [--board-frames X,Y]   host vs board output (parity test)\n"
+        "  compare  -p P... [--self-test] [--seconds S] [--board-frames X,Y] [--metric]   host vs board output (parity\n"
+        "           test; --metric: the diff metrics, e.g. an FP-mode firmware against the host strict render)\n"
         "  compare-osc -p OSC [-p OSC]  [--set I.PARAM=V]  osc parity: notes on ch I+1, k/onset fit\n"
         "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
         "           category stimulus, inline + worker wdelay 1/2, defaults -> profiles/esp32s3_<rate>_<block>x<dma>.txt\n"
         "  bench    --stimulus [-p P...] [--calib F]      the profile stimulus on the host, next to the board profile\n"
+        "  render   -p P... | --all  --out FILE|DIR [--seconds S]   the profile stimulus rendered to WAV (deterministic)\n"
+        "  diff     REF.wav TEST.wav [-v]                  deviation metrics: null residual, 1/3-oct bands, loudness, centroid, sanity\n"
         "  lv2      --out DIR [--no-cv-params] [PLUGIN...]  LV2 bundle TTL (4h); binaries: the lv2_<name> targets\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
@@ -162,6 +167,7 @@ static Opts parse(int argc, char **argv)
             if (sscanf(v.c_str(), "%ld,%ld", &o.board_x, &o.board_y) != 2 || o.board_x < 0 || o.board_y < 0)
                 throw std::runtime_error("--board-frames X,Y");
         }
+        else if (a == "--metric") o.metric = true;
         else if (a == "--cv-params") o.lv2_cv_params = true;
         else if (a == "--no-cv-params") o.lv2_cv_params = false;
         else if (a == "--dsp-dir") o.dsp_dir = val();
@@ -1266,6 +1272,19 @@ static int cmd_compare(const Opts &o)
         }
         bool match = bx.maxd <= tol;
         printf("-> %s (tolerance %.1f LSB)\n", match ? "MATCH" : "DIFFER", tol * 32768.0);
+        if (o.metric) {   // the deviation metrics on the aligned signals (e.g. an FP-mode firmware vs host strict)
+            Wav hw, bw;
+            hw.rate = bw.rate = g_sr;
+            hw.ch = {l, r};
+            bw.ch = {std::vector<float>(l.size(), 0.0f), std::vector<float>(l.size(), 0.0f)};
+            for (size_t i = 0; i < l.size(); i++)
+                if ((long)i + bl >= 0 && (size_t)((long)i + bl) < dl.size()) {
+                    bw.ch[0][i] = dl[(size_t)((long)i + bl)];
+                    bw.ch[1][i] = dr[(size_t)((long)i + bl)];
+                }
+            printf("metric (board vs host strict; S16 capture: the null floor is ~ -101 dBFS RMS):\n");
+            print_diff(diff_wavs(hw, bw));
+        }
         return match ? 0 : 4;
     }
     // 3. host pre-roll search (state that advances without input: LFOs, counters), coarse then fine
@@ -1669,7 +1688,9 @@ int main(int argc, char **argv)
                 names.push_back(x);
             return cmd_lv2(names, o.out.empty() ? o.out_profile : o.out, o.lv2_cv_params);   // --out
         }
-        if (cmd == "profile" || (cmd == "bench" && o.stimulus)) {
+        if (cmd == "diff")
+            return cmd_diff(o.pos, o.verbose);
+        if (cmd == "profile" || (cmd == "bench" && o.stimulus) || cmd == "render") {
             ProfileOpts po;
             po.plugins = o.plugins;
             for (auto &x : o.pos)
@@ -1698,6 +1719,8 @@ int main(int argc, char **argv)
             po.n = o.n;
             if (cmd == "bench")
                 return bench_stimulus(po, o.calib);
+            if (cmd == "render")
+                return render_stimulus(po, o.out.empty() ? o.out_profile : o.out);
             if (po.plugins.empty() && !po.all)
                 throw std::runtime_error("profile: PLUGIN... or --all");
             return cmd_profile(po);
