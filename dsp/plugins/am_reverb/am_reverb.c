@@ -85,7 +85,14 @@ typedef struct {
     float sr;
     uint32_t count;           // sample counter (LFO stepping; only the low 5 bits matter)
     int moving;               // a smoothed parameter is still moving
+    // reset(): the main tank (64 KiB, PSRAM) is cleared CLEAR_PER_FRAME words per frame instead of
+    // one memset (> 2 blocks on the board); until it is clear the tank is not run (wet = 0): no stale
+    // tail is heard or recirculated. Per frame, so the output stays independent of the block size.
+    uint32_t clear_pos;
+    int clearing;
 } st_t;
+
+#define CLEAR_PER_FRAME 32u   // 64 B per frame = 2 KiB per 32-frame block: MAIN_N in 1024 frames (21 ms)
 
 static int32_t roundi(float x) { return (int32_t)(x + 0.5f); }
 
@@ -178,8 +185,9 @@ static void reset(void *mem)
     // clear the tails and restart the LFOs, so a reset instance is in a defined state
     // (the host/board compare resets both sides before its test signal)
     st_t *s = (st_t *)mem;
-    memset(s->fast, 0, FAST_N * sizeof(int16_t));
-    memset(s->main, 0, MAIN_N * sizeof(int16_t));
+    memset(s->fast, 0, FAST_N * sizeof(int16_t));   // 4 KiB of fast_mem (internal RAM): cheap
+    s->clearing = 1;                                  // the main tank: incrementally, in process()
+    s->clear_pos = 0;
     s->lp1 = s->lp2 = 0.0f;
     s->wf = s->wm = 0;
     s->count = 0;
@@ -251,6 +259,27 @@ static void process(void *mem, amyx_dsp_io_t *io)
             s->klp = 1.0f - powf(1.0f - s->lp_last, s->lp_exp);   // lint-ok: only when lp changed
         }
         const float klp = s->klp;
+
+        if (s->clearing) {   // reset(): one slice of the main tank; the tank is not run meanwhile
+            memset(&s->main[s->clear_pos], 0, CLEAR_PER_FRAME * sizeof(int16_t));
+            s->clear_pos += CLEAR_PER_FRAME;
+            if (s->clear_pos >= MAIN_N)
+                s->clearing = 0;
+            float dl = inl[i], dr = inr[i];
+            float out_l = dl + (0.0f - dl) * amount, out_r = dr + (0.0f - dr) * amount;
+            (void)krt;
+            (void)kap;
+            (void)gain;
+            (void)klp;
+            if (src == 1) {
+                ol[i] = out_l;
+                orr[i] = out_r;
+            } else {
+                ol[i] += out_l;
+                orr[i] += out_r;
+            }
+            continue;
+        }
 
         // engine_.Start(): both rings step; the LFOs every 32 samples
         if (--s->wf < 0) s->wf += (int32_t)FAST_N;

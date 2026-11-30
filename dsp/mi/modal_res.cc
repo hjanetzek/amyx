@@ -47,6 +47,7 @@ const size_t kReverbWords = 32768;            // the module's reverb_buffer (one
 // silencing the strings). (Board, 4g v4 run: 32 blocks gave 2 late swaps in 5.)
 const uint32_t kSwapBlocks = 96;
 const int kFadeChunks = 2;
+const uint32_t kRvClearWords = 512;   // per 16-frame chunk: 2 KiB per 32-frame block, all of it in 21 ms
 
 // Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
 // of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
@@ -109,6 +110,7 @@ struct ChunkPlan {
     int32_t active_voice;
     float note[rings::kMaxPolyphony];
     bool mono, fade;
+    bool rv_skip;                        // String+Reverb: the reverb buffer is still being cleared (reset)
     float g0, g1;                        // the gain ramp (g0 == g1 when not fading)
 };
 
@@ -140,6 +142,11 @@ struct St {
     // API v6 plan (written by num_parts, read by the parts and the mix)
     uint32_t pos0, nchunks, nparts;
     bool publish_deferred;               // a deferred request, published at the next num_parts
+    // reset(): the active Part's reverb RAM (64 KiB in PSRAM) is cleared incrementally, kRvClearWords
+    // per planned chunk (num_parts, serial), instead of one memset (> 2 blocks on the board); until it
+    // is clear, String+Reverb renders without its reverb (no stale tail is heard or recirculated)
+    int rv_clear_part;                   // -1: nothing to clear
+    uint32_t rv_clear_pos;
     ChunkPlan plan[kMaxChunks];
     // per-voice RNG streams (voice 0: the global one) per Part, and the background's scratch stream
     uint32_t rng[2][kParts], rng_cfg[2];
@@ -231,6 +238,8 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     s->scratch = reinterpret_cast<float *>(static_cast<char *>(mem) + st_size());
     s->pos0 = s->nchunks = s->nparts = 0;
     s->publish_deferred = false;
+    s->rv_clear_part = -1;
+    s->rv_clear_pos = 0;
     s->strummer.Init(0.01f, rings::kSampleRate / kChunk);
     for (int i = 0; i < P_N; i++)
         s->p[i] = kParams[i].def;
@@ -300,6 +309,14 @@ void plan_chunk(St *s, ChunkPlan &c)
         c.in[i] += (i & 1) ? -1e-20f : 1e-20f;
     // rings::Part::Process up to the voice loop (bypass is never set)
     c.part = s->active;
+    if (s->rv_clear_part >= 0) {   // reset(): one more slice of the reverb RAM per chunk (any block size)
+        uint32_t n = (uint32_t)kReverbWords - s->rv_clear_pos < kRvClearWords ? (uint32_t)kReverbWords - s->rv_clear_pos : kRvClearWords;
+        memset(&s->reverb[s->rv_clear_part][s->rv_clear_pos], 0, n * sizeof(uint16_t));
+        s->rv_clear_pos += n;
+        if (s->rv_clear_pos >= kReverbWords)
+            s->rv_clear_part = -1;
+    }
+    c.rv_skip = s->rv_clear_part == c.part;
     rings::Part &P = s->part[c.part];
     P.ConfigureResonators();
     P.note_filter_.Process(ps.note, ps.strum);
@@ -327,6 +344,8 @@ void plan_chunk(St *s, ChunkPlan &c)
         c.g0 = g * (float)s->fading / kFadeChunks;
         c.g1 = g * (float)(s->fading - 1) / kFadeChunks;
         if (--s->fading == 0) {
+            if (s->rv_clear_part == s->active)   // retired: its next preparation (Part::Init) clears it
+                s->rv_clear_part = -1;
             s->active = 1 - s->active;
             s->active_model = s->target_model;
             s->active_poly = s->target_poly;
@@ -634,7 +653,8 @@ void process_mix(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, con
             P.reverb_.set_time(0.35f + 0.63f * c.pa.damping);
             P.reverb_.set_input_gain(0.2f);
             P.reverb_.set_lp(0.3f + c.pa.brightness * 0.6f);
-            P.reverb_.Process(out, aux, size);
+            if (!c.rv_skip)
+                P.reverb_.Process(out, aux, size);
             for (size_t k = 0; k < size; ++k)
                 aux[k] = -aux[k];
         }
@@ -680,8 +700,8 @@ void reset(void *mem)
     St *s = st(mem);
     s->nnotes = 0;
     s->strum_pending = false;
-    for (size_t i = 0; i < kReverbWords; i++)
-        s->reverb[s->active][i] = 0;
+    s->rv_clear_part = s->active;   // cleared incrementally from the next block on (num_parts)
+    s->rv_clear_pos = 0;
 }
 
 void set_param(void *mem, uint32_t i, float v)
