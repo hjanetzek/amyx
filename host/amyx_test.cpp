@@ -646,7 +646,7 @@ static int cmd_dsp(Args &a)
         std::string t;
         for (size_t i = 2; i < a.pos.size(); i++)
             t += (t.empty() ? "" : " ") + a.pos[i];
-        printf("%s\n", ctl.request('D', t).c_str());
+        printf("%s\n", ctl.request('D', t, std::chrono::milliseconds(a.geti("timeout", 120) * 1000)).c_str());
         return 0;
     }
     if (sub == "load" && a.pos.size() >= 4) {

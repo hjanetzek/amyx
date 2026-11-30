@@ -836,6 +836,14 @@ static void test_signal(std::vector<float> &x, double seconds)
 {
     size_t n = (size_t)(seconds * (double)g_sr);
     x.assign(n, 0.0f);
+    if (getenv("AMYX_CMP_SIG") && !strcmp(getenv("AMYX_CMP_SIG"), "dt")) {   // debug: D T's noise bursts
+        uint32_t r = 12345u;
+        for (size_t i = 0; i < n; i++) {
+            r = r * 1664525u + 1013904223u;
+            x[i] = i % 24000u < 960u ? (float)((int32_t)r >> 8) * (0.5f / 8388608.0f) : 0.0f;
+        }
+        return;
+    }
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
     double ph = 0;
@@ -893,6 +901,18 @@ static long best_lag2(const std::vector<float> &a, const std::vector<float> &b)
 // route the DAC busses to USB IN (D O cap=dac), play the test signal on USB OUT 1/2 (or 3/4 for
 // fx plugins: 4-ch alt) with mix=usb_only ch34=off, capture USB IN 1/2. Board settings and slots
 // are restored/unloaded afterwards.
+// compare: the board's frame counters sampled while the signal streams (D S frames_load/frames_reset
+// of slot 0, usb_out_frames): X = load -> reset, Y = reset -> the stream's first frame (USB OUT frame
+// 0; the signal starts kCmpPre frames later)
+static long g_board_x = -1, g_board_y = -1;
+// the stream: kCmpPre frames of silence, then the signal; a one-sample marker (kCmpMarkerAmp) on USB OUT
+// 1/2 at stream frame kCmpMarker, which the board's dry route (USB 1/2 -> DAC) puts into the capture:
+// its capture index gives the stream -> capture offset exactly (g_marker_lag = the host signal's lag)
+static size_t cmp_pre() { return g_sr * 3 / 10; }
+static size_t cmp_marker() { return g_sr / 10; }
+const float kCmpMarkerAmp = 0.5f;
+static long g_marker_lag = -1;
+
 static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector<float> &dl, std::vector<float> &dr)
 {
     auto board = amyx::find_board("");
@@ -925,6 +945,8 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                 if (probe.find_slot(sn) == (int)i)
                     init += (init.empty() ? "" : " ") + pa + "=" + st.second.substr(eq + 1);
             }
+            if (getenv("AMYX_CMP_LOAD_OPTS"))   // debug: extra D A options for the board (e.g. measure=1)
+                init += std::string(init.empty() ? "" : " ") + getenv("AMYX_CMP_LOAD_OPTS");
             std::string r = ctl.dsp_load((int)i, sl.p->name, o.core, false, false, init);
             loaded.push_back((int)i);
             // a preset from -p name:preset (as add_plugins() applied it on the host)
@@ -943,8 +965,8 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
             }
             printf("board slot %zu: %s\n", i, r.c_str());
         }
-        // play: 0.3 s silence, the signal, 1 s tail; capture everything
-        const size_t pre = g_sr * 3 / 10, total = pre + sig.size() + g_sr;
+        // play: 0.3 s silence (with the marker), the signal, 1 s tail; capture everything
+        const size_t pre = cmp_pre(), total = pre + sig.size() + g_sr, mk = cmp_marker();
         std::vector<float> capl, capr;
         capl.reserve(total + 88200);
         capr.reserve(total + 88200);
@@ -960,8 +982,9 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                     for (unsigned i = 0; i < n; i++, pos++) {
                         float v = pos >= pre && pos - pre < sig.size() ? sig[pos - pre] : 0.0f;
                         int16_t s16 = (int16_t)lrintf(std::max(-1.0f, std::min(32767.0f / 32768.0f, v)) * 32768.0f);   // as q16() on the host
+                        int16_t m16 = pos == mk ? (int16_t)lrintf(kCmpMarkerAmp * 32768.0f) : 0;
                         for (unsigned c = 0; c < ch; c++)
-                            out[i * ch + c] = (use34 ? (c >= 2) : (c < 2)) ? s16 : 0;
+                            out[i * ch + c] = (int16_t)(((use34 ? (c >= 2) : (c < 2)) ? s16 : 0) + (c < 2 ? m16 : 0));
                     }
                     if (pos > total)
                         done = true;
@@ -977,19 +1000,65 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
             ctl.dsp_reset(sl);   // defined state (tails, LFOs) right before the signal, as the host's init
         ctl.dsp_reset_stats();
         au.start();
-        while (!done)
+        bool sampled = false;
+        auto t_start = std::chrono::steady_clock::now();
+        while (!done) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (!sampled && !loaded.empty() && std::chrono::steady_clock::now() - t_start > std::chrono::milliseconds(500)) {
+                try {   // frame counters from one audio block (D S); constant differences while streaming
+                    amyx::DspStatus fs = ctl.dsp_status();
+                    auto g = [](const amyx::KeyValues &kv, const char *k) {
+                        auto it = kv.find(k);
+                        return it == kv.end() ? -1LL : atoll(it->second.c_str());
+                    };
+                    long long uo = g(fs.raw, "usb_out_frames");
+                    for (auto &s : fs.slots)
+                        if (s.loaded && s.index == loaded.front()) {
+                            long long fl = g(s.raw, "frames_load"), fr = g(s.raw, "frames_reset");
+                            long long y0 = g(s.raw, "stream0_y");   // exact (firmware stream position)
+                            if (uo > 0 && fl >= fr && (y0 >= 0 || fr >= uo)) {
+                                if (getenv("AMYX_CMP_VERBOSE")) {
+                                printf("D S slot %d:", s.index);
+                                for (const char *k : {"frames_load", "frames_reset", "reset_at", "stream0_y", "reset_frame", "s0_frame"})
+                                    printf(" %s=%lld", k, g(s.raw, k));
+                                for (const char *k : {"usb_out_frames", "block_frame", "worker_drops", "worker_skips", "worker_drop_frame", "worker_skip_frame"})
+                                    printf(" %s=%lld", k, g(fs.raw, k));
+                                printf(" pads=%s skips=%s\n", fs.raw.count("usb_out_pads") ? fs.raw.at("usb_out_pads").c_str() : "",
+                                       fs.raw.count("usb_out_skips") ? fs.raw.at("usb_out_skips").c_str() : "");
+                            }
+                            long long ra = g(s.raw, "reset_at");   // exact X (no worker race)
+                                g_board_x = (long)(ra >= 0 ? ra : fl - fr);
+                                g_board_y = (long)(y0 >= 0 ? y0 : fr - uo);
+                            }
+                        }
+                } catch (...) {}
+                sampled = true;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         au.close();
+        if (g_board_x >= 0)
+            printf("board frames (D S): X=%ld load->reset, Y=%ld reset->signal\n", g_board_x, g_board_y);
         amyx::DspStatus st = ctl.dsp_status();
         printf("board: worker misses %lu, overrun blocks %lu (this run)\n", st.worker_misses, st.overrun_blocks);
         for (auto &s : st.slots)
             if (s.loaded)
-                printf("board slot %d %s: mean %.1f%% max %.1f%% of the block, overruns %lu\n", s.index, s.plugin.c_str(),
-                       s.mean, s.max, s.overruns);
+                printf("board slot %d %s: mean %.1f%% max %.1f%% of the block, overruns %lu, swaps %s (late %s)\n", s.index,
+                       s.plugin.c_str(), s.mean, s.max, s.overruns, s.raw.count("swaps") ? s.raw.at("swaps").c_str() : "?",
+                       s.raw.count("late") ? s.raw.at("late").c_str() : "?");
         std::lock_guard<std::mutex> l(m);
         dl = capl;
         dr = capr;
+        // the marker: the first capture sample near kCmpMarkerAmp (the plugin is silent before the
+        // signal; the dry route passes the marker unchanged)
+        g_marker_lag = -1;
+        for (size_t i = 0; i < dl.size() && i < pre + (size_t)g_sr; i++)
+            if (fabsf(dl[i] - kCmpMarkerAmp) < 0.01f && fabsf(dr[i] - kCmpMarkerAmp) < 0.01f) {
+                g_marker_lag = (long)pre + (long)i - (long)mk;
+                printf("marker at capture frame %zu: stream -> capture offset %ld, signal lag %ld\n", i,
+                       (long)i - (long)mk, g_marker_lag);
+                break;
+            }
         printf("captured %zu frames from the board (cap=dac)\n", dl.size());
     } catch (const std::exception &e) {
         fprintf(stderr, "compare: %s\n", e.what());
@@ -1056,7 +1125,8 @@ static int cmd_compare(const Opts &o)
     // busses (USB OUT 1/2, or 3/4 for fx)
     // reset_at >= 0: reset() every slot at that frame (as the board's D Z before the signal), so
     // free-running state (oscillator phases, LFOs, swap timing) matches when X/Y are exact
-    auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r, long reset_at = -1) {
+    auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r, long reset_at = -1,
+                        long marker_at = -1) {
         SlotHost h((float)g_sr, n);
         add_plugins(h, o);
         Schedule sc;
@@ -1067,6 +1137,9 @@ static int cmd_compare(const Opts &o)
         for (int bb : im)
             for (size_t i = 0; i < frames; i++)
                 ib[(size_t)bb][preroll + i] = q16(sig[i]);
+        if (marker_at >= 0 && (size_t)marker_at < tot)   // the stream's marker on USB OUT 1/2 (as the device run)
+            for (int bb : {AMYX_DSP_IN_USB_1, AMYX_DSP_IN_USB_2})
+                ib[(size_t)bb][(size_t)marker_at] = q16(ib[(size_t)bb][(size_t)marker_at] + kCmpMarkerAmp);
         const float *ip[AMYX_DSP_NUM_IN];
         float *op[AMYX_DSP_NUM_OUT];
         for (size_t pos = 0; pos < tot; pos += n) {
@@ -1126,20 +1199,71 @@ static int cmd_compare(const Opts &o)
         show("first non-silent sample alignment", fd - fh, ns);
     }
     // 3a. exact: the board's frame counts (load -> reset X, reset -> signal Y), when known
-    if (o.board_x >= 0) {
+    //     (--board-frames, else sampled from D S during the run)
+    long bfx = o.board_x >= 0 ? o.board_x : g_board_x, bfy = o.board_x >= 0 ? o.board_y : g_board_y;
+    if (bfx >= 0) {
+        // host: init + load params, X frames, reset, Y frames to the stream start, its kCmpPre frames
+        // (marker included), then the signal; lag from the marker (exact), else cross-correlation
         std::vector<float> l, r;
-        run_host(o.n, (size_t)(o.board_x + o.board_y), l, r, o.board_x);
-        long lg0 = best_lag2(mono(l, r), mono(dl, dr));
-        Diff bx = diff_at(l, r, dl, dr, lg0);
-        long bl = lg0;
-        for (long lg = lg0 - 4; lg <= lg0 + 4; lg++) {
-            Diff d = diff_at(l, r, dl, dr, lg);
-            if (d.rms_db < bx.rms_db) {
-                bx = d;
-                bl = lg;
+        const long pre = (long)cmp_pre();
+        run_host(o.n, (size_t)(bfx + bfy + pre), l, r, bfx, o.self_test ? -1 : bfx + bfy + (long)cmp_marker());
+        long bl = g_marker_lag >= 0 && !o.self_test ? g_marker_lag : best_lag2(mono(l, r), mono(dl, dr));
+        if (getenv("AMYX_CMP_LAG"))   // debug: force the lag
+            bl = atol(getenv("AMYX_CMP_LAG"));
+        Diff bx = diff_at(l, r, dl, dr, bl);
+        // the counters place the reset relative to USB OUT frames consumed; the board's OUT ring
+        // pads/drops frames (stream start, clock drift), so the signal's DSP frame can be off by a
+        // few frames: refine Y within +-64 (the 16-frame USB granularity first, then every frame)
+        long ydelta = 0;
+        if (bx.maxd > 0 && !getenv("AMYX_CMP_NOREFINE")) {   // until bit-exact, else the best
+            std::vector<long> cand;
+            for (long k = 1; k <= 4; k++) {
+                cand.push_back(16 * k);
+                cand.push_back(-16 * k);
             }
+            for (long k = 1; k <= 64; k++)
+                if (k % 16) {
+                    cand.push_back(k);
+                    cand.push_back(-k);
+                }
+            for (long dy : cand) {
+                long y2 = bfy + dy;
+                if (y2 < 0)
+                    continue;
+                std::vector<float> l2, r2;
+                run_host(o.n, (size_t)(bfx + y2 + pre), l2, r2, bfx, bfx + y2 + (long)cmp_marker());
+                Diff d2 = diff_at(l2, r2, dl, dr, bl);
+                if (d2.maxd < bx.maxd) {
+                    bx = d2;
+                    ydelta = dy;
+                    l.swap(l2);
+                    r.swap(r2);
+                }
+                if (bx.maxd == 0)
+                    break;
+            }
+            if (ydelta)
+                printf("  Y refined by %+ld frames (USB OUT ring padding/drift)\n", ydelta);
         }
-        show(("board frames X=" + std::to_string(o.board_x) + " Y=" + std::to_string(o.board_y) + " (exact)").c_str(), bl, bx);
+        show(("board frames X=" + std::to_string(bfx) + " Y=" + std::to_string(bfy + ydelta) +
+              (g_marker_lag >= 0 ? (ydelta ? " (refined, marker lag)" : " (exact, marker lag)") : " (xcorr lag)")).c_str(), bl, bx);
+        if (const char *dump = getenv("AMYX_COMPARE_DUMP")) {
+            Wav hw, bw;
+            hw.rate = bw.rate = g_sr;
+            hw.ch = {l, r};
+            bw.ch = {std::vector<float>(l.size(), 0.0f), std::vector<float>(l.size(), 0.0f)};
+            for (size_t i = 0; i < l.size(); i++)
+                if ((long)i + bl >= 0 && (size_t)((long)i + bl) < dl.size()) {
+                    bw.ch[0][i] = dl[(size_t)((long)i + bl)];
+                    bw.ch[1][i] = dr[(size_t)((long)i + bl)];
+                }
+            wav_write(std::string(dump) + "_host.wav", hw, true);
+            wav_write(std::string(dump) + "_board.wav", bw, true);
+            Wav cw;   // the whole capture (stream frame f at capture index f + marker offset)
+            cw.rate = g_sr;
+            cw.ch = {dl, dr};
+            wav_write(std::string(dump) + "_capture.wav", cw, true);
+        }
         bool match = bx.maxd <= tol;
         printf("-> %s (tolerance %.1f LSB)\n", match ? "MATCH" : "DIFFER", tol * 32768.0);
         return match ? 0 : 4;

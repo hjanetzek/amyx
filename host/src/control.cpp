@@ -572,6 +572,8 @@ DspStatus Control::dsp_status()
         s.part_late = ul(s.raw, "part_late");
         s.steals = ul(s.raw, "steals");
         s.split_off = ul(s.raw, "split_off");
+        s.frames_load = strtoull(str(s.raw, "frames_load").c_str(), nullptr, 10);
+        s.frames_reset = strtoull(str(s.raw, "frames_reset").c_str(), nullptr, 10);
         st.slots.push_back(s);
     }
     auto pair = [&](const char *k, double &a, double &b) {
@@ -586,6 +588,8 @@ DspStatus Control::dsp_status()
     st.overrun_blocks = ul(st.raw, "over");
     st.capture = str(st.raw, "cap");
     st.bend_range = atof(str(st.raw, "bend").c_str());
+    st.usb_out_frames = strtoull(str(st.raw, "usb_out_frames").c_str(), nullptr, 10);
+    st.frames_sampled = ul(st.raw, "frames_sampled") != 0;
     return st;
 }
 

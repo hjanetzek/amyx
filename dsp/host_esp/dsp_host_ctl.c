@@ -477,6 +477,10 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->qh = s->qt = s->qdrop = 0;
     s->last = s->max = s->overs = s->consec = s->misses = s->autocount = 0;
     s->h_reset = 1;
+    s->frames_load = s->frames_reset = 0;
+    s->stream0_y = -1;
+    s->reset_at = -1;
+    s->y_pending = 0;
     s->h_miss = 0;
     s->mean = 0;
     s->fade = 0;
@@ -812,6 +816,189 @@ static int slot_arg(const char **t, char *out, size_t outlen) {
     return (int)k;
 }
 
+static dsp_frames_snap_t frames_snap;   // D S: sampled once per request
+static int opt_int(const char *t, const char *key, int def);
+static int test_cmd(const char *t, char *out, size_t outlen);
+typedef struct { const char *t; char *out; size_t outlen; int ret; } test_args_t;
+static void test_on_worker(void *p) {
+    test_args_t *a = p;
+    a->ret = test_cmd(a->t, a->out, a->outlen);
+}
+
+//--------------------------------------------------------------------+
+// D T: deterministic test renders for host/board arithmetic parity (control task)
+//--------------------------------------------------------------------+
+static inline uint32_t fnv_word(uint32_t h, uint32_t u) {
+    for (int k = 0; k < 4; k++) h = (h ^ ((u >> (8 * k)) & 255u)) * 16777619u;
+    return h;
+}
+static inline uint32_t fbits(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    return u;
+}
+
+// T fp [n]: FNV-1a over the result bits of float ops on n LCG inputs x = m * 2^e, m in [1, 2),
+// e = (i % 40) - 20 (y: the next LCG value, e = (i % 30) - 15): sqrtf(x), x / y, 1 / x,
+// 1 / sqrtf(x), expf(x * 2^-e / 2 - 0.75 ... see docs), logf(x), sinf, cosf, powf, tanhf
+static int test_fp(const char *t, char *out, size_t outlen) {
+    size_t n = 0;
+    uint32_t cnt = (uint32_t)strtoul(t, NULL, 10);
+    if (!cnt) cnt = 100000;
+    uint32_t rng = 12345u;
+    uint32_t h[10];
+    for (int k = 0; k < 10; k++) h[k] = 2166136261u;
+    volatile float sink = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        uint32_t ux = (rng >> 9) | 0x3f800000u;
+        rng = rng * 1664525u + 1013904223u;
+        uint32_t uy = (rng >> 9) | 0x3f800000u;
+        float mx, my;
+        memcpy(&mx, &ux, 4);
+        memcpy(&my, &uy, 4);
+        float x = ldexpf(mx, (int)(i % 40) - 20), y = ldexpf(my, (int)(i % 30) - 15);
+        float a = mx * 4.0f - 6.0f;   // [-2, 2): the transcendental functions' argument
+        h[0] = fnv_word(h[0], fbits(sqrtf(x)));
+        h[1] = fnv_word(h[1], fbits(x / y));
+        h[2] = fnv_word(h[2], fbits(1.0f / x));
+        h[3] = fnv_word(h[3], fbits(1.0f / sqrtf(x)));
+        h[4] = fnv_word(h[4], fbits(expf(a * 4.0f)));
+        h[5] = fnv_word(h[5], fbits(logf(x)));
+        h[6] = fnv_word(h[6], fbits(sinf(a * 3.0f)));
+        h[7] = fnv_word(h[7], fbits(cosf(a * 3.0f)));
+        h[8] = fnv_word(h[8], fbits(powf(mx, a)));
+        h[9] = fnv_word(h[9], fbits(tanhf(a)));
+        if ((i & 4095) == 4095) vTaskDelay(1);
+    }
+    (void)sink;
+    APPEND("n=%lu;sqrt=%08lx;div=%08lx;recip=%08lx;rsqrt=%08lx;exp=%08lx;log=%08lx;sin=%08lx;cos=%08lx;pow=%08lx;tanh=%08lx",
+           (unsigned long)cnt, (unsigned long)h[0], (unsigned long)h[1], (unsigned long)h[2], (unsigned long)h[3],
+           (unsigned long)h[4], (unsigned long)h[5], (unsigned long)h[6], (unsigned long)h[7], (unsigned long)h[8],
+           (unsigned long)h[9]);
+    return 0;
+}
+
+// T <plugin> <blocks> [split=1] [dump=<block>] [<param>=<value>...]: a scratch instance (own mem)
+// renders <blocks> x DSP_B frames. Input on every in bus: frame f gets an LCG noise burst
+// (rng = rng * 1664525 + 1013904223 per frame; x = ((int32)rng >> 8) * 0.5/2^23 when f % 24000
+// < 960, else 0) plus +1e-20 on even / -1e-20 on odd frames (as part_render.cpp). Per block: out
+// busses zeroed, background() run until it returns 0 (synchronous), then process() -- or with
+// split=1 num_parts/process_part (in part order)/process_mix. FNV-1a over the out busses' float
+// bits (bus 0..NUM_OUT-1, frame 0..B-1) -> "b<k>=<hash>" every 100 blocks (cumulative).
+static int test_cmd(const char *t, char *out, size_t outlen) {
+    size_t n = 0;
+    if (!strncmp(t, "fp", 2)) return test_fp(t + 2, out, outlen);
+    char name[32];
+    int k = 0;
+    while (t[k] && t[k] != ' ' && k < 31) { name[k] = t[k]; k++; }
+    name[k] = 0;
+    const amyx_dsp_plugin_t *p = dsp_find_plugin(name);
+    if (!p) { snprintf(out, outlen, "error: T fp [n] | T <plugin> <blocks> [split=1] [dump=<block>] [<param>=<v>...]"); return -1; }
+    const char *a = t + k;
+    uint32_t blocks = (uint32_t)strtoul(a, (char **)&a, 10);
+    if (!blocks) blocks = 2000;
+    int split = opt_int(t, "split=", 0), dump = opt_int(t, "dump=", -1);
+    if (split && (p->api_version < 6 || !p->num_parts)) { snprintf(out, outlen, "error: '%s' has no v6 parts", name); return -1; }
+    if (p->flags & AMYX_DSP_FLAG_SINGLETON) {
+        for (int j = 0; j < DSP_SLOTS; j++)
+            if (dsp_slot[j].state != SL_EMPTY && dsp_slot[j].pl == p) {
+                snprintf(out, outlen, "error: '%s' is single-instance and loaded in slot %d", name, j);
+                return -1;
+            }
+    }
+    amyx_dsp_mem_req_t req = p->mem_req ? p->mem_req(DSP_SR, DSP_B) : (amyx_dsp_mem_req_t){ 0, 0 };
+    void *mem = heap_caps_aligned_calloc(16, 1, req.mem ? req.mem : 16, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void *fast = req.fast_mem ? heap_caps_aligned_calloc(16, 1, req.fast_mem, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    uint32_t np_max = split ? (p->max_parts > DSP_MAX_PARTS ? DSP_MAX_PARTS : p->max_parts) : 0;
+    uint32_t fr = split ? ((DSP_B + p->part_extra_frames + 3) & ~3u) : 0;
+    float *scr = split ? heap_caps_aligned_calloc(16, 1, sizeof(float) * np_max * p->part_channels * fr,
+                                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : NULL;
+    float *buf = heap_caps_calloc(AMYX_DSP_NUM_IN + AMYX_DSP_NUM_OUT, sizeof(float) * DSP_B, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mem || (req.fast_mem && !fast) || (split && !scr) || !buf) {
+        snprintf(out, outlen, "error: T: no memory");
+        goto done;
+    }
+    if (p->init(mem, fast, DSP_SR, DSP_B) != 0) { snprintf(out, outlen, "error: '%s' init failed", name); goto done; }
+    for (uint32_t q = 0; q < p->num_params; q++)
+        if (p->set_param && !dsp_param_is_out(p, q)) p->set_param(mem, q, p->params[q].def);
+    {   // <param>=<value> tokens (others ignored)
+        char b2[160];
+        strncpy(b2, a, sizeof(b2) - 1);
+        b2[sizeof(b2) - 1] = 0;
+        char *save = NULL;
+        for (char *kv = strtok_r(b2, " ", &save); kv; kv = strtok_r(NULL, " ", &save)) {
+            char *e = strchr(kv, '=');
+            if (!e) continue;
+            *e++ = 0;
+            int pi = -1;
+            for (uint32_t q = 0; q < p->num_params; q++)
+                if (!strcmp(p->params[q].name, kv)) pi = (int)q;
+            if (pi < 0 || dsp_param_is_out(p, (uint32_t)pi)) continue;
+            if (p->set_param) p->set_param(mem, (uint32_t)pi, clamp_param(&p->params[pi], strtof(e, NULL)));
+        }
+    }
+    {
+        float *in[AMYX_DSP_NUM_IN], *o[AMYX_DSP_NUM_OUT];
+        amyx_dsp_io_t io = { .n = DSP_B };
+        for (int b = 0; b < AMYX_DSP_NUM_IN; b++) io.in[b] = in[b] = buf + b * DSP_B;
+        for (int b = 0; b < AMYX_DSP_NUM_OUT; b++) io.out[b] = o[b] = buf + (AMYX_DSP_NUM_IN + b) * DSP_B;
+        float *ch[DSP_MAX_PARTS][DSP_MAX_PART_CH];
+        float *const *sc[DSP_MAX_PARTS];
+        for (uint32_t q = 0; q < DSP_MAX_PARTS; q++) {
+            for (uint32_t c = 0; c < DSP_MAX_PART_CH; c++)
+                ch[q][c] = split && q < np_max && c < p->part_channels ? scr + (q * p->part_channels + c) * fr : NULL;
+            sc[q] = ch[q];
+        }
+        uint8_t done[DSP_MAX_PARTS];
+        memset(done, 1, sizeof(done));
+        uint32_t rng = 12345u, h = 2166136261u;
+        int64_t t0 = esp_timer_get_time();
+        for (uint32_t blk = 0; blk < blocks; blk++) {
+            for (uint32_t i = 0; i < DSP_B; i++) {
+                uint32_t f = blk * DSP_B + i;
+                rng = rng * 1664525u + 1013904223u;
+                float x = f % 24000u < 960u ? (float)((int32_t)rng >> 8) * (0.5f / 8388608.0f) : 0.0f;
+                x += (i & 1) ? -1e-20f : 1e-20f;
+                for (int b = 0; b < AMYX_DSP_NUM_IN; b++) in[b][i] = x;
+            }
+            for (int b = 0; b < AMYX_DSP_NUM_OUT; b++) memset(o[b], 0, sizeof(float) * DSP_B);
+            io.cv_in[0] = io.cv_in[1] = 0.0f;
+            io.cv_out[0] = io.cv_out[1] = NAN;
+            io.frame = (uint64_t)blk * DSP_B;
+            if (p->background)
+                for (int g = 0; g < 100000 && p->background(mem); g++) {
+                }
+            if (split) {
+                uint32_t np = p->num_parts(mem, &io);
+                if (np > np_max) np = np_max;
+                for (uint32_t q = 0; q < np; q++) p->process_part(mem, &io, q, sc[q]);
+                p->process_mix(mem, &io, sc, done, np);
+            } else {
+                p->process(mem, &io);
+            }
+            for (int b = 0; b < AMYX_DSP_NUM_OUT; b++)
+                for (uint32_t i = 0; i < DSP_B; i++) h = fnv_word(h, fbits(o[b][i]));
+            if ((int)blk == dump) {
+                APPEND("dump%lu=", (unsigned long)blk);
+                for (uint32_t i = 0; i < DSP_B; i += 4) APPEND("%s%08lx", i ? "," : "", (unsigned long)fbits(o[0][i]));
+                APPEND(";");
+            }
+            if ((blk + 1) % 100 == 0) APPEND("b%lu=%08lx;", (unsigned long)(blk + 1), (unsigned long)h);
+            if ((blk & 3) == 3) vTaskDelay(1);   // core 0's lower tasks (I2C) keep running
+        }
+        APPEND("plugin=%s;blocks=%lu;split=%d;hash=%08lx;ms=%lu", name, (unsigned long)blocks, split, (unsigned long)h,
+               (unsigned long)((esp_timer_get_time() - t0) / 1000));
+    }
+done:
+    if (p->reset && mem) { /* plugin state is discarded with mem */ }
+    heap_caps_free(mem);
+    heap_caps_free(fast);
+    heap_caps_free(scr);
+    heap_caps_free(buf);
+    return n ? 0 : -1;
+}
+
 static void slot_text(int i, char *out, size_t outlen) {
     dsp_slot_t *s = &dsp_slot[i];
     uint32_t late = 0, sw = swap_counts(s, &late);
@@ -831,6 +1018,9 @@ static void slot_text(int i, char *out, size_t outlen) {
            (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
            (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
            (unsigned long)sw, (unsigned long)late, s->measure);
+    APPEND(",frames_load=%llu,frames_reset=%llu,reset_at=%lld,stream0_y=%lld,reset_frame=%lld,s0_frame=%lld",
+           (unsigned long long)frames_snap.load[i], (unsigned long long)frames_snap.reset[i], (long long)s->reset_at,
+           (long long)s->stream0_y, (long long)s->reset_frame, (long long)s->s0_slot_frame);
     dsp_split_t *sp = s->v6 ? s->sp : NULL;
     if (sp) {   // split slots (4i): est = core 1's share (critical path), est0 = core 0's
         uint32_t nb = sp->n ? sp->n : 1;
@@ -947,11 +1137,20 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
         }
         case 'S':   // slots
         case 0: {
+            bool sampled = dsp_frames_snapshot(&frames_snap);
             for (int i = 0; i < DSP_SLOTS; i++) {
                 char b[420];
                 slot_text(i, b, sizeof(b));
                 APPEND("%s%s", i ? ";" : "", b);
             }
+            APPEND(";worker_drops=%lu;worker_skips=%lu;worker_drop_frame=%llu;worker_skip_frame=%llu", (unsigned long)dsp_worker_drops,
+                   (unsigned long)dsp_worker_skips, (unsigned long long)dsp_worker_drop_frame,
+                   (unsigned long long)dsp_worker_skip_frame);
+            APPEND(";usb_out_frames=%llu;block_frame=%llu;frames_sampled=%d;usb_out_pads=%lu:%lu:%lu;usb_out_skips=%lu:%lu:%lu",
+                   (unsigned long long)frames_snap.usb_out_frames, (unsigned long long)frames_snap.block_frames,
+                   sampled ? 1 : 0, (unsigned long)frames_snap.pads, (unsigned long)frames_snap.pad_frames,
+                   (unsigned long)frames_snap.pad_first, (unsigned long)frames_snap.skips,
+                   (unsigned long)frames_snap.skip_frames, (unsigned long)frames_snap.skip_first);
             APPEND(";total=%.2f/%.2f;worker=%.2f/%.2f;miss=%lu;over=%lu;cap=%s;bend=%g", (double)pct(dsp_total_last),
                    (double)pct(dsp_total_max), (double)pct(dsp_worker_last), (double)pct(dsp_worker_max),
                    (unsigned long)dsp_worker_misses, (unsigned long)dsp_over_blocks, dsp_cap_dac ? "dac" : "src",
@@ -1131,6 +1330,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 else if (!strncmp(p + 6, "auto", 4)) dsp_force_delay = false;
                 else { snprintf(out, outlen, "error: delay=auto|on"); return -1; }
             }
+            if ((p = strstr(t, "bgsync="))) dsp_bg_sync = p[7] == '1';
+            if ((p = strstr(t, "wdrop="))) dsp_wdrop = p[6] == '1';
             if ((p = strstr(t, "split="))) {   // voice-parallel split (4i): on (also re-arms tripped slots) | off
                 if (!strncmp(p + 6, "on", 2)) {
                     dsp_split_on = true;
@@ -1166,6 +1367,12 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 APPEND("%s%08lx:%g", k ? ";" : "", (unsigned long)w[k], (double)f);
             }
             return 0;
+        }
+        case 'T': {   // T fp [n] | T <plugin> <blocks> [split=1] [dump=<block>] [ctx=worker] [<param>=<v>...]
+            if (!strstr(t, "ctx=worker")) return test_cmd(t, out, outlen);
+            test_args_t a = { t, out, outlen, -1 };
+            if (!dsp_run_on_worker(test_on_worker, &a, 60000)) { snprintf(out, outlen, "error: worker busy/timeout"); return -1; }
+            return a.ret;
         }
         case 'N': {   // N: memory report -- heaps and task stack high-water marks (free bytes, min ever)
             APPEND("int_free=%u;int_largest=%u;int_min=%u;psram_free=%u;psram_largest=%u",

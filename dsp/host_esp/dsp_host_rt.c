@@ -24,9 +24,13 @@ volatile bool dsp_cap_dac;
 volatile bool dsp_force_delay;
 volatile float dsp_bend_range = 2.0f;
 volatile uint32_t dsp_worker_misses, dsp_blocks, dsp_over_blocks;
+volatile uint32_t dsp_worker_drops, dsp_worker_skips;
+volatile uint64_t dsp_worker_drop_frame, dsp_worker_skip_frame;
 volatile uint32_t dsp_total_last, dsp_total_max;
 volatile uint32_t dsp_worker_last, dsp_worker_max;
 volatile bool dsp_split_on = true;
+volatile bool dsp_bg_sync;
+volatile bool dsp_wdrop = true;   // D O wdrop=0 (debug): render stale worker jobs too (state continuity)
 
 // Busses of the current block (audio task)
 static float bin[AMYX_DSP_NUM_IN][DSP_B];
@@ -40,6 +44,15 @@ static bool delayed_mode;                     // output one block behind (worker
 static int32_t dac_block[DSP_B * 2];
 static uint32_t in_block[DSP_B];
 static uint64_t frame_ctr;
+static uint64_t usb_out_frames;   // USB OUT frames consumed since the playback stream started
+static uint8_t usb_alt_last;
+static volatile uint32_t snap_req, snap_ack;
+// USB OUT stream position (exact compare Y): the bus frame / stream index of the first data block
+static bool s0_known;
+static uint64_t s0_frame;
+static uint32_t s0_idx, last_idx, last_got;
+static uint32_t st_pads, st_pad_frames, st_pad_first, st_skips, st_skip_frames, st_skip_first;
+static dsp_frames_snap_t snap;
 static float cv_last_out[2] = { NAN, NAN };
 static float cv_map_last[DSP_MAPS];
 
@@ -111,7 +124,7 @@ void dsp_bg_kick(void) {
 
 // Executing thread: apply queued control events between blocks. A reset waits
 // (stays queued) while the background task is inside this slot's background().
-static void drain(dsp_slot_t *s) {
+static void drain(dsp_slot_t *s, uint64_t drain_frame) {   // drain_frame: io->frame of the block being prepared
     const amyx_dsp_plugin_t *p = s->pl;
     uint32_t h = __atomic_load_n(&s->qh, __ATOMIC_ACQUIRE);
     bool applied = false;
@@ -136,6 +149,9 @@ static void drain(dsp_slot_t *s) {
             case EV_PRESET: if (p->load_preset) p->load_preset(s->mem, e.idx); break;
             case EV_RESET:
                 if (p->reset) p->reset(s->mem);
+                s->reset_at = (int64_t)s->frames_load;   // written by the executing thread: race-free X
+                s->reset_frame = (int64_t)drain_frame;
+                s->frames_reset = 0;
                 __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
                 break;
             default: break;
@@ -159,7 +175,7 @@ static void bg_fn(void *arg) {
             for (int i = 0; i < DSP_SLOTS; i++) {
                 dsp_slot_t *s = &dsp_slot[i];
                 const amyx_dsp_plugin_t *p = s->pl;
-                if (s->state != SL_ACTIVE || !p || !p->background) continue;
+                if (s->state != SL_ACTIVE || !p || !p->background || dsp_bg_sync) continue;
                 __atomic_store_n(&s->bg_busy, 1, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&s->bg_hold, __ATOMIC_SEQ_CST) || s->state != SL_ACTIVE) {
                     __atomic_store_n(&s->bg_busy, 0, __ATOMIC_SEQ_CST);
@@ -256,7 +272,7 @@ static void sp_post(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t seq) {
     sp_ctx_t *c = &s->sp->ctx;
     if (s->sp->reset) sp_stats_reset(s);
     sp_wait_pending(s);
-    drain(s);
+    drain(s, io->frame);
     c->io = *io;
     __atomic_store_n(&c->arm, seq, __ATOMIC_RELEASE);
     c->t_post = esp_timer_get_time();
@@ -397,7 +413,7 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
     s->fade = f1;
     bool posted = s->v6 && s->sp->posted;
     if (s->v6 && !posted) sp_wait_pending(s);   // ordering rule (serial after a late part)
-    if (!posted) drain(s);
+    if (!posted) drain(s, io->frame);
     if (f0 == 0.0f && f1 == 0.0f) {
         // fully bypassed: no processing
         if (posted) {   // posted before the bypass took effect: complete, discard
@@ -418,6 +434,18 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
             memcpy(pre[b], io->out[b], sizeof(float) * DSP_B);
         }
     }
+    if (dsp_bg_sync && s->pl->background && !posted) {   // debug: background synchronously, as the host emulation
+        __atomic_store_n(&s->bg_hold, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&s->bg_busy, __ATOMIC_SEQ_CST))
+            for (int g = 0; g < 100000 && s->pl->background(s->mem); g++) {
+            }
+        __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
+    }
+    if (s->y_pending && io->frame == s0_frame) {
+        s->stream0_y = (int64_t)s->frames_reset - (int64_t)s0_idx;
+        s->s0_slot_frame = (int64_t)io->frame;
+        s->y_pending = 0;
+    }
     uint32_t c0 = esp_cpu_get_cycle_count();
     if (posted) sp_finish(s, io, blk & 0xFFFFFF);
     else s->pl->process(s->mem, io);   // also split=off / serial: process() == the split path
@@ -430,6 +458,8 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
             }
         }
     }
+    s->frames_load += DSP_B;
+    s->frames_reset += DSP_B;
     s->last = dc;
     if (dc > s->max) s->max = dc;
     s->mean += ((float)dc - s->mean) * (1.0f / 64.0f);
@@ -502,6 +532,25 @@ bool dsp_split_idle(int i) {
 }
 
 
+bool dsp_frames_snapshot(dsp_frames_snap_t *out) {
+    uint32_t want = snap_req + 1;
+    __atomic_store_n(&snap_req, want, __ATOMIC_RELEASE);
+    for (int t = 0; t < 20 && __atomic_load_n(&snap_ack, __ATOMIC_ACQUIRE) != want; t++) vTaskDelay(pdMS_TO_TICKS(1));
+    if (__atomic_load_n(&snap_ack, __ATOMIC_ACQUIRE) == want) {
+        *out = snap;
+        return true;
+    }
+    for (int i = 0; i < DSP_SLOTS; i++) {   // no audio blocks: live values
+        out->load[i] = dsp_slot[i].frames_load;
+        out->reset[i] = dsp_slot[i].frames_reset;
+    }
+    out->usb_out_frames = usb_out_frames;
+    out->block_frames = frame_ctr;
+    out->pads = st_pads; out->pad_frames = st_pad_frames; out->pad_first = st_pad_first;
+    out->skips = st_skips; out->skip_frames = st_skip_frames; out->skip_first = st_skip_first;
+    return false;
+}
+
 bool amyx_dsp_host_active(void) {
     if (dsp_cap_dac || dsp_force_delay) return true;
     for (int i = 0; i < DSP_SLOTS; i++) {
@@ -525,7 +574,52 @@ static void auto_bypass_worst(bool worker) {
 
 const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     const uint32_t *u12, *u34;
-    usb_audio_block_usb(&u12, &u34);
+    uint32_t got_out = usb_audio_block_usb(&u12, &u34);
+    uint8_t alt = usb_audio_alt_out();
+    uint32_t pos_got, pos_idx = usb_audio_out_pos(&pos_got);
+    if (alt && !usb_alt_last) {   // a new playback stream
+        usb_out_frames = 0;
+        s0_known = false;
+        st_pads = st_pad_frames = st_pad_first = st_skips = st_skip_frames = st_skip_first = 0;
+        for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].stream0_y = -1;
+    }
+    usb_alt_last = alt;
+    usb_out_frames += got_out;
+    if (alt && pos_got) {
+        if (!s0_known) {   // stream frame 0 sits pos_idx frames before this block's first frame
+            s0_known = true;
+            s0_frame = frame_ctr;
+            s0_idx = pos_idx;
+            for (int i = 0; i < DSP_SLOTS; i++)
+                if (dsp_slot[i].state == SL_ACTIVE) dsp_slot[i].y_pending = 1;
+        } else if (pos_idx != last_idx + last_got) {   // stream frames that never reached the bus
+            if (!st_skips) st_skip_first = last_idx + last_got;
+            st_skips++;
+            st_skip_frames += pos_idx - (last_idx + last_got);
+        }
+        if (pos_got < DSP_B) {
+            if (!st_pads) st_pad_first = pos_idx + pos_got;
+            st_pads++;
+            st_pad_frames += DSP_B - pos_got;
+        }
+        last_idx = pos_idx;
+        last_got = pos_got;
+    } else if (alt && s0_known) {   // streaming, but no data this block
+        if (!st_pads) st_pad_first = last_idx + last_got;
+        st_pads++;
+        st_pad_frames += DSP_B;
+    }
+    if (snap_req != snap_ack) {   // D S: all frame counters from this one block
+        for (int i = 0; i < DSP_SLOTS; i++) {
+            snap.load[i] = dsp_slot[i].frames_load;
+            snap.reset[i] = dsp_slot[i].frames_reset;
+        }
+        snap.usb_out_frames = usb_out_frames;
+        snap.block_frames = frame_ctr;
+        snap.pads = st_pads; snap.pad_frames = st_pad_frames; snap.pad_first = st_pad_first;
+        snap.skips = st_skips; snap.skip_frames = st_skip_frames; snap.skip_first = st_skip_first;
+        __atomic_store_n(&snap_ack, snap_req, __ATOMIC_RELEASE);
+    }
     const uint32_t *insrc = usb_audio_block_in_frames();
     block_cc = esp_cpu_get_cycle_count();
     usb_audio_config_t cfg;
@@ -676,6 +770,10 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
             }
         }
         dsp_job_t *jb = &jobs[blk % DSP_JOBS];
+        if (jb->state == 1) {
+            dsp_worker_skips++;
+            dsp_worker_skip_frame = frame_ctr;
+        }
         if (jb->state != 1) {   // free (a still-running job keeps its slot; this block's job is skipped)
             memcpy(jb->in, bin, sizeof(jb->in));
             memcpy(jb->out, bout, sizeof(jb->out));
@@ -721,10 +819,30 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     return dac_block;
 }
 
+// D T ctx=worker (debug): run a function in the worker task (no jobs meanwhile)
+static void (*volatile worker_hook)(void *);
+static void *volatile worker_hook_arg;
+static volatile int worker_hook_done;
+bool dsp_run_on_worker(void (*fn)(void *), void *arg, int timeout_ms) {
+    if (!worker_task) return false;
+    worker_hook_arg = arg;
+    worker_hook_done = 0;
+    worker_hook = fn;
+    xTaskNotifyGive(worker_task);
+    for (int t = 0; t < timeout_ms && !worker_hook_done; t++) vTaskDelay(pdMS_TO_TICKS(1));
+    return worker_hook_done;
+}
+
 static void worker_fn(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (worker_hook) {
+            void (*fn)(void *) = worker_hook;
+            worker_hook = NULL;
+            fn(worker_hook_arg);
+            worker_hook_done = 1;
+        }
         int64_t busy_since = esp_timer_get_time();
         for (;;) {   // posted jobs, oldest first
             dsp_job_t *jb = NULL;
@@ -733,7 +851,9 @@ static void worker_fn(void *arg) {
             if (!jb) break;
             // A job the audio task can no longer use (older than blk - depth): drop it
             // instead of burning core 0 on it.
-            if ((int32_t)(jb->seq - (blk - dsp_worker_depth)) < 0) {
+            if (dsp_wdrop && (int32_t)(jb->seq - (blk - dsp_worker_depth)) < 0) {
+                dsp_worker_drops++;
+                dsp_worker_drop_frame = jb->frame;
                 __atomic_store_n(&jb->state, 0, __ATOMIC_RELEASE);
                 continue;
             }

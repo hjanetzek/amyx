@@ -125,6 +125,9 @@ struct DspSlot {
     std::string split;             // on | serial | admit_serial | off
     double est0 = 0, c0 = 0, wait = 0;   // core 0's admitted share, mean core-0 parts, mean barrier wait (%)
     unsigned long part_late = 0, steals = 0, split_off = 0;
+    // frames process() rendered since the load / since the last reset (compare protocol; sampled
+    // in the same audio block as DspStatus::usb_out_frames)
+    unsigned long long frames_load = 0, frames_reset = 0;
     KeyValues raw;
 };
 
@@ -133,6 +136,8 @@ struct DspStatus {
     double total = 0, total_max = 0, worker = 0, worker_max = 0;   // % of the block budget
     unsigned long worker_misses = 0, overrun_blocks = 0;
     std::string capture;           // src (USB IN = adc/loopback/sine) | dac (device compare)
+    unsigned long long usb_out_frames = 0;   // USB OUT frames consumed since the playback stream started
+    bool frames_sampled = false;   // the frame counters come from one audio block
     double bend_range = 2;
     KeyValues raw;
 };

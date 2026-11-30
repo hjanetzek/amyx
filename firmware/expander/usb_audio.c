@@ -206,6 +206,11 @@ static inline void ring_drop_all(ring_idx_t *r) {   // consumer side
 static volatile bool in_isr_active;
 static volatile bool out_isr_active;
 static volatile uint32_t out_gen;   // bumped on every OUT stream start (consumer resyncs)
+// Stream position of the consumed frames (DSP host, compare protocol): out_ri.head at the stream
+// start = stream frame 0; each pop records the stream index of its first frame (ring tail - base:
+// trims, drop-alls and overrun-dropped packets are accounted for by the ring indices themselves)
+static volatile uint32_t out_head_base;
+static uint32_t out_pop_idx, out_pop_got;
 static volatile uint32_t in_gen;    // bumped on every IN stream start (ISR resyncs)
 static int32_t in_last_fn = -1;     // USB frame of the previous IN/OUT completion (ISR)
 static int32_t out_last_fn = -1;
@@ -323,6 +328,7 @@ void usb_audio_set_config(const usb_audio_config_t *c) {
     bool src_changed = n.in_source != cfg.in_source;
     cfg = n;
     if (src_changed) {
+        out_head_base = out_ri.head;
         out_gen++;   // loopback moves the OUT consumer; restart its prefill
     }
 }
@@ -661,6 +667,7 @@ static int32_t mix_buf[BLOCK_FRAMES * AMYX_N_CHANNELS];
 // Takes up to BLOCK_FRAMES frames from out_ring into frame4_buf, handling
 // prefill and underruns. Returns the frames taken; the rest is silence.
 static uint32_t out_consume_block(void) {
+    out_pop_got = 0;
     if (!out_isr_active) {
         out_playing = false;
         if (ring_fill(&out_ri)) {
@@ -701,6 +708,8 @@ static uint32_t out_consume_block(void) {
         stats.out_ring_max = fill;
     }
     uint32_t got = fill < BLOCK_FRAMES ? fill : BLOCK_FRAMES;
+    out_pop_idx = out_ri.tail - out_head_base;
+    out_pop_got = got;
     ring_read64(out_ring, OUT_RING_N, &out_ri, frame4_buf, got);
     stats.out_played_frames += got;
     if (got < BLOCK_FRAMES) {
@@ -852,6 +861,15 @@ uint32_t usb_audio_block_usb(const uint32_t **ch12, const uint32_t **ch34) {
     *ch12 = dry_buf;
     *ch34 = ch34_buf;
     return dry_got;
+}
+
+uint32_t usb_audio_out_pos(uint32_t *got) {
+    *got = out_pop_got;
+    return out_pop_idx;
+}
+
+uint8_t usb_audio_alt_out(void) {
+    return stats.alt_out;
 }
 
 const uint32_t *usb_audio_block_in_frames(void) {
@@ -1018,6 +1036,7 @@ static void set_stream(uint8_t itf, uint8_t alt) {
             uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();
             out_last_fn = -1;
             DWC2_GINTSTS = GINTSTS_INCOMPISOOUT;
+            out_head_base = out_ri.head;
             out_gen++;
             out_isr_active = true;
             portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);

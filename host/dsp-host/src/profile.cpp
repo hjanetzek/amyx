@@ -551,7 +551,8 @@ static RunResult board_run(amyx::Control &ctl, amyx::MidiPort &synth, const amyx
 }
 
 // the defaults (option B): placement from the typical phase's p99 -- <= 50 % inline (no
-// overruns), <= 70 % worker wdelay=1 (no misses), else wdelay=2; admission from the stress
+// overruns; API v6 plugins with split active: <= 70 %, as their sp99), <= 70 % worker wdelay=1
+// (no misses), else wdelay=2; admission from the stress
 // phase's p99 (sp99, the firmware's budget); heavy: stress p99 > 90 % or misses at wdelay=2;
 // spike: the overall max > 100 % of the block
 static ProfileLine derive(const std::string &name, const std::vector<RunResult> &runs, double budget, std::string *why,
@@ -590,9 +591,15 @@ static ProfileLine derive(const std::string &name, const std::vector<RunResult> 
     // a placement must also be admissible with its own stress p99 (the firmware's admission
     // uses sp99): inline <= 70 %, worker wdelay=1 <= 85 %, wdelay=2 <= 100 %
     auto sp = [&](const RunResult *r) { return 100.0 * r->stress.p99 / budget; };
-    if (in && pct(in) <= 50.0 && !in->typ.overruns && sp(in) <= 70.0) {
+    // API v6 plugins with split active on the board (4i): their parts already use core 0 in the
+    // same block, so inline is the placement as long as it is admissible: typical p99 and sp99
+    // <= 70 % (the inline admission limit), no overruns/misses in the typical phase. Others: 50 %.
+    const bool split_in = in && in->typ.split;
+    const double in_limit = split_in ? 70.0 : 50.0;
+    if (in && pct(in) <= in_limit && !in->typ.overruns && !in->typ.misses && sp(in) <= 70.0) {
         take(in, 1, 1);
-        *why = "inline: typical p99 " + std::to_string((int)pct(in)) + " % <= 50 %";
+        *why = std::string(split_in ? "inline + split" : "inline") + ": typical p99 " + std::to_string((int)pct(in)) +
+               " % <= " + std::to_string((int)in_limit) + " %, sp99 " + std::to_string((int)sp(in)) + " % <= 70 %";
     } else if (w1 && pct(w1) <= 70.0 && !w1->typ.misses && sp(w1) <= 85.0) {
         take(w1, 0, 1);
         *why = "worker wdelay=1: typical p99 " + std::to_string((int)pct(w1)) + " % <= 70 %, no misses, sp99 " +
@@ -761,7 +768,7 @@ int cmd_profile(const ProfileOpts &o)
                 std::to_string(block) + " x " + std::to_string(dma) + " DMA, budget " + std::to_string((long)budget) +
                 " cycles/block (240 MHz)",
             "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "
-            "(cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline, <= 70 % worker wdelay=1, "
+            "(cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline (split v6 plugins: p99 and sp99 <= 70 % inline), <= 70 % worker wdelay=1, "
             "else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max "
             "> 100 % of the block; split: API v6 parts=<max parts> part=<per-part p99> mix=<num_parts+mix p99>, typical "
             "and stress (_sp99) -> per-core admission)"};

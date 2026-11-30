@@ -182,6 +182,10 @@ void usb_audio_block_written(size_t bytes_written, uint32_t wait_us);
 //   set_in_hold:     true = block_in leaves the IN push to block_in_push()
 //   block_out_external: the caller writes its own DAC block (stats only)
 uint32_t usb_audio_block_usb(const uint32_t **ch12, const uint32_t **ch34);
+uint8_t usb_audio_alt_out(void);   // the playback AS interface's alt setting (0 = not streaming)
+// This block's USB OUT data: the stream index (frames since the OUT stream start) of its first
+// frame, and the frames taken (*got; the rest of the block is silence)
+uint32_t usb_audio_out_pos(uint32_t *got);
 const uint32_t *usb_audio_block_in_frames(void);
 void usb_audio_set_in_hold(bool hold);
 void usb_audio_block_in_push(const uint32_t *frames);

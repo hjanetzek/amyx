@@ -122,6 +122,15 @@ typedef struct {
     volatile uint32_t overs, consec, misses, autocount;
     // voice-parallel split (4i): v6 = the plugin's split table, sp = its state (allocated
     // in internal RAM at load; NULL = the slot runs the serial process())
+    // frame counters (compare protocol): frames process() (or the split path) rendered since
+    // load / since the last reset() (executing thread writes)
+    uint64_t frames_load, frames_reset;
+    int64_t reset_frame;        // io->frame (bus frame) of the block where the last reset was applied
+    int64_t s0_slot_frame;      // io->frame of the block in which stream0_y was taken
+    int64_t reset_at;           // frames_load when the last reset() was applied (exact compare X; -1 none)
+    int64_t stream0_y;          // frames_reset when USB OUT stream frame 0 was (or would have been) the
+                                // slot's input (exact compare Y; -1 = unknown / no stream since load)
+    volatile uint8_t y_pending; // the audio task armed it at the stream's first data block
     const amyx_dsp_plugin_t *v6;   // == pl when the slot splits
     uint32_t est0;              // split slots: core 0's admitted share (cycles per block)
     struct dsp_split *sp;
@@ -141,13 +150,29 @@ extern dsp_map_t dsp_map[DSP_MAPS];
 extern portMUX_TYPE dsp_ev_mux;
 extern volatile bool dsp_cap_dac;     // USB IN 1/2 = DAC bus (device compare)
 extern volatile bool dsp_force_delay;
-extern volatile bool dsp_split_on;    // D O split=on|off (off: v6 parts all on core 1)
+// Frame counters sampled in one audio block (D S): control requests, the audio task copies
+typedef struct {
+    uint64_t load[DSP_SLOTS], reset[DSP_SLOTS];
+    uint64_t usb_out_frames;   // USB OUT frames consumed since the playback stream (alt) started
+    uint64_t block_frames;     // frame counter of the sampled block
+    // USB OUT continuity since the stream started: pads (silence in the bus: underruns, blocks
+    // without data) and skips (stream frames that never reached the bus), events / frames / the
+    // stream index of the first one
+    uint32_t pads, pad_frames, pad_first, skips, skip_frames, skip_first;
+} dsp_frames_snap_t;
+bool dsp_frames_snapshot(dsp_frames_snap_t *out);   // false: no audio block within 20 ms (live values)
+extern volatile bool dsp_split_on;
+extern volatile bool dsp_bg_sync;
+extern volatile bool dsp_wdrop;     // D O bgsync=1 (debug): the executing thread runs background() before each block    // D O split=on|off (off: v6 parts all on core 1)
 const amyx_dsp_plugin_t *dsp_v6_of(const amyx_dsp_plugin_t *p);   // p if it has a usable v6 split, else NULL
 bool dsp_split_idle(int slot);
-bool dsp_split_task(void);        // create the core-0 part task (first v6 load)    // no part of the slot pending/rendering
+bool dsp_split_task(void);
+bool dsp_run_on_worker(void (*fn)(void *), void *arg, int timeout_ms);   // debug (D T ctx=worker)        // create the core-0 part task (first v6 load)    // no part of the slot pending/rendering
 extern volatile uint8_t dsp_worker_depth;   // worker deadline in blocks (1 or 2) // keep the one-block worker path engaged (fixed latency)
 extern volatile float dsp_bend_range;  // semitones
 extern volatile uint32_t dsp_worker_misses, dsp_blocks, dsp_over_blocks;
+extern volatile uint32_t dsp_worker_drops, dsp_worker_skips;   // stale jobs dropped / posts skipped (slot busy)
+extern volatile uint64_t dsp_worker_drop_frame, dsp_worker_skip_frame;   // bus frame of the last one
 extern volatile uint32_t dsp_total_last, dsp_total_max;
 extern volatile uint32_t dsp_worker_last, dsp_worker_max;
 
