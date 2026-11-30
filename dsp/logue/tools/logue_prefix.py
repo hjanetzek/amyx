@@ -12,9 +12,12 @@ one symbol (also an undefined reference): used by tulip/amyboard/dsp/mi for the 
 descriptor and the per-instance name/state symbols. Writes OUT.o.syms (the mapping).
 atexit/__cxa_atexit references become amyx_logue_no_atexit/_no_cxa_atexit (static destructors never run).
 
---ld LD: the instance's whole mutable state (.data/.bss/COMMON of the unit and its runtime
-copy) is gathered by `ld -r -T` into one section .data.lgu_state_<prefix> between the symbols
-<prefix>state_start/_end, plus an equally sized .bss.lgu_snap_<prefix> (--snap-section: e.g. PSRAM) (<prefix>snap): the
+--ld LD: the instance's whole mutable state (the unit and its runtime copy) is gathered by
+`ld -r -T`: the initialized part (.data/.sdata) into .data.lgu_state_<prefix> between the symbols
+<prefix>state_start/_end, the zero-initialized part (.bss/.sbss/COMMON) into a NOLOAD
+.bss.lgu_bss_<prefix> (--bss-section: e.g. .ext_ram.bss.lgu_bss_ = PSRAM on ESP-IDF, zeroed at boot
+before the static constructors) between <prefix>bss_start/_end, plus a snapshot of both,
+.bss.lgu_snap_<prefix> (--snap-section: e.g. PSRAM) (<prefix>snap = data then bss): the
 adapter snapshots the state at the instance's first init (= the state after the static
 constructors ran at startup) and restores it at every later init, so a (re)loaded instance
 always starts exactly as after boot -- whatever the unit's unit_init() forgets to reset.
@@ -43,6 +46,8 @@ def main():
     ap.add_argument("--ld", help="linker for the state gathering (ld -r -T)")
     ap.add_argument("--snap-section", help="section name prefix of the snapshot (default .bss.lgu_snap_; "
                     "ESP-IDF PSRAM: .ext_ram.bss.lgu_snap_, needs CONFIG_SPIRAM_ALLOW_BSS_EXT_MEM_PLACEMENT)")
+    ap.add_argument("--bss-section", help="section name prefix of the zero-initialized state (default "
+                    ".bss.lgu_bss_; ESP-IDF PSRAM: .ext_ram.bss.lgu_bss_, same config)")
     ap.add_argument("inp")
     ap.add_argument("out")
     a = ap.parse_args()
@@ -89,16 +94,22 @@ def main():
   .data.lgu_state_%(p)s : ALIGN(16) {
     %(p)sstate_start = .;
     LONG(0)
-    *(.data .data.* .sdata .sdata.* .bss .bss.* .sbss .sbss.* COMMON)
+    *(.data .data.* .sdata .sdata.*)
     . = ALIGN(16);
     %(p)sstate_end = .;
   }
+  %(bss)s (NOLOAD) : ALIGN(16) {
+    %(p)sbss_start = .;
+    *(.bss .bss.* .sbss .sbss.* COMMON)
+    . = ALIGN(16);
+    %(p)sbss_end = .;
+  }
   %(snap)s (NOLOAD) : ALIGN(16) {
     %(p)ssnap = .;
-    . = . + SIZEOF(.data.lgu_state_%(p)s);
+    . = . + SIZEOF(.data.lgu_state_%(p)s) + SIZEOF(%(bss)s);
   }
 }
-""" % {"p": p, "snap": (a.snap_section or ".bss.lgu_snap_") + p})
+""" % {"p": p, "snap": (a.snap_section or ".bss.lgu_snap_") + p, "bss": (a.bss_section or ".bss.lgu_bss_") + p})
         r = subprocess.run([a.ld, "-r", "-T", script, "-o", a.out, tmp], capture_output=True, text=True)
         if r.returncode:
             sys.exit(r.stderr)

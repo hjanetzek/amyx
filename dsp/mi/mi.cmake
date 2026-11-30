@@ -68,7 +68,10 @@ function(amyx_mi_build)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AMYX_MI_DIR}/tools/mi_prepare.py
                  ${M_SRC}/eurorack/${family}/test/makefile ${M_SRC}/eurorack/plaits/dsp/dsp.h
                  ${M_SRC}/eurorack/plaits/dsp/voice.h ${M_SRC}/eurorack/plaits/dsp/voice.cc
-                 ${M_SRC}/eurorack/rings/resources.h ${M_SRC}/eurorack/rings/resources.cc)
+                 ${M_SRC}/eurorack/rings/resources.h ${M_SRC}/eurorack/rings/resources.cc
+                 ${M_SRC}/eurorack/rings/dsp/part.h ${M_SRC}/eurorack/rings/dsp/part.cc ${M_SRC}/eurorack/rings/dsp/plucker.h
+                 ${M_SRC}/eurorack/rings/dsp/string.h ${M_SRC}/eurorack/rings/dsp/string.cc
+                 ${M_SRC}/stmlib/utils/random.h)
     if(rc)
       message(FATAL_ERROR "mi: ${name}: staging failed")
     endif()

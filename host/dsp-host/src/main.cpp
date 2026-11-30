@@ -65,6 +65,10 @@ struct Opts {
     unsigned rate = 0;   // --rate (0 = 44100, or the board's rate for compare/compare-osc/realtime)
     std::vector<std::string> pos;
     bool lv2_cv_params = true;
+    bool split = true;          // API v6 parts (--split on|off)
+    long board_x = -1, board_y = -1;   // compare --board-frames X,Y: the board ran X frames from load to
+                                       // the reset, then Y frames to the signal (exact host emulation)
+    int parts_threads = 1;      // --parts-threads 2: the parts on two threads (TSan test)
 };
 
 static void usage()
@@ -76,7 +80,7 @@ static void usage()
         "  realtime -p P... [--device amyboard|<RtAudio name substring>] [--midi-in amyboard|<port>]\n"
         "           [--play in.wav] [--frames N] [--periods N] [--rt PRIO] [--seconds N]\n"
         "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
-        "  compare  -p P... [--self-test] [--seconds S]    host vs board output (parity test)\n"
+        "  compare  -p P... [--self-test] [--seconds S] [--board-frames X,Y]   host vs board output (parity test)\n"
         "  compare-osc -p OSC [-p OSC]  [--set I.PARAM=V]  osc parity: notes on ch I+1, k/onset fit\n"
         "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
         "           category stimulus, inline + worker wdelay 1/2, defaults -> profiles/esp32s3_<rate>_<block>x<dma>.txt\n"
@@ -95,6 +99,7 @@ static void usage()
         "  --out-map BUS,..    output busses -> WAV channels (dac_l dac_r usb_in1 usb_in2)\n"
         "  --dry OUT=IN,..     dry pre-fill (default dac_l=usb1,dac_r=usb2,usb_in1=adc_l,usb_in2=adc_r)\n"
         "  --tail S            run S seconds past the input   --s16  quantize I/O to S16 like the board\n"
+        "  --split on|off      API v6 parts: split (default) or process()   --parts-threads 2  parts on 2 threads\n"
         "  --pcm16             write PCM16 instead of float32  --bend-range ST  --tempo BPM  --midi-ch C\n",
         AMYX_DSP_API_VERSION);
 }
@@ -146,6 +151,17 @@ static Opts parse(int argc, char **argv)
         else if (a == "--check") o.check = true;
         else if (a == "--stimulus") o.stimulus = true;
         else if (a == "--out") o.out_profile = val();
+        else if (a == "--split") {
+            std::string v = val();
+            if (v != "on" && v != "off")
+                throw std::runtime_error("--split on|off");
+            o.split = v == "on";
+        } else if (a == "--parts-threads") o.parts_threads = std::max(1, atoi(val().c_str()));
+        else if (a == "--board-frames") {
+            std::string v = val();
+            if (sscanf(v.c_str(), "%ld,%ld", &o.board_x, &o.board_y) != 2 || o.board_x < 0 || o.board_y < 0)
+                throw std::runtime_error("--board-frames X,Y");
+        }
         else if (a == "--cv-params") o.lv2_cv_params = true;
         else if (a == "--no-cv-params") o.lv2_cv_params = false;
         else if (a == "--dsp-dir") o.dsp_dir = val();
@@ -170,6 +186,8 @@ static std::vector<std::string> split(const std::string &s, char sep)
 // -p NAME[:PRESET][@LABEL]
 static void add_plugins(SlotHost &h, const Opts &o)
 {
+    h.split = o.split;
+    h.parts_threads = o.parts_threads;
     for (auto spec : o.plugins) {
         std::string label, preset;
         size_t at = spec.find('@');
@@ -1036,7 +1054,9 @@ static int cmd_compare(const Opts &o)
     // the host run: `preroll` silent frames after init (the board's frames between the slot
     // reset and the signal; output dropped), then the test signal on the plugin's default input
     // busses (USB OUT 1/2, or 3/4 for fx)
-    auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r) {
+    // reset_at >= 0: reset() every slot at that frame (as the board's D Z before the signal), so
+    // free-running state (oscillator phases, LFOs, swap timing) matches when X/Y are exact
+    auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r, long reset_at = -1) {
         SlotHost h((float)g_sr, n);
         add_plugins(h, o);
         Schedule sc;
@@ -1050,6 +1070,8 @@ static int cmd_compare(const Opts &o)
         const float *ip[AMYX_DSP_NUM_IN];
         float *op[AMYX_DSP_NUM_OUT];
         for (size_t pos = 0; pos < tot; pos += n) {
+            if (reset_at >= 0 && pos == (size_t)reset_at)
+                h.reset_all();
             sc.run_until(h, h.frame());
             for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
                 ip[i] = ib[(size_t)i].data() + pos;
@@ -1103,6 +1125,25 @@ static int cmd_compare(const Opts &o)
         Diff ns = diff_at(hl, hr, dl, dr, fd - fh);
         show("first non-silent sample alignment", fd - fh, ns);
     }
+    // 3a. exact: the board's frame counts (load -> reset X, reset -> signal Y), when known
+    if (o.board_x >= 0) {
+        std::vector<float> l, r;
+        run_host(o.n, (size_t)(o.board_x + o.board_y), l, r, o.board_x);
+        long lg0 = best_lag2(mono(l, r), mono(dl, dr));
+        Diff bx = diff_at(l, r, dl, dr, lg0);
+        long bl = lg0;
+        for (long lg = lg0 - 4; lg <= lg0 + 4; lg++) {
+            Diff d = diff_at(l, r, dl, dr, lg);
+            if (d.rms_db < bx.rms_db) {
+                bx = d;
+                bl = lg;
+            }
+        }
+        show(("board frames X=" + std::to_string(o.board_x) + " Y=" + std::to_string(o.board_y) + " (exact)").c_str(), bl, bx);
+        bool match = bx.maxd <= tol;
+        printf("-> %s (tolerance %.1f LSB)\n", match ? "MATCH" : "DIFFER", tol * 32768.0);
+        return match ? 0 : 4;
+    }
     // 3. host pre-roll search (state that advances without input: LFOs, counters), coarse then fine
     Diff best = raw;
     size_t best_pre = 0;
@@ -1134,6 +1175,24 @@ static int cmd_compare(const Opts &o)
     show(("best host pre-roll " + std::to_string(best_pre) + " frames" +
           (o.self_test ? " (true " + std::to_string(known_preroll) + ")" : "")).c_str(),
          best_lag, best);
+    if (const char *dump = getenv("AMYX_COMPARE_DUMP")) {   // <prefix>_host.wav / _board.wav, aligned
+        std::vector<float> l, r;
+        run_host(o.n, best_pre, l, r);
+        Wav hw, bw;
+        hw.rate = bw.rate = g_sr;
+        hw.ch = {l, r};
+        bw.ch = {std::vector<float>(l.size(), 0.0f), std::vector<float>(l.size(), 0.0f)};
+        for (size_t i = 0; i < l.size(); i++) {
+            long j = (long)i + best_lag;
+            if (j >= 0 && (size_t)j < dl.size()) {
+                bw.ch[0][i] = dl[(size_t)j];
+                bw.ch[1][i] = dr[(size_t)j];
+            }
+        }
+        wav_write(std::string(dump) + "_host.wav", hw, true);
+        wav_write(std::string(dump) + "_board.wav", bw, true);
+        printf("dumped %s_host.wav / _board.wav (aligned at the best pre-roll)\n", dump);
+    }
     bool match = best.maxd <= tol;
     printf("-> %s (tolerance %.1f LSB)\n", match ? "MATCH" : "DIFFER", tol * 32768.0);
     return match ? 0 : 4;

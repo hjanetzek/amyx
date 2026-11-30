@@ -13,13 +13,17 @@
 // chunk rate) through a FIFO: +16 frames (0.33 ms) latency, output independent of the host
 // block size. Memory: the Part object and the 64 KiB reverb RAM in mem. 48 kHz native; retuned at
 // 44.1 kHz (forced_48k: 8.8 % slow otherwise).
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstring>
 #include <new>
 
 #include "amyx_dsp.h"
 #include "mi_glue.h"
 #include "rings/dsp/part.h"
 #include "rings/dsp/strummer.h"
+#include "stmlib/dsp/units.h"
 
 namespace {
 
@@ -87,6 +91,27 @@ const char *const kStereo[3] = {"Odd/Even", "Mono", "Auto"};
 const char *const kChords[11] = {"Oct", "5th", "sus4", "m", "m7", "m9", "m11", "6/9", "M9", "M7", "M"};
 const char *const kIntervals[11] = {"-Oct", "M2", "m3", "M3", "4th", "5th", "M6", "m7", "M7", "Oct", "+-Oct"};
 
+// API v6 parts: the voices render as parts (one per voice; num_parts = the polyphony). Per call,
+// num_parts() plans every 16-frame chunk that completes in it (input FIFO, noise gate, strummer,
+// note filter, voice allocation, which Part, fade gains); process_part(v) renders voice v of those
+// chunks (rings::Part's voice loop body, verbatim, with per-call buffers); process_mix() sums the
+// voices in voice order (the same float operations as Part::Process) and runs the shared stages
+// (String+Reverb's reverb, the limiter, stereo/level/fade) and the output FIFO.
+const uint32_t kMaxChunks = 64;   // chunks completing in one call: (15 + n) / 16, n <= 1009
+const uint32_t kParts = rings::kMaxPolyphony;
+
+struct ChunkPlan {
+    float in[kChunk];                    // the exciter input, after the gate/strummer/anti-denormal
+    rings::PerformanceState ps;
+    rings::Patch pa;
+    int part;                            // which Part (0/1) renders this chunk
+    int poly;                            // its polyphony
+    int32_t active_voice;
+    float note[rings::kMaxPolyphony];
+    bool mono, fade;
+    float g0, g1;                        // the gain ramp (g0 == g1 when not fading)
+};
+
 struct St {
     rings::Part part[2];
     uint16_t reverb[2][kReverbWords];
@@ -112,6 +137,15 @@ struct St {
     float in[kChunk], out[kChunk], aux[kChunk];
     float out_l[kChunk], out_r[kChunk];
     uint32_t pos;
+    // API v6 plan (written by num_parts, read by the parts and the mix)
+    uint32_t pos0, nchunks, nparts;
+    bool publish_deferred;               // a deferred request, published at the next num_parts
+    ChunkPlan plan[kMaxChunks];
+    // per-voice RNG streams (voice 0: the global one) per Part, and the background's scratch stream
+    uint32_t rng[2][kParts], rng_cfg[2];
+    // process(): its own part scratch, after St in mem (kParts x 2 channels x pframes)
+    uint32_t pframes;
+    float *scratch;
 };
 
 St *st(void *mem) { return static_cast<St *>(mem); }
@@ -120,11 +154,39 @@ const int32_t kPoly[3] = {1, 2, 4};
 
 uint32_t pack(uint32_t gen, int model, int poly) { return (gen << 8) | ((uint32_t)model << 4) | (uint32_t)poly; }
 
-// a Part's resonator configuration: set_polyphony/set_model, then one silent chunk so that
-// Part::Process runs ConfigureResonators (the expensive part) here, not in the audio thread
-void configure(St *s, int k, int model, int poly)
+// RNG streams: voice 0 draws from the global stream (as the module: polyphony 1 renders as before);
+// voices 1..3 have their own, so voices are independent (parts). String i belongs to voice
+// i % polyphony. During the background's configure chunk the Part draws from a scratch stream
+// (the global one belongs to the playing Part's voice 0, on another thread)
+void set_rngs(St *s, int k, int poly, bool scratch)
 {
     rings::Part &P = s->part[k];
+    uint32_t *g = stmlib::Random::state_ptr();
+    for (int v = 0; v < rings::kMaxPolyphony; v++)
+        P.plucker_[v].set_rng(scratch ? &s->rng_cfg[k] : v == 0 ? g : &s->rng[k][v]);
+    for (int i = 0; i < rings::kNumStrings; i++) {
+        int v = i % kPoly[poly];
+        P.string_[i].set_rng(scratch ? &s->rng_cfg[k] : v == 0 ? g : &s->rng[k][v]);
+    }
+}
+
+// a Part's resonator configuration: set_polyphony/set_model, then one silent chunk so that
+// Part::Process runs ConfigureResonators (the expensive part) here, not in the audio thread.
+// global_rng: init (serial) draws from the global stream as before; the background doesn't
+void configure(St *s, int k, int model, int poly, bool global_rng)
+{
+    rings::Part &P = s->part[k];
+    for (int v = 1; v < rings::kMaxPolyphony; v++)
+        s->rng[k][v] = 0x9E3779B9u * (uint32_t)(v + 4 * k);   // reseeded with every configuration
+    s->rng_cfg[k] = 0x2545F491u + (uint32_t)k;
+    set_rngs(s, k, poly, !global_rng);
+    if (global_rng) {   // the configure chunk below: voice 0's objects on the global stream only
+        uint32_t *g = stmlib::Random::state_ptr();
+        for (int v = 0; v < rings::kMaxPolyphony; v++)
+            P.plucker_[v].set_rng(g);
+        for (int i = 0; i < rings::kNumStrings; i++)
+            P.string_[i].set_rng(g);
+    }
     P.set_polyphony(kPoly[poly]);
     P.set_model((rings::ResonatorModel)model);
     rings::PerformanceState ps;
@@ -136,6 +198,7 @@ void configure(St *s, int k, int model, int poly)
     for (size_t i = 0; i < kChunk; i++)
         s->bg_in[i] = 0.0f;
     P.Process(ps, pa, s->bg_in, s->bg_out, s->bg_aux, kChunk);
+    set_rngs(s, k, poly, false);
 }
 
 // process thread: publish the current target to the background thread
@@ -147,16 +210,27 @@ void request(St *s)
     s->want.store(w, std::memory_order_release);
 }
 
-amyx_dsp_mem_req_t mem_req(float, uint32_t)
+uint32_t part_frames(uint32_t max_block) { return (max_block + (uint32_t)kChunk - 1u + 3u) & ~3u; }
+
+size_t st_size() { return (sizeof(St) + 15u) & ~(size_t)15u; }
+
+amyx_dsp_mem_req_t mem_req(float, uint32_t max_block)
 {
-    amyx_dsp_mem_req_t r = {sizeof(St), 0};   // two Parts + two reverb RAMs: ~354 KiB (PSRAM)
+    // two Parts + two reverb RAMs: ~354 KiB (PSRAM), + process()'s own part scratch
+    amyx_dsp_mem_req_t r = {st_size() + (size_t)kParts * 2u * part_frames(max_block) * sizeof(float), 0};
     return r;
 }
 
-int init(void *mem, void *, float sr, uint32_t)
+int init(void *mem, void *, float sr, uint32_t max_block)
 {
+    if ((15u + max_block) / kChunk > kMaxChunks)
+        return -1;
     state_restore();
     St *s = new (mem) St;
+    s->pframes = part_frames(max_block);
+    s->scratch = reinterpret_cast<float *>(static_cast<char *>(mem) + st_size());
+    s->pos0 = s->nchunks = s->nparts = 0;
+    s->publish_deferred = false;
     s->strummer.Init(0.01f, rings::kSampleRate / kChunk);
     for (int i = 0; i < P_N; i++)
         s->p[i] = kParams[i].def;
@@ -165,7 +239,7 @@ int init(void *mem, void *, float sr, uint32_t)
     s->active_model = s->target_model = (int)kParams[P_MODEL].def;
     s->active_poly = s->target_poly = (int)kParams[P_POLY].def;
     s->part[0].Init(s->reverb[0]);
-    configure(s, 0, s->active_model, s->active_poly);   // here, not in the first process()
+    configure(s, 0, s->active_model, s->active_poly, true);   // here, not in the first process()
     s->blk = s->req_blk = 0;
     s->pending = s->deferred = false;
     s->fading = 0;
@@ -185,14 +259,17 @@ int init(void *mem, void *, float sr, uint32_t)
     return 0;
 }
 
-void render_chunk(St *s)
+const int32_t kPingPattern[] = {1, 0, 2, 1, 0, 2, 1, 0};   // rings/dsp/part.cc
+
+// one chunk's planning: render_chunk()'s input stage + Part::Process up to the voice loop
+void plan_chunk(St *s, ChunkPlan &c)
 {
-    rings::Patch pa;
+    rings::Patch &pa = c.pa;
     pa.structure = s->p[P_STRUCTURE];
     pa.brightness = s->p[P_BRIGHTNESS];
     pa.damping = s->p[P_DAMPING];
     pa.position = s->p[P_POSITION];
-    rings::PerformanceState ps;
+    rings::PerformanceState &ps = c.ps;
     int exc = (int)s->p[P_EXCITER];
     bool onsets = (int)s->p[P_STRUM] == 1;
     ps.internal_exciter = exc == 2;
@@ -206,35 +283,49 @@ void render_chunk(St *s)
     ps.chord = (int32_t)s->p[P_CHORD];
     if (exc == 2)
         for (size_t i = 0; i < kChunk; i++)
-            s->in[i] = 0.0f;
+            c.in[i] = 0.0f;
     // the module's input noise gate
     for (size_t i = 0; i < kChunk; i++) {
-        float x = s->in[i];
+        float x = c.in[i];
         float error = x * x - s->in_level;
         s->in_level += error * (error > 0.0f ? 0.1f : 0.0001f);
         float gain = s->in_level <= 0.00003f ? (1.0f / 0.00003f) * s->in_level : 1.0f;
-        s->in[i] = gain * x;
+        c.in[i] = gain * x;
     }
-    s->strummer.Process(onsets ? s->in : nullptr, kChunk, &ps);
+    s->strummer.Process(onsets ? c.in : nullptr, kChunk, &ps);
     // anti-denormal: the module runs on a Cortex-M4 with flush-to-zero; we don't (host x86 without
     // DAZ/FTZ, the ESP32-S3), so decaying resonator/reverb states would go subnormal. A +-1e-20
     // alternating offset (-400 dBFS) keeps them normal (after the onset detector)
     for (size_t i = 0; i < kChunk; i++)
-        s->in[i] += (i & 1) ? -1e-20f : 1e-20f;
-    s->part[s->active].Process(ps, pa, s->in, s->out, s->aux, kChunk);
+        c.in[i] += (i & 1) ? -1e-20f : 1e-20f;
+    // rings::Part::Process up to the voice loop (bypass is never set)
+    c.part = s->active;
+    rings::Part &P = s->part[c.part];
+    P.ConfigureResonators();
+    P.note_filter_.Process(ps.note, ps.strum);
+    if (ps.strum) {
+        P.note_[P.active_voice_] = P.note_filter_.stable_note();
+        if (P.polyphony_ > 1 && P.polyphony_ & 1) {
+            P.active_voice_ = kPingPattern[P.step_counter_ % 8];
+            P.step_counter_ = (P.step_counter_ + 1) % 8;
+        } else {
+            P.active_voice_ = (P.active_voice_ + 1) % P.polyphony_;
+        }
+    }
+    P.note_[P.active_voice_] = P.note_filter_.note();
+    c.poly = P.polyphony_;
+    c.active_voice = P.active_voice_;
+    for (int v = 0; v < rings::kMaxPolyphony; v++)
+        c.note[v] = P.note_[v];
+    // the output stage's decisions (render_chunk after Part::Process)
     float g = s->p[P_LEVEL];
     int sm = (int)s->p[P_STEREO];
-    if (sm == 1 || (sm == 2 && s->active_poly == 0 &&
-                    (s->active_model == rings::RESONATOR_MODEL_MODAL || s->active_model == rings::RESONATOR_MODEL_FM_VOICE)))
-        for (size_t i = 0; i < kChunk; i++)
-            s->out[i] = s->aux[i] = s->out[i] + s->aux[i];
-    if (s->fading) {   // fade-out of the playing Part before the swap
-        float g0 = g * (float)s->fading / kFadeChunks, g1 = g * (float)(s->fading - 1) / kFadeChunks;
-        for (size_t i = 0; i < kChunk; i++) {
-            float gi = g0 + (g1 - g0) * (float)i / (float)kChunk;
-            s->out_l[i] = s->out[i] * gi;
-            s->out_r[i] = s->aux[i] * gi;
-        }
+    c.mono = sm == 1 || (sm == 2 && s->active_poly == 0 &&
+                         (s->active_model == rings::RESONATOR_MODEL_MODAL || s->active_model == rings::RESONATOR_MODEL_FM_VOICE));
+    c.fade = s->fading != 0;
+    if (c.fade) {   // fade-out of the playing Part before the swap
+        c.g0 = g * (float)s->fading / kFadeChunks;
+        c.g1 = g * (float)(s->fading - 1) / kFadeChunks;
         if (--s->fading == 0) {
             s->active = 1 - s->active;
             s->active_model = s->target_model;
@@ -244,23 +335,25 @@ void render_chunk(St *s)
             s->swaps.fetch_add(1, std::memory_order_relaxed);
             if (s->fade_late)
                 s->late.fetch_add(1, std::memory_order_relaxed);
-            if (s->deferred) {   // a request during the fade: now for the new shadow
-                s->deferred = false;
-                if (s->target_model != s->active_model || s->target_poly != s->active_poly)
-                    request(s);
-            }
+            // a request during the fade: published at the next num_parts, when no part of this
+            // block renders the old Part any more (same req_blk as publishing it here)
+            if (s->deferred)
+                s->publish_deferred = true;
         }
-        return;
-    }
-    for (size_t i = 0; i < kChunk; i++) {
-        s->out_l[i] = s->out[i] * g;
-        s->out_r[i] = s->aux[i] * g;
+    } else {
+        c.g0 = c.g1 = g;
     }
 }
 
-void process(void *mem, amyx_dsp_io_t *io)
+uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
 {
     St *s = st(mem);
+    if (s->publish_deferred) {   // a request deferred during the last fade: for the new shadow
+        s->publish_deferred = false;
+        s->deferred = false;
+        if (s->target_model != s->active_model || s->target_poly != s->active_poly)
+            request(s);
+    }
     // a prepared Part: the fade-out starts exactly kSwapBlocks blocks after the request (late if
     // the background preparation isn't ready by then)
     if (s->pending && !s->fading && s->blk >= s->req_blk + kSwapBlocks &&
@@ -269,17 +362,234 @@ void process(void *mem, amyx_dsp_io_t *io)
         s->fade_late = s->blk > s->req_blk + kSwapBlocks;
     }
     s->blk++;
-    int exc = (int)s->p[P_EXCITER], route = (int)s->p[P_ROUTE];
+    // the input FIFO: every chunk completing in this call
+    int exc = (int)s->p[P_EXCITER];
     float gain = s->p[P_IN_GAIN];
     const float *a = io->in[exc == 0 ? AMYX_DSP_IN_ADC_L : AMYX_DSP_IN_USB_3];
     const float *b = io->in[AMYX_DSP_IN_USB_4];
-    float *l = io->out[route == 2 ? AMYX_DSP_OUT_USB_IN_1 : AMYX_DSP_OUT_DAC_L];
-    float *r = io->out[route == 2 ? AMYX_DSP_OUT_USB_IN_2 : AMYX_DSP_OUT_DAC_R];
+    s->pos0 = s->pos;
+    s->nchunks = 0;
+    s->nparts = 0;
+    uint32_t pos = s->pos;
     for (uint32_t i = 0; i < io->n; i++) {
         // clipped to +-1 like the module's codec input: the resonators (FM voice) aren't stable
         // beyond full scale (non-finite output at in_gain 2.4 on full-scale noise)
-        s->in[s->pos] = clampf(gain * (exc == 1 ? 0.5f * (a[i] + b[i]) : a[i]), -1.0f, 1.0f);
-        float x = s->out_l[s->pos], y = s->out_r[s->pos];
+        s->in[pos] = clampf(gain * (exc == 1 ? 0.5f * (a[i] + b[i]) : a[i]), -1.0f, 1.0f);
+        if (++pos == kChunk) {
+            ChunkPlan &c = s->plan[s->nchunks++];
+            memcpy(c.in, s->in, sizeof c.in);
+            plan_chunk(s, c);
+            if ((uint32_t)c.poly > s->nparts)
+                s->nparts = (uint32_t)c.poly;
+            pos = 0;
+        }
+    }
+    s->pos = pos;
+    return s->nparts;
+}
+
+// rings::Part's per-voice renders, verbatim, with the shared buffers (resonator_input_,
+// sympathetic_resonator_input_, noise_burst_buffer_, out_buffer_, aux_buffer_) per call and
+// active_voice_/note_[] from the chunk's plan
+using namespace stmlib;
+using rings::kSampleRate;
+
+void render_modal(rings::Part &P, int32_t voice, const ChunkPlan &c, float frequency, float filter_cutoff,
+                  float *rin, float *ob, float *ab, size_t size)
+{
+    const rings::PerformanceState &performance_state = c.ps;
+    const rings::Patch &patch = c.pa;
+    // Internal exciter is a pulse, pre-filter.
+    if (performance_state.internal_exciter && voice == c.active_voice && performance_state.strum) {
+        rin[0] += 0.25f * SemitonesToRatio(filter_cutoff * filter_cutoff * 24.0f) / filter_cutoff;
+    }
+    // Process through filter.
+    P.excitation_filter_[voice].Process<FILTER_MODE_LOW_PASS>(rin, rin, size);
+    rings::Resonator &r = P.resonator_[voice];
+    r.set_frequency(frequency);
+    r.set_structure(patch.structure);
+    r.set_brightness(patch.brightness * patch.brightness);
+    r.set_position(patch.position);
+    r.set_damping(patch.damping);
+    r.Process(rin, ob, ab, size);
+}
+
+void render_fm(rings::Part &P, int32_t voice, const ChunkPlan &c, float frequency, float *rin, float *ob,
+               float *ab, size_t size)
+{
+    const rings::PerformanceState &performance_state = c.ps;
+    const rings::Patch &patch = c.pa;
+    rings::FMVoice &v = P.fm_voice_[voice];
+    if (performance_state.internal_exciter && voice == c.active_voice && performance_state.strum) {
+        v.TriggerInternalEnvelope();
+    }
+    v.set_frequency(frequency);
+    v.set_ratio(patch.structure);
+    v.set_brightness(patch.brightness);
+    v.set_feedback_amount(patch.position);
+    v.set_position(/*patch.position*/ 0.0f);
+    v.set_damping(patch.damping);
+    v.Process(rin, ob, ab, size);
+}
+
+void render_string(rings::Part &P, int32_t voice, const ChunkPlan &c, float frequency, float filter_cutoff,
+                   float *rin, float *sym, float *nb, float *ob, float *ab, size_t size)
+{
+    const rings::PerformanceState &performance_state = c.ps;
+    const rings::Patch &patch = c.pa;
+    // Compute number of strings and frequency.
+    int32_t num_strings = 1;
+    float frequencies[rings::kNumStrings];
+
+    if (P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING ||
+        P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING_QUANTIZED) {
+        num_strings = 2 * rings::kMaxPolyphony / P.polyphony_;
+        float parameter = P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING ? patch.structure
+                                                                               : 2.0f + performance_state.chord;
+        P.ComputeSympatheticStringsNotes(performance_state.tonic + performance_state.fm,
+                                         performance_state.tonic + c.note[voice] + performance_state.fm, parameter,
+                                         frequencies, num_strings);
+        for (int32_t i = 0; i < num_strings; ++i) {
+            frequencies[i] = SemitonesToRatio(frequencies[i] - 69.0f) * rings::a3;
+        }
+    } else {
+        frequencies[0] = frequency;
+    }
+
+    if (voice == c.active_voice) {
+        const float gain = 1.0f / Sqrt(static_cast<float>(num_strings) * 2.0f);
+        for (size_t i = 0; i < size; ++i) {
+            rin[i] *= gain;
+        }
+    }
+
+    // Process external input.
+    P.excitation_filter_[voice].Process<FILTER_MODE_LOW_PASS>(rin, rin, size);
+
+    // Add noise burst.
+    if (performance_state.internal_exciter) {
+        if (voice == c.active_voice && performance_state.strum) {
+            P.plucker_[voice].Trigger(frequency, filter_cutoff * 8.0f, patch.position);
+        }
+        P.plucker_[voice].Process(nb, size);
+        for (size_t i = 0; i < size; ++i) {
+            rin[i] += nb[i];
+        }
+    }
+    P.dc_blocker_[voice].Process(rin, size);
+
+    std::fill(&ob[0], &ob[size], 0.0f);
+    std::fill(&ab[0], &ab[size], 0.0f);
+
+    float structure = patch.structure;
+    float dispersion = structure < 0.24f ? (structure - 0.24f) * 4.166f
+                                         : (structure > 0.26f ? (structure - 0.26f) * 1.35135f : 0.0f);
+
+    for (int32_t string = 0; string < num_strings; ++string) {
+        int32_t i = voice + string * P.polyphony_;
+        rings::String &s = P.string_[i];
+        float lfo_value = P.lfo_[i].Next();
+
+        float brightness = patch.brightness;
+        float damping = patch.damping;
+        float position = patch.position;
+        float glide = 1.0f;
+        float string_index = static_cast<float>(string) / static_cast<float>(num_strings);
+        const float *input = rin;
+
+        if (P.model_ == rings::RESONATOR_MODEL_STRING_AND_REVERB) {
+            damping *= (2.0f - damping);
+        }
+
+        // When the internal exciter is used, string 0 is the main
+        // source, the other strings are vibrating by sympathetic resonance.
+        // When the internal exciter is not used, all strings are vibrating
+        // by sympathetic resonance.
+        if (string > 0 && performance_state.internal_exciter) {
+            brightness *= (2.0f - brightness);
+            brightness *= (2.0f - brightness);
+            damping = 0.7f + patch.damping * 0.27f;
+            float amount = (0.5f - std::fabs(0.5f - patch.position)) * 0.9f;   // std:: as part.cc (float)
+            position = patch.position + lfo_value * amount;
+            glide = SemitonesToRatio((brightness - 1.0f) * 36.0f);
+            input = sym;
+        }
+
+        s.set_dispersion(dispersion);
+        s.set_frequency(frequencies[string], glide);
+        s.set_brightness(brightness);
+        s.set_position(position);
+        s.set_damping(damping + string_index * (0.95f - damping));
+        s.Process(input, ob, ab, size);
+
+        if (string == 0) {
+            // Was 0.1f, Ben Wilson -> 0.2f
+            float gain = 0.2f / static_cast<float>(num_strings);
+            for (size_t i = 0; i < size; ++i) {
+                float sum = ob[i] - ab[i];
+                sym[i] = gain * sum;
+            }
+        }
+    }
+}
+
+// part = voice: every planned chunk; scratch[0]/[1] at 16 frames per chunk: polyphony 1: the voice's
+// out/aux buffers; else out - aux (the voice's contribution to its odd/even output)
+void process_part(void *mem, const amyx_dsp_io_t *, uint32_t voice, float *const *scratch)
+{
+    St *s = st(mem);
+    for (uint32_t j = 0; j < s->nchunks; j++) {
+        const ChunkPlan &c = s->plan[j];
+        float *o0 = scratch[0] + j * kChunk, *o1 = scratch[1] + j * kChunk;
+        if ((int)voice >= c.poly) {   // a fade between polyphonies: this voice doesn't exist here
+            std::fill(o0, o0 + kChunk, 0.0f);
+            std::fill(o1, o1 + kChunk, 0.0f);
+            continue;
+        }
+        rings::Part &P = s->part[c.part];
+        const size_t size = kChunk;
+        float rin[kChunk], sym[kChunk], nb[kChunk], ob[kChunk], ab[kChunk];
+        // rings::Part::Process, the voice loop body
+        float cutoff = c.pa.brightness * (2.0f - c.pa.brightness);
+        float note = c.note[voice] + c.ps.tonic + c.ps.fm;
+        float frequency = SemitonesToRatio(note - 69.0f) * rings::a3;
+        float filter_cutoff_range = c.ps.internal_exciter ? frequency * SemitonesToRatio((cutoff - 0.5f) * 96.0f)
+                                                          : 0.4f * SemitonesToRatio((cutoff - 1.0f) * 108.0f);
+        float filter_cutoff = std::min((int32_t)voice == c.active_voice ? filter_cutoff_range : (10.0f / kSampleRate), 0.499f);
+        float filter_q = c.ps.internal_exciter ? 1.5f : 0.8f;
+        // Process input with excitation filter. Inactive voices receive silence.
+        P.excitation_filter_[voice].set_f_q<FREQUENCY_DIRTY>(filter_cutoff, filter_q);
+        if ((int32_t)voice == c.active_voice)
+            std::copy(&c.in[0], &c.in[size], &rin[0]);
+        else
+            std::fill(&rin[0], &rin[size], 0.0f);
+        if (P.model_ == rings::RESONATOR_MODEL_MODAL)
+            render_modal(P, (int32_t)voice, c, frequency, filter_cutoff, rin, ob, ab, size);
+        else if (P.model_ == rings::RESONATOR_MODEL_FM_VOICE)
+            render_fm(P, (int32_t)voice, c, frequency, rin, ob, ab, size);
+        else
+            render_string(P, (int32_t)voice, c, frequency, filter_cutoff, rin, sym, nb, ob, ab, size);
+        if (P.polyphony_ == 1) {
+            std::copy(ob, ob + size, o0);
+            std::copy(ab, ab + size, o1);
+        } else {
+            for (size_t i = 0; i < size; ++i)
+                o0[i] = ob[i] - ab[i];
+        }
+    }
+}
+
+// the voice sum (Part::Process's order: out/aux from 0, voice 0..poly-1), String+Reverb, the
+// limiter, then stereo/level/fade into the output FIFO and the route
+void process_mix(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, const uint8_t *done, uint32_t nparts)
+{
+    St *s = st(mem);
+    int route = (int)s->p[P_ROUTE];
+    float *l = io->out[route == 2 ? AMYX_DSP_OUT_USB_IN_1 : AMYX_DSP_OUT_DAC_L];
+    float *r = io->out[route == 2 ? AMYX_DSP_OUT_USB_IN_2 : AMYX_DSP_OUT_DAC_R];
+    uint32_t pos = s->pos0, j = 0;
+    for (uint32_t i = 0; i < io->n; i++) {
+        float x = s->out_l[pos], y = s->out_r[pos];
         if (route == 0) {
             l[i] += x;
             r[i] += y;
@@ -287,11 +597,82 @@ void process(void *mem, amyx_dsp_io_t *io)
             l[i] = x;
             r[i] = y;
         }
-        if (++s->pos == kChunk) {
-            render_chunk(s);
-            s->pos = 0;
+        if (++pos < kChunk)
+            continue;
+        pos = 0;
+        // chunk j: the rendered voices -> out_l/out_r
+        const ChunkPlan &c = s->plan[j];
+        rings::Part &P = s->part[c.part];
+        const size_t size = kChunk;
+        float *out = s->out, *aux = s->aux;
+        std::fill(&out[0], &out[size], 0.0f);
+        std::fill(&aux[0], &aux[size], 0.0f);
+        for (int32_t voice = 0; voice < c.poly && (uint32_t)voice < nparts; ++voice) {
+            if (done && !done[voice])
+                continue;   // a late part: silent this block
+            const float *v0 = scratch[voice][0] + j * kChunk, *v1 = scratch[voice][1] + j * kChunk;
+            if (c.poly == 1) {
+                for (size_t k = 0; k < size; ++k) {
+                    out[k] += v0[k];
+                    aux[k] += v1[k];
+                }
+            } else {
+                float *destination = voice & 1 ? aux : out;
+                for (size_t k = 0; k < size; ++k)
+                    destination[k] += v0[k];
+            }
         }
+        if (P.model_ == rings::RESONATOR_MODEL_STRING_AND_REVERB) {
+            for (size_t k = 0; k < size; ++k) {
+                float a = out[k];
+                float b = aux[k];
+                out[k] = a * c.pa.position + (1.0f - c.pa.position) * b;
+                aux[k] = b * c.pa.position + (1.0f - c.pa.position) * a;
+            }
+            P.reverb_.set_amount(0.1f + c.pa.damping * 0.5f);
+            P.reverb_.set_diffusion(0.625f);
+            P.reverb_.set_time(0.35f + 0.63f * c.pa.damping);
+            P.reverb_.set_input_gain(0.2f);
+            P.reverb_.set_lp(0.3f + c.pa.brightness * 0.6f);
+            P.reverb_.Process(out, aux, size);
+            for (size_t k = 0; k < size; ++k)
+                aux[k] = -aux[k];
+        }
+        // Apply limiter to string output.
+        P.limiter_.Process(out, aux, size, rings::Part::model_gains_[P.model_]);
+        if (c.mono)
+            for (size_t k = 0; k < kChunk; k++)
+                out[k] = aux[k] = out[k] + aux[k];
+        if (c.fade) {
+            for (size_t k = 0; k < kChunk; k++) {
+                float gi = c.g0 + (c.g1 - c.g0) * (float)k / (float)kChunk;
+                s->out_l[k] = out[k] * gi;
+                s->out_r[k] = aux[k] * gi;
+            }
+        } else {
+            for (size_t k = 0; k < kChunk; k++) {
+                s->out_l[k] = out[k] * c.g0;
+                s->out_r[k] = aux[k] * c.g0;
+            }
+        }
+        j++;
     }
+}
+
+// the serial path: the same three stages (so split on/off is bit-exact by construction)
+void process(void *mem, amyx_dsp_io_t *io)
+{
+    St *s = st(mem);
+    uint32_t k = num_parts(mem, io);
+    float *ch[kParts][2];
+    float *const *sp[kParts];
+    for (uint32_t v = 0; v < k; v++) {
+        ch[v][0] = s->scratch + (size_t)(2 * v) * s->pframes;
+        ch[v][1] = s->scratch + (size_t)(2 * v + 1) * s->pframes;
+        sp[v] = ch[v];
+        process_part(mem, io, v, ch[v]);
+    }
+    process_mix(mem, io, sp, nullptr, k);
 }
 
 void reset(void *mem)
@@ -336,7 +717,7 @@ int background(void *mem)
         return 0;
     int k = 1 - s->active_a.load(std::memory_order_acquire);
     s->part[k].Init(s->reverb[k]);
-    configure(s, k, (int)((w >> 4) & 0xF), (int)(w & 0xF));
+    configure(s, k, (int)((w >> 4) & 0xF), (int)(w & 0xF), false);
     s->ready.store(w, std::memory_order_release);
     return s->want.load(std::memory_order_acquire) != w;
 }
@@ -428,7 +809,7 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); 48 kHz native, "
     "forced_48k at 44.1 kHz; latency 16 frames",
     "MIT",
-    0x010000u,
+    0x010100u,   // 1.1: API v6 parts; per-voice RNG streams (polyphony 2/4 string models: new noise)
     AMYX_DSP_CAT_MODFX,
     0,
     P_N,
@@ -457,4 +838,12 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R) | AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_1) |
         AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_2),
     (uint32_t)kChunk,    // latency: the chunk FIFO
+    // API v6: one part per voice (polyphony 1/2/4), 2 scratch channels, up to 15 frames of a
+    // chunk past io->n (the FIFO)
+    kParts,
+    2,
+    (uint32_t)kChunk - 1u,
+    num_parts,
+    process_part,
+    process_mix,
 };

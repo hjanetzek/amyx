@@ -573,6 +573,9 @@ static void print_dsp_status(const amyx::DspStatus &st)
             printf("          background %s  swap_blocks %s  calls %s  mean %s  max %s cycles  swaps %s  late %s\n",
                    f("bg").c_str(), f("swap_blocks").c_str(), f("bg_calls").c_str(), f("bg_mean").c_str(), f("bg_max").c_str(),
                    f("swaps").c_str(), f("late").c_str());
+        if (!s.split.empty())   // voice-parallel split (4i): est = core 1's share
+            printf("          split %s  est0 %.2f%%  core-0 parts %.2f%%  wait %.2f%%  part_late %lu  steals %lu  split_off %lu\n",
+                   s.split.c_str(), s.est0, s.c0, s.wait, s.part_late, s.steals, s.split_off);
     }
     printf("  inline %.2f%% (max %.2f%%)  worker %.2f%% (max %.2f%%)  worker misses %lu  overrun blocks %lu  cap=%s  bend=%g\n",
            st.total, st.total_max, st.worker, st.worker_max, st.worker_misses, st.overrun_blocks, st.capture.c_str(),
@@ -623,6 +626,20 @@ static int cmd_dsp(Args &a)
     }
     if (sub == "status") {
         print_dsp_status(ctl.dsp_status());
+        return 0;
+    }
+    if (sub == "rtt") {   // dsp rtt [N]: SysEx control round trips (host -> usb_midi task -> reply), us
+        int n = a.pos.size() > 2 ? atoi(arg(2).c_str()) : 200;
+        std::vector<double> v;
+        for (int i = 0; i < n; i++) {
+            auto t0 = std::chrono::steady_clock::now();
+            ctl.request('D', "O");
+            v.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(v.begin(), v.end());
+        auto q = [&](double f) { return v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
+        printf("  %d round trips: min %.0f  median %.0f  p90 %.0f  p99 %.0f  max %.0f us\n", n, v.front(), q(0.5), q(0.9),
+               q(0.99), v.back());
         return 0;
     }
     if (sub == "raw" && a.pos.size() >= 3) {   // dsp raw <D sub-command text>: the board's reply as is
@@ -692,6 +709,15 @@ static int cmd_dsp(Args &a)
                    e.slot, e.plugin.c_str(), e.core, e.blocks, e.mean, c.budget ? 100.0 * e.mean / c.budget : 0, e.p99,
                    c.budget ? 100.0 * e.p99 / c.budget : 0, e.max, c.budget ? 100.0 * e.max / c.budget : 0, e.misses,
                    e.swaps, e.late_swaps);
+        for (auto &e : c.slots) {
+            if (e.split.empty())
+                continue;
+            auto P = [&](unsigned long v) { return c.budget ? 100.0 * v / c.budget : 0; };
+            printf("  slot %d  split %s: core-1 path above; core 0 mean %lu p99 %lu (%.1f%%) max %lu; part p99 %lu (%.1f%%)"
+                   " max %lu; mix p99 %lu (%.1f%%); wait p99 %lu max %lu; part_late %lu steals %lu split_off %lu\n",
+                   e.slot, e.split.c_str(), e.c0_mean, e.c0_p99, P(e.c0_p99), e.c0_max, e.part_p99, P(e.part_p99),
+                   e.part_max, e.mix_p99, P(e.mix_p99), e.wait_p99, e.wait_max, e.part_late, e.steals, e.split_off);
+        }
         printf("  budget %lu cycles/block (%u Hz, %u frames), worker wdelay %u\n", c.budget, c.rate, c.block, c.wdelay);
         if (reset)
             ctl.dsp_cycles_reset(slot);
@@ -705,7 +731,7 @@ static int cmd_dsp(Args &a)
     fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
                     "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
                     "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain[,lo=,hi=,curve=]\" |\n"
-                    "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] | stats-reset |\n"
+                    "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] [split=on|off] | stats-reset |\n"
                     "    cycles [slot] [--reset]\n");
     return 1;
 }

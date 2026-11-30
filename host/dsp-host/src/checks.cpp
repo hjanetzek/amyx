@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <map>
 #include <set>
 #include <random>
@@ -220,6 +221,132 @@ static std::string cnt_detail(const unsigned long long *before, double blocks)
     return s.empty() ? "none" : s + "per block";
 }
 
+// ---- API v6 parts: one stimulus (music on every input; notes; every stepped param cycled, so
+// e.g. modal_res's models and polyphony swap through the background), rendered by a configured
+// SlotHost; DAC L/R out
+struct PartsRun {
+    std::vector<float> l, r;
+    uint64_t canary = 0, out_writes = 0, nonfinite = 0, split_blocks = 0;
+    uint32_t parts_max = 0, swaps = 0;
+    double part_ns = 0, mix_ns = 0, part_max_ns = 0;
+};
+
+static PartsRun run_parts(const amyx_dsp_plugin_t *p, double seconds, const std::function<void(SlotHost &)> &cfg,
+                          bool bg_thread)
+{
+    SlotHost h((float)g_sr, 32);
+    cfg(h);
+    int si = h.add(p);
+    if (bg_thread)
+        h.start_background();
+    std::vector<uint32_t> stepped;
+    for (uint32_t i = 0; i < p->num_params; i++)
+        if ((p->params[i].flags & AMYX_DSP_PARAM_STEPPED) && !(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) &&
+            strcmp(p->params[i].name, "route"))
+            stepped.push_back(i);
+    PartsRun out;
+    const size_t blocks = (size_t)(seconds * g_sr / 32.0);
+    static float in[AMYX_DSP_NUM_IN][32];
+    float ob[AMYX_DSP_NUM_OUT][32];
+    for (size_t b = 0; b < blocks; b++) {
+        if (b % 25 == 3) {   // a note (and the previous one off)
+            Event e{};
+            e.type = Event::Midi;
+            e.slot = -1;
+            e.len = 3;
+            e.msg[0] = 0x90;
+            e.msg[1] = (uint8_t)(48 + (b / 25 * 5) % 24);
+            e.msg[2] = 100;
+            h.apply(e);
+        }
+        if (!stepped.empty() && b % 47 == 11) {   // the next stepped param, its next value
+            uint32_t k = (uint32_t)(b / 47);
+            uint32_t pi = stepped[k % stepped.size()];
+            const amyx_dsp_param_t &q = p->params[pi];
+            int range = (int)(q.max - q.min) + 1;
+            h.set_param_now(si, pi, q.min + (float)((k / stepped.size() + 1) % (uint32_t)(range > 0 ? range : 1)));
+        }
+        for (int c = 0; c < AMYX_DSP_NUM_IN; c++)
+            for (int i = 0; i < 32; i++)
+                in[c][i] = sig_music(b * 32 + (size_t)i, c);
+        const float *ip[AMYX_DSP_NUM_IN];
+        float *op[AMYX_DSP_NUM_OUT];
+        for (int c = 0; c < AMYX_DSP_NUM_IN; c++)
+            ip[c] = in[c];
+        for (int c = 0; c < AMYX_DSP_NUM_OUT; c++)
+            op[c] = ob[c];
+        h.process_block(ip, op, 32);
+        if (bg_thread && b % 50 == 0)   // give the background thread time to prepare (swaps)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        out.l.insert(out.l.end(), ob[AMYX_DSP_OUT_DAC_L], ob[AMYX_DSP_OUT_DAC_L] + 32);
+        out.r.insert(out.r.end(), ob[AMYX_DSP_OUT_DAC_R], ob[AMYX_DSP_OUT_DAC_R] + 32);
+    }
+    if (bg_thread)
+        h.stop_background();
+    Slot &sl = h.slot((size_t)si);
+    out.canary = sl.canary_hits;
+    out.out_writes = sl.part_out_writes;
+    out.nonfinite = sl.nonfinite;
+    out.split_blocks = sl.split_blocks;
+    out.parts_max = sl.parts_max;
+    out.part_ns = sl.part_ns;
+    out.mix_ns = sl.mix_ns;
+    out.part_max_ns = sl.part_max_ns;
+    uint32_t late = 0;
+    out.swaps = h.swaps((size_t)si, &late);
+    return out;
+}
+
+static size_t parts_diff(const PartsRun &a, const PartsRun &b)
+{
+    size_t d = 0;
+    for (size_t i = 0; i < a.l.size() && i < b.l.size(); i++)
+        d += memcmp(&a.l[i], &b.l[i], sizeof(float)) != 0 || memcmp(&a.r[i], &b.r[i], sizeof(float)) != 0;
+    return d + (a.l.size() != b.l.size());
+}
+
+static void check_parts(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
+{
+    const char *nm = p->name;
+    bool desc_ok = p->num_parts && p->process_part && p->process_mix && p->max_parts <= AMYX_DSP_MAX_PARTS &&
+                   p->part_channels >= 1 && p->part_channels <= AMYX_DSP_MAX_PART_CHANNELS;
+    r.check(desc_ok, nm, "parts (v6): descriptor (functions, max_parts/part_channels limits)");
+    if (!desc_ok)
+        return;
+    const double sec = o.quick ? 4.0 : 8.0;
+    PartsRun ref = run_parts(p, sec, [](SlotHost &h) { h.split = false; }, false);
+    PartsRun ser = run_parts(p, sec, [](SlotHost &h) { h.time_parts = true; }, false);
+    PartsRun rev = run_parts(p, sec, [](SlotHost &h) { h.parts_reverse = true; }, false);
+    PartsRun thr = run_parts(p, sec, [](SlotHost &h) { h.parts_threads = 2; }, false);
+    size_t d1 = parts_diff(ref, ser), d2 = parts_diff(ref, rev), d3 = parts_diff(ref, thr);
+    r.check(d1 == 0 && d2 == 0 && d3 == 0, nm, "parts (v6): split == process(), any part order, 2 threads (bit-exact)",
+            fmt("differing frames: serial %zu, reversed %zu, 2 threads %zu; up to %u parts, %llu split blocks", d1, d2, d3,
+                ser.parts_max, (unsigned long long)ser.split_blocks));
+    r.check(ser.canary + rev.canary + thr.canary == 0 && ser.out_writes + rev.out_writes + thr.out_writes == 0, nm,
+            "parts (v6): parts write only their scratch (guards intact, io->out untouched)",
+            fmt("guard hits %llu, io->out writes %llu",
+                (unsigned long long)(ser.canary + rev.canary + thr.canary),
+                (unsigned long long)(ser.out_writes + rev.out_writes + thr.out_writes)));
+    // a part that is always late (mixed as silent): the rest keeps working
+    PartsRun sk = run_parts(p, sec, [&](SlotHost &h) { h.skip_part = p->max_parts > 1 ? 1 : 0; }, false);
+    double pk = 0;
+    for (float x : sk.l)
+        pk = std::max(pk, (double)fabsf(x));
+    r.check(sk.nonfinite == 0 && sk.canary == 0, nm, "parts (v6): a skipped (late) part every block: output finite",
+            fmt("part %u silent: peak %.3f", p->max_parts > 1 ? 1u : 0u, pk));
+    // the background thread concurrently with 2 part threads (thread-safety: run under TSan)
+    if (p->background) {
+        PartsRun bg = run_parts(p, sec, [](SlotHost &h) { h.parts_threads = 2; }, true);
+        r.check(bg.nonfinite == 0 && bg.canary == 0, nm,
+                "parts (v6): background thread + 2 part threads (swaps, no guard hits; TSan build: no races)",
+                fmt("%u swaps", bg.swaps));
+    }
+    if (ser.split_blocks)
+        r.info(nm, "parts (v6): host cost per block (serial, n=32)",
+               fmt("parts %.1f us (max part %.1f us), num_parts+mix %.1f us", ser.part_ns / 1e3 / (double)ser.split_blocks,
+                   ser.part_max_ns / 1e3, ser.mix_ns / 1e3 / (double)ser.split_blocks));
+}
+
 void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
 {
     const char *nm = p->name;
@@ -276,6 +403,8 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         r.check(order_ok && names_ok && groups_ok, nm,
                 "descriptor: v5 conventions (outputs last, groups <= 4 consecutive, names [a-z0-9_] <= 16)", why);
     }
+    if (p->max_parts)
+        check_parts(p, r, o);
     if (p->param_str) {
         SlotHost h((float)g_sr, 32);
         int s = h.add(p);

@@ -52,7 +52,81 @@ static const amyx_dsp_plugin_t burn_plugin = {
     .version = 0x010000, .category = AMYX_DSP_CAT_UTIL, .num_params = 1, .params = burn_params,
     .mem_req = burn_mem_req, .init = burn_init, .process = burn_process, .set_param = burn_set,
 };
-static const amyx_dsp_plugin_t *const builtins[] = { &burn_plugin };
+
+// "burn_split": the voice-parallel (API v6, 4i) test plugin -- parts x kcycles each,
+// then mix_kcycles in process_mix; process() is the serial equivalent.
+static const amyx_dsp_param_t burn_split_params[] = {
+    { "kcycles", "kcyc", 0.0f, 500.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Burn" },
+    { "parts", "", 0.0f, (float)DSP_MAX_PARTS, 4.0f, AMYX_DSP_PARAM_STEPPED, "Burn" },
+    { "mix_kcycles", "kcyc", 0.0f, 500.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Burn" },
+};
+typedef struct { uint32_t cycles, parts, mix; float chk; } burn_split_t;
+static amyx_dsp_mem_req_t burn_split_mem_req(float sr, uint32_t mb) {
+    (void)sr; (void)mb;
+    amyx_dsp_mem_req_t r = { sizeof(burn_split_t), 0 };
+    return r;
+}
+static int burn_split_init(void *m, void *f, float sr, uint32_t mb) {
+    (void)f; (void)sr; (void)mb;
+    memset(m, 0, sizeof(burn_split_t));
+    ((burn_split_t *)m)->parts = 4;
+    return 0;
+}
+static void burn_split_set(void *m, uint32_t i, float v) {
+    burn_split_t *b = m;
+    if (i == 0) b->cycles = (uint32_t)(v * 1000.0f);
+    else if (i == 1) b->parts = (uint32_t)v;
+    else if (i == 2) b->mix = (uint32_t)(v * 1000.0f);
+}
+static void spin(uint32_t n) {
+    uint32_t c0 = esp_cpu_get_cycle_count();
+    while (esp_cpu_get_cycle_count() - c0 < n) {
+    }
+}
+static uint32_t burn_split_num_parts(void *m, const amyx_dsp_io_t *io) { (void)io; return ((burn_split_t *)m)->parts; }
+static void burn_split_part(void *m, const amyx_dsp_io_t *io, uint32_t part, float *const *sc) {
+    spin(((burn_split_t *)m)->cycles);
+    for (uint32_t i = 0; i < io->n; i++) {   // a part-specific, deterministic signal
+        sc[0][i] = (float)(part + 1) * 1e-6f;
+        sc[1][i] = -(float)(part + 1) * 1e-6f;
+    }
+}
+static void burn_split_mix(void *m, amyx_dsp_io_t *io, float *const *const *sc, const uint8_t *done, uint32_t n) {
+    burn_split_t *b = m;
+    float chk = 0;
+    for (uint32_t p = 0; p < n; p++)
+        if (done[p]) chk += sc[p][0][0] - sc[p][1][io->n - 1];
+    b->chk = chk;   // 2e-6 * sum(p+1) when all parts arrived
+    spin(b->mix);
+}
+static void burn_split_process(void *m, amyx_dsp_io_t *io) {
+    burn_split_t *b = m;
+    static float s0[2][DSP_B];
+    float *sc[2] = { s0[0], s0[1] };
+    float chk = 0;
+    for (uint32_t p = 0; p < b->parts; p++) {
+        burn_split_part(m, io, p, sc);
+        chk += sc[0][0] - sc[1][io->n - 1];
+    }
+    b->chk = chk;
+    spin(b->mix);
+}
+static const amyx_dsp_plugin_t burn_split_plugin = {
+    .api_version = AMYX_DSP_API_VERSION, .name = "burn_split",
+    .description = "Voice-parallel test: parts x kcycles on both cores, then mix_kcycles (host test, 4i)",
+    .license = "MIT", .version = 0x010000, .category = AMYX_DSP_CAT_UTIL, .num_params = 3,
+    .params = burn_split_params, .mem_req = burn_split_mem_req, .init = burn_split_init,
+    .process = burn_split_process, .set_param = burn_split_set,
+    .max_parts = DSP_MAX_PARTS, .part_channels = 2, .part_extra_frames = 0, .num_parts = burn_split_num_parts,
+    .process_part = burn_split_part, .process_mix = burn_split_mix,
+};
+const amyx_dsp_plugin_t *dsp_v6_of(const amyx_dsp_plugin_t *p) {
+    if (p->api_version < 6 || !p->max_parts || !p->part_channels || p->part_channels > DSP_MAX_PART_CH ||
+        !p->num_parts || !p->process_part || !p->process_mix)
+        return NULL;
+    return p;
+}
+static const amyx_dsp_plugin_t *const builtins[] = { &burn_plugin, &burn_split_plugin };
 #define N_BUILTINS (sizeof(builtins) / sizeof(builtins[0]))
 
 static const amyx_dsp_plugin_t *plugin_at(uint32_t i) {
@@ -99,6 +173,8 @@ void amyx_dsp_host_init(void) {
              (unsigned)(fast_total / 1024), DSP_B, (unsigned long)DSP_BLOCK_CYCLES,
              (unsigned)(amyx_dsp_registry_n + N_BUILTINS));
     dsp_rt_init();
+    ESP_LOGI(TAG, "internal heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
 // First fit of len bytes in [0, total), avoiding the blocks of the other slots.
@@ -161,6 +237,17 @@ static float pct(uint32_t cyc) {
     return 100.0f * (float)cyc / (float)DSP_BLOCK_CYCLES;
 }
 
+static void split_free(dsp_slot_t *s) {
+    if (!s->sp) return;
+    s->v6 = NULL;
+    vTaskDelay(pdMS_TO_TICKS(2));   // a part task that saw v6 just before moves on
+    dsp_split_t *sp = s->sp;
+    s->sp = NULL;
+    if (sp->mem) heap_caps_free(sp->mem);
+    if (sp->hist) heap_caps_free(sp->hist);
+    heap_caps_free(sp);
+}
+
 static void unload(int i) {
     dsp_slot_t *s = &dsp_slot[i];
     if (s->state == SL_EMPTY) return;
@@ -175,7 +262,11 @@ static void unload(int i) {
             vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
+    for (int t = 0; t < 200 && !dsp_split_idle(i); t++) {   // a late part still rendering on core 0
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
     s->state = SL_EMPTY;
+    split_free(s);
     s->pl = NULL;
     slot_mem_len[i] = slot_fast_len[i] = 0;   // free its arena blocks
     update_wdelay();
@@ -227,6 +318,23 @@ static uint32_t measure(dsp_slot_t *s) {
     uint32_t r = 22222, worst = 0, second = 0;
     for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = in[k];
     for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = out[k];
+    // Background-prepared plugins (API v4) apply load-time params (e.g. modal_res polyphony) only
+    // after background() prepared them and swap_blocks process() calls passed: warm up first, so
+    // the measurement sees the load-time configuration. The slot is not active yet, so calling
+    // background() here (control task) is safe; a tick every 4 blocks keeps core 0's I2C fed.
+    if (s->pl->background) {
+        memset(in, 0, sizeof(in));
+        for (uint32_t b = 0; b < s->pl->swap_blocks + 4; b++) {
+            for (int g = 0; g < 64 && s->pl->background(s->mem); g++) {
+                if ((g & 3) == 3) vTaskDelay(1);
+            }
+            for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) memset(out[k], 0, sizeof(out[k]));
+            io.cv_out[0] = io.cv_out[1] = NAN;
+            io.frame = (uint64_t)b * DSP_B;
+            s->pl->process(s->mem, &io);
+            if ((b & 3) == 3) vTaskDelay(1);
+        }
+    }
     for (int blk = 0; blk < 16; blk++) {
         for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
             for (int j = 0; j < DSP_B; j++) {
@@ -256,8 +364,61 @@ static uint32_t admitted(int core, int except) {
     for (int i = 0; i < DSP_SLOTS; i++) {
         dsp_slot_t *s = &dsp_slot[i];
         if (i != except && s->state == SL_ACTIVE && s->core == core && !s->autob) sum += s->est;
+        if (core == 0 && i != except && s->state == SL_ACTIVE && s->core && !s->autob) sum += s->est0;   // split shares
     }
     return sum;
+}
+
+static bool split_shares(int except) {   // any admitted core-0 split share
+    for (int i = 0; i < DSP_SLOTS; i++)
+        if (i != except && dsp_slot[i].state == SL_ACTIVE && dsp_slot[i].core && dsp_slot[i].est0) return true;
+    return false;
+}
+
+// Split costs (4i) of a v6 slot measured as measure() does, serially on this core: the
+// worst part (each process_part timed separately) and num_parts + process_mix.
+static void measure_split(dsp_slot_t *s, uint32_t *part, uint32_t *mix, uint32_t *nmax) {
+    static float in[AMYX_DSP_NUM_IN][DSP_B], out[AMYX_DSP_NUM_OUT][DSP_B];
+    amyx_dsp_io_t io = { .n = DSP_B };
+    uint8_t done[DSP_MAX_PARTS];
+    memset(done, 1, sizeof(done));
+    uint32_t r = 22222, pw = 0, ps = 0, mw = 0, ms = 0, nm = 0;
+    for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = in[k];
+    for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = out[k];
+    for (int blk = 0; blk < 16; blk++) {
+        for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+            for (int j = 0; j < DSP_B; j++) {
+                r = r * 1664525u + 1013904223u;
+                in[k][j] = 0.1f * ((float)(int32_t)r * (1.0f / 2147483648.0f));
+            }
+        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) memcpy(out[k], in[k < 2 ? k + 2 : k - 2], sizeof(out[k]));
+        io.cv_out[0] = io.cv_out[1] = NAN;
+        io.frame = (uint64_t)blk * DSP_B;
+        vTaskSuspendAll();
+        uint32_t c0 = esp_cpu_get_cycle_count();
+        uint32_t np = s->pl->num_parts(s->mem, &io);
+        uint32_t mc = esp_cpu_get_cycle_count() - c0;
+        if (np > s->pl->max_parts) np = s->pl->max_parts;
+        if (np > DSP_MAX_PARTS) np = DSP_MAX_PARTS;
+        uint32_t worst_part = 0;
+        for (uint32_t p = 0; p < np; p++) {
+            uint32_t t0 = esp_cpu_get_cycle_count();
+            s->pl->process_part(s->mem, &io, p, s->sp->scr[p]);
+            uint32_t dc = esp_cpu_get_cycle_count() - t0;
+            if (dc > worst_part) worst_part = dc;
+        }
+        uint32_t t1 = esp_cpu_get_cycle_count();
+        s->pl->process_mix(s->mem, &io, (float *const *const *)s->sp->scr, done, np);
+        mc += esp_cpu_get_cycle_count() - t1;
+        xTaskResumeAll();
+        vTaskDelay(1);
+        if (np > nm) nm = np;
+        if (worst_part > pw) { ps = pw; pw = worst_part; } else if (worst_part > ps) ps = worst_part;
+        if (mc > mw) { ms = mw; mw = mc; } else if (mc > ms) ms = mc;
+    }
+    *part = ps + ps / 5;   // as measure(): second worst + 20 %
+    *mix = ms + ms / 5;
+    *nmax = nm;
 }
 
 static int load(int i, const char *name, int core, int par, int fwd, int meas, char *out, size_t outlen) {
@@ -326,7 +487,34 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
         snprintf(out, outlen, "error: '%s' init failed", name);
         return -1;
     }
-    s->est = measure(s);
+    // voice-parallel split (4i): inline v6 slots get host-owned scratch in internal SRAM (and
+    // their D H histograms in PSRAM); without it (or on a worker slot) they run process()
+    split_free(s);
+    s->est0 = 0;
+    const amyx_dsp_plugin_t *v6 = s->core ? dsp_v6_of(p) : NULL;   // split slots are inline (mix on core 1)
+    bool have_task = v6 && dsp_split_task();   // without it the slot runs serial
+    if (v6) {
+        uint32_t np = v6->max_parts > DSP_MAX_PARTS ? DSP_MAX_PARTS : v6->max_parts;
+        uint32_t fr = (DSP_B + v6->part_extra_frames + 3) & ~3u;   // 16-byte aligned channels
+        dsp_split_t *sp = heap_caps_calloc(1, sizeof(dsp_split_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        float *m = sp ? heap_caps_aligned_alloc(16, sizeof(float) * np * v6->part_channels * fr,
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : NULL;
+        if (m) {
+            memset(m, 0, sizeof(float) * np * v6->part_channels * fr);
+            sp->mem = m;
+            sp->hist = heap_caps_calloc(4 * DSP_HIST_N, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            for (uint32_t q = 0; q < DSP_MAX_PARTS; q++) {
+                for (uint32_t ch = 0; ch < DSP_MAX_PART_CH; ch++)
+                    sp->ch[q][ch] = q < np && ch < v6->part_channels ? m + (q * v6->part_channels + ch) * fr : NULL;
+                sp->scr[q] = sp->ch[q];
+            }
+            sp->reset = 1;
+            s->sp = sp;   // s->v6 is set once the slot is admitted split (v6 != NULL implies sp)
+        } else if (sp) {
+            heap_caps_free(sp);
+        }
+    }
+    s->est = measure(s);   // serial (process())
     s->est_noise = s->est;
     // admission: max(profile sp99 or p99, noise estimate); measure=1 (profiling runs): the noise estimate only
     if (pr && !meas && dsp_prof_adm(pr) > s->est) s->est = dsp_prof_adm(pr);
@@ -335,18 +523,63 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     uint32_t wpct = DSP_WORKER_PCT;
     if (!s->core && ((pr && pr->wdelay >= 2 && !dsp_wdelay_manual) || dsp_wdelay_manual >= 2)) wpct = 100;
     if (!s->core && meas) wpct = 100;   // profiling: the worker may be loaded up to a full block
-    uint32_t limit = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * (s->core ? DSP_INLINE_PCT : wpct) / 100);
+    if (!s->core && wpct > DSP_SPLIT_CORE0_PCT && split_shares(i)) wpct = DSP_SPLIT_CORE0_PCT;   // 4i cap
+    // profiling (measure=1): inline up to a full block as well -- the profile must see the
+    // configurations above the budget (overruns are counted; auto-bypass still protects)
+    uint32_t ipct = meas ? 100 : DSP_INLINE_PCT;
+    uint32_t limit = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * (s->core ? ipct : wpct) / 100);
+    // split admission (4i): core 1 = mix + ceil(n/2) parts + sync, core 0 = floor(n/2) parts
+    // (+ the worker slots, <= the worker limit, capped at 90 %). Core 0 short: serial if it fits.
+    char why[128] = "";
+    bool split_adm = false;
+    uint32_t sp_part = 0, sp_mix = 0, sp_n = 0, c1 = 0, c0 = 0;
+    if (s->sp) {
+        uint32_t nmax = 0;
+        measure_split(s, &sp_part, &sp_mix, &nmax);
+        // parts: num_parts() at the load-time settings (as the serial estimate uses the current
+        // params), raised to the profiled bound when the profile has one
+        sp_n = nmax ? nmax : 1;
+        if (pr && pr->split && !meas) {
+            uint32_t pp = pr->part_sp99 ? pr->part_sp99 : pr->part, pm = pr->mix_sp99 ? pr->mix_sp99 : pr->mix;
+            if (pp > sp_part) sp_part = pp;
+            if (pm > sp_mix) sp_mix = pm;
+            if (pr->parts > sp_n) sp_n = pr->parts;
+        }
+        if (sp_n > v6->max_parts) sp_n = v6->max_parts;
+        c1 = sp_mix + (sp_n + 1) / 2 * sp_part + DSP_SPLIT_SYNC_CYC;
+        c0 = sp_n / 2 * sp_part;
+        uint32_t w0 = dsp_worker_depth >= 2 || dsp_wdelay_manual >= 2 ? 100 : DSP_WORKER_PCT;
+        if (w0 > DSP_SPLIT_CORE0_PCT) w0 = DSP_SPLIT_CORE0_PCT;
+        uint32_t lim0 = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * w0 / 100);
+        bool fit1 = admitted(1, i) + c1 <= limit, fit0 = admitted(0, i) + c0 <= lim0;
+        if (fit1 && fit0 && have_task) {
+            split_adm = true;
+            s->est = c1;
+            s->est0 = c0;
+        } else {
+            s->sp->serial_only = 1;
+            snprintf(why, sizeof(why), " split=serial(%s: c1=%.1f%% c0=%.1f%%)", !fit0 ? "core 0 full" : !fit1 ? "core 1 full" : "no part task",
+                     (double)pct(c1), (double)pct(c0));
+        }
+        size_t l = strlen(why);
+        snprintf(why + l, sizeof(why) - l, " part=%.1f%% x%lu mix=%.1f%%", (double)pct(sp_part), (unsigned long)sp_n,
+                 (double)pct(sp_mix));
+    }
     uint32_t sum = admitted(s->core, i) + s->est;
     if (sum > limit) {
+        split_free(s);
+        s->est0 = 0;
         s->state = SL_EMPTY;
         s->pl = NULL;
         slot_mem_len[i] = slot_fast_len[i] = 0;
-        snprintf(out, outlen, "error: over budget: %s needs %.1f %%, core %d would be at %.1f %% (limit %d %%)",
+        snprintf(out, outlen, "error: over budget: %s needs %.1f %%, core %d would be at %.1f %% (limit %d %%)%s",
                  name, (double)pct(s->est), s->core ? 1 : 0, (double)pct(sum),
-                 s->core ? DSP_INLINE_PCT : (int)wpct);
+                 s->core ? (int)ipct : (int)wpct, why);
         return -1;
     }
     if (instance_init(s) != 0) {   // fresh state after the measurement
+        split_free(s);
+        s->est0 = 0;
         s->state = SL_EMPTY;
         s->pl = NULL;
         slot_mem_len[i] = slot_fast_len[i] = 0;
@@ -356,15 +589,22 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->bg_calls = 0;
     s->bg_cycles = 0;
     s->bg_max = 0;
+    if (s->sp) {
+        s->sp->half = (uint8_t)((sp_n + 1) / 2);
+        if (split_adm)
+            snprintf(why, sizeof(why), " split c1=%.1f%% c0=%.1f%% part=%.1f%% x%lu mix=%.1f%%", (double)pct(c1),
+                     (double)pct(c0), (double)pct(sp_part), (unsigned long)sp_n, (double)pct(sp_mix));
+        s->v6 = v6;   // last: v6 != NULL implies sp (serial_only slots keep the stats/ordering path)
+    }
     s->h_swaps0 = s->h_late0 = 0;
     __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s->state, SL_ACTIVE, __ATOMIC_RELEASE);
     update_wdelay();
     if (p->background) dsp_bg_kick();
     static const char *const csrc[] = { "default", "profile", "manual" };
-    snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s", i, name, s->core ? 1 : 0,
-             csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est),
-             meas ? " (noise measurement, measure=1)" : pr && dsp_prof_adm(pr) >= s->est_noise ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : " (noise measurement)",
+    snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s%s", i, name, s->core ? 1 : 0,
+             csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est), why,
+             meas ? " (noise measurement, measure=1)" : split_adm ? "" : pr && dsp_prof_adm(pr) >= s->est_noise ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : " (noise measurement)",
              s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block",
              pr && pr->heavy ? " warning: heavy plugin (see its profile)" : "");
     if (pr && pr->spike) {
@@ -591,6 +831,14 @@ static void slot_text(int i, char *out, size_t outlen) {
            (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
            (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
            (unsigned long)sw, (unsigned long)late, s->measure);
+    dsp_split_t *sp = s->v6 ? s->sp : NULL;
+    if (sp) {   // split slots (4i): est = core 1's share (critical path), est0 = core 0's
+        uint32_t nb = sp->n ? sp->n : 1;
+        APPEND(",split=%s,est0=%.2f,c0=%.2f,wait=%.2f,part_late=%lu,steals=%lu,split_off=%lu",
+               !dsp_split_on ? "off" : sp->serial_only ? "admit_serial" : sp->off ? "serial" : "on",
+               (double)pct(s->est0), (double)pct((uint32_t)(sp->c0 / nb)), (double)pct((uint32_t)(sp->wait / nb)),
+               (unsigned long)sp->late, (unsigned long)sp->steals, (unsigned long)sp->offs);
+    }
 }
 
 void amyx_dsp_stats_text(char *out, size_t outlen) {
@@ -648,6 +896,9 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                     APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
                            (unsigned long)dsp_prof_adm(pr), (unsigned long)pr->max, pr->core, pr->wdelay, pr->heavy ? "/heavy" : "");
                     if (pr->spike) APPEND("/spike=%lu", (unsigned long)pr->spike_cyc);
+                    if (pr->split)   // /split=<parts>/<part>/<part_sp99>/<mix>/<mix_sp99> (4i)
+                        APPEND("/split=%u/%lu/%lu/%lu/%lu", pr->parts, (unsigned long)pr->part,
+                               (unsigned long)pr->part_sp99, (unsigned long)pr->mix, (unsigned long)pr->mix_sp99);
                 }
             }
             APPEND(";profiles=%s;wdelay=%d(%s)", amyx_dsp_profile_file[0] ? amyx_dsp_profile_file : "none",
@@ -697,7 +948,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
         case 'S':   // slots
         case 0: {
             for (int i = 0; i < DSP_SLOTS; i++) {
-                char b[300];
+                char b[420];
                 slot_text(i, b, sizeof(b));
                 APPEND("%s%s", i ? ";" : "", b);
             }
@@ -880,15 +1131,23 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 else if (!strncmp(p + 6, "auto", 4)) dsp_force_delay = false;
                 else { snprintf(out, outlen, "error: delay=auto|on"); return -1; }
             }
+            if ((p = strstr(t, "split="))) {   // voice-parallel split (4i): on (also re-arms tripped slots) | off
+                if (!strncmp(p + 6, "on", 2)) {
+                    dsp_split_on = true;
+                    for (int i = 0; i < DSP_SLOTS; i++)
+                        if (dsp_slot[i].sp) { dsp_slot[i].sp->off = 0; dsp_slot[i].sp->consec = 0; }
+                } else if (!strncmp(p + 6, "off", 3)) dsp_split_on = false;
+                else { snprintf(out, outlen, "error: split=on|off"); return -1; }
+            }
             if ((p = strstr(t, "tempo="))) {
                 host_tempo = strtof(p + 6, NULL);
                 dsp_ev_t e = { .kind = EV_TEMPO, .v = host_tempo };
                 for (int i = 0; i < DSP_SLOTS; i++)
                     if (dsp_slot[i].state == SL_ACTIVE) dsp_push_ev(&dsp_slot[i], &e);
             }
-            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s;wdelay=%d;wdelay_src=%s", dsp_cap_dac ? "dac" : "src",
+            APPEND("cap=%s;bend=%g;tempo=%g;delay=%s;wdelay=%d;wdelay_src=%s;split=%s", dsp_cap_dac ? "dac" : "src",
                    (double)dsp_bend_range, (double)host_tempo, dsp_force_delay ? "on" : "auto", dsp_worker_depth,
-                   dsp_wdelay_manual ? "manual" : "profile");
+                   dsp_wdelay_manual ? "manual" : "profile", dsp_split_on ? "on" : "off");
             return 0;
         }
         case 'Q': {   // Q [n] [calls]: calibration kernel cycles (kernels.c), IRAM and flash copies
@@ -905,6 +1164,54 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 float f;
                 memcpy(&f, &w[k], 4);
                 APPEND("%s%08lx:%g", k ? ";" : "", (unsigned long)w[k], (double)f);
+            }
+            return 0;
+        }
+        case 'N': {   // N: memory report -- heaps and task stack high-water marks (free bytes, min ever)
+            APPEND("int_free=%u;int_largest=%u;int_min=%u;psram_free=%u;psram_largest=%u",
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+            static const char *const tn[] = { "audio", "usb", "usb_midi", "din_tx", "din_rx", "console", "cv_read",
+                                              "cv_writer", "cv_in", "dsp_worker", "dsp_bg", "dsp_part", "i2c_bg",
+                                              "esp_timer", "Tmr Svc", "ipc0", "ipc1", "IDLE0", "IDLE1", "sys_evt",
+                                              "main" };
+            APPEND(";hwm=");
+            bool first = true;
+            for (size_t q = 0; q < sizeof(tn) / sizeof(tn[0]); q++) {
+                TaskHandle_t h = xTaskGetHandle(tn[q]);
+                if (!h) continue;
+                APPEND("%s%s:%u", first ? "" : ",", tn[q], (unsigned)uxTaskGetStackHighWaterMark(h));
+                first = false;
+            }
+            return 0;
+        }
+        case 'W': {   // W | W R: voice-parallel split stats per v6 slot (4i; cycles per block, wake in us)
+            if (t[0] == 'R') {
+                for (int i = 0; i < DSP_SLOTS; i++)
+                    if (dsp_slot[i].sp) dsp_slot[i].sp->reset = 1;
+                snprintf(out, outlen, "ok");
+                return 0;
+            }
+            APPEND("split=%s", dsp_split_on ? "on" : "off");
+            for (int i = 0; i < DSP_SLOTS; i++) {
+                dsp_slot_t *s = &dsp_slot[i];
+                if (s->state != SL_ACTIVE || !s->v6) continue;
+                uint32_t nb = s->sp->n ? s->sp->n : 1;
+                APPEND(";w%d=%s,mode=%s,n=%lu,serial=%lu,parts_c0=%lu,parts_c1=%lu,steals=%lu,late=%lu,offs=%lu,hard=%lu/%lu"
+                       ",crit=%lu/%lu,c1=%lu/%lu,c0=%lu/%lu,wait=%lu/%lu,mix=%lu/%lu,wake_us=%lu/%lu",
+                       i, s->pl->name, !dsp_split_on ? "off" : s->sp->serial_only ? "admit_serial" : s->sp->off ? "serial" : "split",
+                       (unsigned long)s->sp->n, (unsigned long)s->sp->serial, (unsigned long)s->sp->parts_c0,
+                       (unsigned long)s->sp->parts_c1, (unsigned long)s->sp->steals, (unsigned long)s->sp->late, (unsigned long)s->sp->offs,
+                       (unsigned long)s->sp->hard, (unsigned long)s->sp->hard_max,
+                       (unsigned long)(s->sp->crit / nb), (unsigned long)s->sp->crit_max,
+                       (unsigned long)(s->sp->c1 / nb), (unsigned long)s->sp->c1_max,
+                       (unsigned long)(s->sp->c0 / nb), (unsigned long)s->sp->c0_max,
+                       (unsigned long)(s->sp->wait / nb), (unsigned long)s->sp->wait_max,
+                       (unsigned long)(s->sp->mix / nb), (unsigned long)s->sp->mix_max,
+                       (unsigned long)(s->sp->wake_n ? s->sp->wake / s->sp->wake_n : 0), (unsigned long)s->sp->wake_max);
             }
             return 0;
         }
@@ -925,22 +1232,26 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             for (int i = 0; i < DSP_SLOTS; i++) {
                 dsp_slot_t *s = &dsp_slot[i];
                 if (s->state == SL_EMPTY || !s->pl || (only >= 0 && i != only)) continue;
-                uint32_t hn = s->h_n, p99 = 0;
-                if (hn) {   // the bucket where the cumulative count reaches 99 %
-                    uint32_t tot = 0, acc = 0;
-                    for (int k = 0; k < DSP_HIST_N; k++) tot += s->hist[k];
-                    for (int k = 0; k < DSP_HIST_N; k++) {
-                        acc += s->hist[k];
-                        if (acc * 100ull >= tot * 99ull) { p99 = dsp_hist_edge(k); break; }
-                    }
-                    if (p99 > s->h_max) p99 = s->h_max;
-                }
+                uint32_t hn = s->h_n, p99 = hn ? dsp_hist_p99(s->hist, s->h_max) : 0;
                 uint32_t late = 0, sw = swap_counts(s, &late);
                 APPEND("%sh%d=%s,core=%d,n=%lu,mean=%lu,p99=%lu,max=%lu,miss=%lu,swaps=%lu,late=%lu,bg_max=%lu",
                        n ? ";" : "", i, s->pl->name,
                        s->core ? 1 : 0, (unsigned long)hn, (unsigned long)(hn ? s->h_sum / hn : 0), (unsigned long)p99,
                        (unsigned long)s->h_max, (unsigned long)s->h_miss, (unsigned long)(sw - s->h_swaps0),
                        (unsigned long)(late - s->h_late0), (unsigned long)s->bg_max);
+                dsp_split_t *sp = s->v6 ? s->sp : NULL;
+                if (sp && sp->hist) {   // split slots (4i): h<i> mean/p99/max = the core-1 critical path
+                    const uint16_t *H = sp->hist;
+                    APPEND(",split=%s,c0=%lu/%lu/%lu,part=%lu,part_max=%lu,mix=%lu,mix_max=%lu,wait=%lu,wait_max=%lu"
+                           ",part_late=%lu,steals=%lu,split_off=%lu",
+                           !dsp_split_on ? "off" : sp->serial_only ? "admit_serial" : sp->off ? "serial" : "on",
+                           (unsigned long)(sp->h_n ? sp->h_c0_sum / sp->h_n : 0),
+                           (unsigned long)dsp_hist_p99(H + DSP_SH_C0 * DSP_HIST_N, sp->h_c0_max), (unsigned long)sp->h_c0_max,
+                           (unsigned long)dsp_hist_p99(H + DSP_SH_PART * DSP_HIST_N, sp->h_part_max), (unsigned long)sp->h_part_max,
+                           (unsigned long)dsp_hist_p99(H + DSP_SH_MIX * DSP_HIST_N, sp->h_mix_max), (unsigned long)sp->h_mix_max,
+                           (unsigned long)dsp_hist_p99(H + DSP_SH_WAIT * DSP_HIST_N, sp->h_wait_max), (unsigned long)sp->h_wait_max,
+                           (unsigned long)sp->h_late, (unsigned long)sp->h_steals, (unsigned long)sp->h_offs);
+                }
             }
             APPEND("%sbudget=%lu;rate=%d;block=%d;wdelay=%d", n ? ";" : "", (unsigned long)DSP_BLOCK_CYCLES,
                    (int)AMYX_SAMPLE_RATE, DSP_B, dsp_worker_depth);
@@ -951,7 +1262,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             snprintf(out, outlen, "ok");
             return 0;
         default:
-            snprintf(out, outlen, "error: D L|P <plugin>|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|U|V|G|B|F|K|Z|M|X|O|R");
+            snprintf(out, outlen, "error: D L|P <plugin>|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|W [R]|U|V|G|B|F|K|Z|M|X|O|R");
             return -1;
     }
 }

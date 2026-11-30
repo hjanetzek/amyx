@@ -6,6 +6,8 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "esp_heap_caps.h"
 #include "esp_cpu.h"
 #include "esp_timer.h"
 #include "esp_task.h"
@@ -24,6 +26,7 @@ volatile float dsp_bend_range = 2.0f;
 volatile uint32_t dsp_worker_misses, dsp_blocks, dsp_over_blocks;
 volatile uint32_t dsp_total_last, dsp_total_max;
 volatile uint32_t dsp_worker_last, dsp_worker_max;
+volatile bool dsp_split_on = true;
 
 // Busses of the current block (audio task)
 static float bin[AMYX_DSP_NUM_IN][DSP_B];
@@ -73,6 +76,17 @@ uint32_t dsp_hist_edge(int b) {   // upper edge: 2^e * (1 + (m+1)/8)
     int e = b / 8, m = b % 8;
     uint64_t v = ((uint64_t)(8 + m + 1) << e) >> 3;
     return v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v;
+}
+
+uint32_t dsp_hist_p99(const uint16_t *hist, uint32_t max) {   // where the cumulative count reaches 99 %
+    uint32_t tot = 0, acc = 0, p99 = 0;
+    for (int k = 0; k < DSP_HIST_N; k++) tot += hist[k];
+    if (!tot) return 0;
+    for (int k = 0; k < DSP_HIST_N; k++) {
+        acc += hist[k];
+        if (acc * 100ull >= tot * 99ull) { p99 = dsp_hist_edge(k); break; }
+    }
+    return p99 > max ? max : p99;
 }
 
 bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e) {
@@ -165,6 +179,210 @@ static void bg_fn(void *arg) {
     }
 }
 
+//--------------------------------------------------------------------+
+// Voice-parallel split (4i). Per block of an inline v6 slot, at the block start
+// (sp_post): wait for any late part of the previous block (ordering rule; a hard
+// miss), drain the slot's events, arm and wake the dsp_part task (core 0, MAX-1)
+// FIRST, then num_parts() -- hidden in the wake latency -- and publish the block's
+// part count. Both cores claim parts one at a time from a shared word; the audio
+// task, reaching the slot in the chain (sp_finish), takes what core 0 hasn't
+// (stealing), waits at a barrier with a deadline and runs process_mix with
+// done[] (a late part = silence, still pending; the next block waits for it).
+// Sync state lives in internal DRAM (s32c1i is not valid on PSRAM).
+//--------------------------------------------------------------------+
+
+static TaskHandle_t part_task;
+static uint32_t block_cc;                   // cycle count at the block start (audio task)
+
+static int sp_claim(sp_ctx_t *c, uint32_t seq) {
+    uint32_t w = __atomic_load_n(&c->word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((w >> 8) != seq || (w & 0xFF) >= c->np) return -1;
+        if (__atomic_compare_exchange_n(&c->word, &w, w + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (int)(w & 0xFF);
+    }
+}
+
+static void sp_render(dsp_slot_t *s, sp_ctx_t *c, int p, uint32_t seq, int core0) {
+    uint32_t c0 = esp_cpu_get_cycle_count();
+    s->v6->process_part(s->mem, &c->io, (uint32_t)p, s->sp->scr[p]);
+    c->cyc[p] = esp_cpu_get_cycle_count() - c0;
+    c->by0[p] = (uint8_t)core0;
+    __atomic_store_n(&c->done[p], seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->pending[p], 0, __ATOMIC_RELEASE);
+}
+
+static inline bool sp_split_active(const dsp_slot_t *s) {
+    return dsp_split_on && !s->sp->off && !s->sp->serial_only && part_task;
+}
+
+static void sp_hist_add(dsp_split_t *sp, int h, uint32_t c) {
+    uint16_t *hh = sp->hist + h * DSP_HIST_N;
+    int b = dsp_hist_bucket(c);
+    if (hh[b] < 0xFFFF) hh[b]++;
+    else {
+        for (int k = 0; k < DSP_HIST_N; k++) hh[k] >>= 1;
+        hh[b]++;
+    }
+}
+
+static void sp_stats_reset(dsp_slot_t *s) {
+    s->sp->reset = 0;
+    s->sp->n = s->sp->serial = 0;
+    s->sp->crit = s->sp->c1 = s->sp->c0 = s->sp->wait = s->sp->mix = s->sp->wake = 0;
+    s->sp->crit_max = s->sp->c1_max = s->sp->c0_max = s->sp->wait_max = s->sp->mix_max = s->sp->wake_max = 0;
+    s->sp->wake_n = s->sp->parts_c0 = s->sp->parts_c1 = s->sp->late = s->sp->offs = s->sp->hard = 0;
+    s->sp->hard_max = 0;
+}
+
+// The ordering rule: nothing (events, num_parts, next parts, reset, process) touches
+// the plugin while a part of an earlier block is still running. Returns the cycles waited.
+static uint32_t sp_wait_pending(dsp_slot_t *s) {
+    sp_ctx_t *c = &s->sp->ctx;
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    bool waited = false;
+    for (int p = 0; p < DSP_MAX_PARTS; p++)
+        while (__atomic_load_n(&c->pending[p], __ATOMIC_ACQUIRE)) waited = true;
+    uint32_t w = esp_cpu_get_cycle_count() - t0;
+    if (waited) {
+        s->sp->hard++;
+        if (w > s->sp->hard_max) s->sp->hard_max = w;
+    }
+    return w;
+}
+
+// Audio task, block start (split mode only).
+static void sp_post(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t seq) {
+    sp_ctx_t *c = &s->sp->ctx;
+    if (s->sp->reset) sp_stats_reset(s);
+    sp_wait_pending(s);
+    drain(s);
+    c->io = *io;
+    __atomic_store_n(&c->arm, seq, __ATOMIC_RELEASE);
+    c->t_post = esp_timer_get_time();
+    xTaskNotifyGive(part_task);   // first: the wake latency hides num_parts()
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    uint32_t np = s->v6->num_parts(s->mem, io);
+    s->sp->np_cyc = esp_cpu_get_cycle_count() - t0;
+    if (np > s->v6->max_parts) np = s->v6->max_parts;
+    if (np > DSP_MAX_PARTS) np = DSP_MAX_PARTS;
+    c->np = (uint8_t)np;
+    // a single part gains nothing from core 0 and would cost the wake-up latency on the
+    // critical path (core 0, woken first, would win the claim): core 1 renders it
+    c->c0_ok = np > 1;
+    for (uint32_t p = 0; p < np; p++) c->pending[p] = 1;
+    __atomic_store_n(&c->word, seq << 8, __ATOMIC_RELEASE);   // publish: claims may start
+    s->sp->posted = 1;
+}
+
+// Audio task, at the slot's chain position: steal, barrier, mix.
+static void sp_finish(dsp_slot_t *s, amyx_dsp_io_t *io, uint32_t seq) {
+    sp_ctx_t *c = &s->sp->ctx;
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    int p;
+    while ((p = sp_claim(c, seq)) >= 0) sp_render(s, c, p, seq, 0);
+    uint32_t t1 = esp_cpu_get_cycle_count();
+    uint32_t dl = block_cc + (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * DSP_SPLIT_DL_PCT / 100);
+    uint8_t done[DSP_MAX_PARTS];
+    uint32_t late = 0, c0 = 0, c1 = 0, n0 = 0, n1 = 0;
+    for (p = 0; p < c->np; p++) {
+        while (__atomic_load_n(&c->done[p], __ATOMIC_ACQUIRE) != seq &&
+               (int32_t)(esp_cpu_get_cycle_count() - dl) < 0) {
+        }
+        done[p] = __atomic_load_n(&c->done[p], __ATOMIC_ACQUIRE) == seq;
+        if (!done[p]) { late++; continue; }
+        if (c->by0[p]) { c0 += c->cyc[p]; n0++; }
+        else { c1 += c->cyc[p]; n1++; }
+    }
+    uint32_t t2 = esp_cpu_get_cycle_count();
+    s->v6->process_mix(s->mem, io, (float *const *const *)s->sp->scr, done, c->np);
+    uint32_t t3 = esp_cpu_get_cycle_count();
+    s->sp->posted = 0;
+    uint32_t crit = t3 - t0, wait = t2 - t1, mix = t3 - t2 + s->sp->np_cyc;   // mix includes num_parts
+    s->sp->n++;
+    s->sp->crit += crit; if (crit > s->sp->crit_max) s->sp->crit_max = crit;
+    s->sp->c1 += c1;     if (c1 > s->sp->c1_max) s->sp->c1_max = c1;
+    s->sp->c0 += c0;     if (c0 > s->sp->c0_max) s->sp->c0_max = c0;
+    s->sp->wait += wait; if (wait > s->sp->wait_max) s->sp->wait_max = wait;
+    s->sp->mix += mix;   if (mix > s->sp->mix_max) s->sp->mix_max = mix;
+    if (n0 && c->wake_seq == seq) {
+        s->sp->wake += c->wake_us;
+        s->sp->wake_n++;
+        if (c->wake_us > s->sp->wake_max) s->sp->wake_max = c->wake_us;
+    }
+    s->sp->parts_c0 += n0;
+    s->sp->parts_c1 += n1;
+    s->sp->late += late;
+    uint32_t st = n1 > s->sp->half ? n1 - s->sp->half : 0;
+    s->sp->steals += st;
+    // D H: reset together with the slot's histogram (run_slot clears its own after this)
+    dsp_split_t *sp = s->sp;
+    if (s->h_reset) {
+        if (sp->hist) memset(sp->hist, 0, sizeof(uint16_t) * 4 * DSP_HIST_N);
+        sp->h_c0_sum = 0;
+        sp->h_n = sp->h_c0_max = sp->h_part_max = sp->h_mix_max = sp->h_wait_max = 0;
+        sp->h_late = sp->h_steals = sp->h_offs = 0;
+    }
+    sp->h_n++;
+    sp->h_c0_sum += c0;
+    if (c0 > sp->h_c0_max) sp->h_c0_max = c0;
+    if (mix > sp->h_mix_max) sp->h_mix_max = mix;
+    if (wait > sp->h_wait_max) sp->h_wait_max = wait;
+    sp->h_late += late;
+    sp->h_steals += st;
+    if (sp->hist) {
+        sp_hist_add(sp, DSP_SH_C0, c0);
+        sp_hist_add(sp, DSP_SH_MIX, mix);
+        sp_hist_add(sp, DSP_SH_WAIT, wait);
+        for (p = 0; p < c->np; p++) {
+            if (!done[p]) continue;
+            sp_hist_add(sp, DSP_SH_PART, c->cyc[p]);
+            if (c->cyc[p] > sp->h_part_max) sp->h_part_max = c->cyc[p];
+        }
+    }
+    // a late part is an audible voice dropout: leaky bucket into serial mode
+    if (late) {
+        s->sp->consec += 2;
+        if (s->sp->consec >= 2 * DSP_OVER_N && !s->sp->off) {
+            s->sp->off = 1;
+            s->sp->offs++;
+            s->sp->h_offs++;
+        }
+    } else if (s->sp->consec) {
+        s->sp->consec--;
+    }
+}
+
+static void part_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (int i = 0; i < DSP_SLOTS; i++) {
+            dsp_slot_t *s = &dsp_slot[i];
+            if (!s->v6 || s->state != SL_ACTIVE) continue;
+            sp_ctx_t *c = &s->sp->ctx;
+            uint32_t seq = __atomic_load_n(&c->arm, __ATOMIC_ACQUIRE);
+            // the audio task arms, wakes us, then runs num_parts() and publishes: wait for
+            // the publication (a few us), bounded so a stale wake-up can't hang here
+            int64_t t0 = esp_timer_get_time();
+            while ((__atomic_load_n(&c->word, __ATOMIC_ACQUIRE) >> 8) != seq) {
+                if (esp_timer_get_time() - t0 > 200) break;
+            }
+            bool first = true;
+            int p;
+            if (!__atomic_load_n(&c->c0_ok, __ATOMIC_ACQUIRE)) continue;
+            while ((p = sp_claim(c, seq)) >= 0) {
+                if (first) {
+                    c->wake_us = (uint32_t)(esp_timer_get_time() - c->t_post);
+                    c->wake_seq = seq;
+                    first = false;
+                }
+                sp_render(s, c, p, seq, 1);
+            }
+        }
+    }
+}
+
 // Runs one slot on io (out busses in place), with bypass/retire crossfades.
 // pre: scratch for the bus state before the slot. Returns the cycles spent.
 static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) {
@@ -177,9 +395,17 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
     float step = 1.0f / DSP_FADE_BLOCKS;
     float f1 = target > f0 ? fminf(f0 + step, target) : target < f0 ? fmaxf(f0 - step, target) : f0;
     s->fade = f1;
-    drain(s);
+    bool posted = s->v6 && s->sp->posted;
+    if (s->v6 && !posted) sp_wait_pending(s);   // ordering rule (serial after a late part)
+    if (!posted) drain(s);
     if (f0 == 0.0f && f1 == 0.0f) {
         // fully bypassed: no processing
+        if (posted) {   // posted before the bypass took effect: complete, discard
+            amyx_dsp_io_t dummy = *io;
+            for (int b = 0; b < AMYX_DSP_NUM_OUT; b++) memcpy(pre[b], io->out[b], sizeof(float) * DSP_B);
+            for (int b = 0; b < AMYX_DSP_NUM_OUT; b++) dummy.out[b] = pre[b];
+            sp_finish(s, &dummy, blk & 0xFFFFFF);
+        }
         s->last = 0;
         if (st == SL_RETIRING) {
             s->state = SL_RETIRED;
@@ -193,7 +419,8 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
         }
     }
     uint32_t c0 = esp_cpu_get_cycle_count();
-    s->pl->process(s->mem, io);
+    if (posted) sp_finish(s, io, blk & 0xFFFFFF);
+    else s->pl->process(s->mem, io);   // also split=off / serial: process() == the split path
     uint32_t dc = esp_cpu_get_cycle_count() - c0;
     if (fading) {
         float g = f0, dg = (f1 - f0) / DSP_B;
@@ -259,6 +486,22 @@ static void cv_out_apply(const float v[2]) {
     }
 }
 
+// control: no part of slot i is being rendered (unload waits for this before freeing mem)
+// Control, at a v6 load: the core-0 part task (above the worker; it renders at most its
+// share of one block's parts and blocks again). false = no memory (the slot runs serial).
+bool dsp_split_task(void) {
+    if (!part_task)
+        xTaskCreatePinnedToCore(part_fn, "dsp_part", 4096, NULL, ESP_TASK_PRIO_MAX - 1, &part_task, 0);
+    return part_task != NULL;
+}
+
+bool dsp_split_idle(int i) {
+    for (int p = 0; p < DSP_MAX_PARTS; p++)
+        if (dsp_slot[i].sp && __atomic_load_n(&dsp_slot[i].sp->ctx.pending[p], __ATOMIC_ACQUIRE)) return false;
+    return true;
+}
+
+
 bool amyx_dsp_host_active(void) {
     if (dsp_cap_dac || dsp_force_delay) return true;
     for (int i = 0; i < DSP_SLOTS; i++) {
@@ -284,6 +527,7 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     const uint32_t *u12, *u34;
     usb_audio_block_usb(&u12, &u34);
     const uint32_t *insrc = usb_audio_block_in_frames();
+    block_cc = esp_cpu_get_cycle_count();
     usb_audio_config_t cfg;
     usb_audio_get_config(&cfg);
     bool loop = cfg.in_source == AMYX_SRC_LOOPBACK;
@@ -310,6 +554,20 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     io.cv_in[1] = cv_input_hook(1);
     io.cv_out[0] = io.cv_out[1] = NAN;
     cv_maps();
+
+    // 1b. v6 slots (inline): post their parts now, so core 0 starts while core 1 runs the chain
+    for (int i = 0; i < DSP_SLOTS; i++) {
+        dsp_slot_t *s = &dsp_slot[i];
+        if (!s->v6 || s->core == 0 || (s->state != SL_ACTIVE && s->state != SL_RETIRING)) continue;
+        bool off = s->state == SL_RETIRING || s->bypass || s->autob;
+        if (off && s->fade == 0.0f) continue;   // fully bypassed: nothing to render
+        if (!sp_split_active(s)) {   // serial: process() at the chain position
+            if (s->sp->reset) sp_stats_reset(s);
+            s->sp->serial++;
+            continue;
+        }
+        sp_post(s, &io, blk & 0xFFFFFF);
+    }
 
     // 2. inline slots: serial ones in place, parallel ones on a copy of the pre-chain busses
     bool any_par = false, any_worker = false;
@@ -515,5 +773,13 @@ void dsp_rt_init(void) {
     xTaskCreatePinnedToCore(worker_fn, "dsp_worker", 4096, NULL, ESP_TASK_PRIO_MAX - 2, &worker_task, 0);
     // background preparation (API v4): lowest priority on core 0; a big stack for
     // engine Reset()s (e.g. the MI engines' allocators/initialisers)
-    xTaskCreatePinnedToCore(bg_fn, "dsp_bg", 16384, NULL, ESP_TASK_PRIO_MIN + 1, &bg_task, 0);
+    // Its stack is in PSRAM (16 KB of internal RAM saved): a non-real-time task that never
+    // touches flash; while a flash operation has the cache off it is not running (the other
+    // core is parked in the IPC task, this core runs the flash op), so nothing uses the
+    // stack then. Internal RAM if PSRAM is missing.
+    if (xTaskCreatePinnedToCoreWithCaps(bg_fn, "dsp_bg", 16384, NULL, ESP_TASK_PRIO_MIN + 1, &bg_task, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        xTaskCreatePinnedToCore(bg_fn, "dsp_bg", 16384, NULL, ESP_TASK_PRIO_MIN + 1, &bg_task, 0);
+    // the dsp_part task (4i) is created on the first v6 load (dsp_split_task): internal RAM is
+    // tight at boot (usb_midi's 12 KB stack is allocated at USB mount)
 }

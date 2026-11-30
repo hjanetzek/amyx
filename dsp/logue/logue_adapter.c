@@ -145,11 +145,16 @@ int amyx_logue_init(const amyx_logue_unit_t *u, void *mem, void *fast_mem, float
     fill_desc(s, u, max_block, unit_sr);
     if (u->state_start && u->snap && u->snap_done && u->state_end > u->state_start) {
         size_t len = (size_t)(u->state_end - u->state_start);
-        if (!*u->snap_done) {
-            memcpy(u->snap, u->state_start, len);   /* first init: the boot state */
+        size_t blen = u->bss_start && u->bss_end > u->bss_start ? (size_t)(u->bss_end - u->bss_start) : 0;
+        if (!*u->snap_done) {   /* first init: the boot state (data, then the zero-initialized part) */
+            memcpy(u->snap, u->state_start, len);
+            if (blen)
+                memcpy(u->snap + len, u->bss_start, blen);
             *u->snap_done = 1;
         } else {
             memcpy(u->state_start, u->snap, len);
+            if (blen)
+                memcpy(u->bss_start, u->snap + len, blen);
         }
     } else {
         rt_reset(u);

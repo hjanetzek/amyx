@@ -345,6 +345,15 @@ block; `p99`: typical use, from which the runner derives `core`/`wdelay`; `sp99`
 stress phase; `spike`: reconfigurations such as model/engine changes cost more than a block; other
 `name[=n]` tokens are ignored).
 - `D A` without `core=` takes the profile's core (inline without a profile); `core=` overrides.
+- Split slots (API v6, 4i; inline only): profile tokens `split parts=<n> part=<cyc> part_sp99=<cyc> mix=<cyc> mix_sp99=<cyc>`
+  (per-part and num_parts + process_mix costs; `D L` shows `/split=<parts>/<part>/<part_sp99>/<mix>/<mix_sp99>` in `prof=`).
+  Admission per core: core 1 `mix + ceil(n/2)*part + 4000` <= 70 %, core 0 `floor(n/2)*part` + the worker slots <= the
+  worker limit capped at 90 % (n = num_parts at the load-time settings, raised to the profile's `parts`; costs =
+  max(profile sp99, noise measurement of each part and the mix)). If core 0 can't take its share the slot is admitted
+  serial (`split=admit_serial`, process()) when that fits inline, else refused. `D S` adds
+  `split=on|serial|admit_serial|off,est0=,c0=,wait=,part_late=,steals=,split_off=` (est = core 1's share); `D H` adds
+  `split=,c0=<mean>/<p99>/<max>,part=<p99>,part_max=,mix=<p99>,mix_max=,wait=<p99>,wait_max=,part_late=,steals=,split_off=`
+  with `h<i>` mean/p99/max = the core-1 critical path (own parts + barrier wait + num_parts + mix).
 - Admission uses max(profile sp99, or p99 without one, the load-time noise measurement); placement
   (`core`/`wdelay`) is decided on the typical p99,
   since reconfiguration spikes make max meaningless. `spike` plugins get a warning on load.
@@ -412,6 +421,8 @@ request in flight per board. AMY's own SysEx (`zB`, `zI`, the editor) is unaffec
 | `D` `U` / `Z` | `<slot>` | unload / reset the plugin's state (tails) |
 | `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` (current values: `get_param` when available). `V` on an output param: `error: '<p>' is an output (read-only) param` |
 | `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1>` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding / load preset |
+| `D` `N` | | memory: `int_free=;int_largest=;int_min=;psram_free=;psram_largest=;hwm=<task>:<free stack bytes>,...` (task stack high-water marks) |
+| `D` `W` | `[R]` | voice-parallel split (API v6, 4i), per split slot: `split=on\|off;w<i>=<plugin>,mode=split\|serial\|off,n=<blocks>,serial=,parts_c0=,parts_c1=,late=,offs=,hard=<n>/<max cyc>,crit=<mean>/<max>,c1=,c0=,wait=,mix=,wake_us=<mean>/<max>` (cycles per block; `crit` = core 1 from the steal to the end of process_mix, `mix` includes num_parts, `late` = parts mixed as silence, `hard` = block starts that waited for a late part, `offs` = leaky-bucket trips to serial); `R` resets. `D O split=on\|off` (on re-arms tripped slots; off = process()) |
 | `D` `M` / `X` | `src=..,ch=..,num=..,slot=..,param=..[,lo,hi,curve]` (none: list) / `<map>` or `*` | `ok map=<i>` / map list; output params can't be mapped |
 | `D` `O` | `[cap=src\|dac] [bend=<st>] [tempo=<bpm>] [delay=auto\|on] [wdelay=1\|2]` | the options |
 | `D` `H` | `[slot]` / `R <slot\|*>` | `h<i>=<plugin>,core=,n=,mean=,p99=,max=,miss=;...;budget=;rate=;block=;wdelay=` / `ok` (reset) |

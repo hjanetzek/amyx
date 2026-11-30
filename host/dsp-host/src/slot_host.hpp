@@ -22,6 +22,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -59,6 +62,10 @@ struct CcMap {
     bool log;
 };
 
+// API v6 part scratch guards: kCanary floats with this bit pattern after every channel
+const uint32_t kCanary = 4;
+const float kCanaryValue = -1.2345678e-31f;
+
 struct Slot {
     const amyx_dsp_plugin_t *p = nullptr;
     std::string label;
@@ -69,6 +76,14 @@ struct Slot {
     // checks
     uint64_t subnormals = 0, nonfinite = 0, overs = 0;   // in this slot's outputs after process()
     double peak = 0;
+    // API v6 parts: host-owned scratch, max_parts x part_channels channels of `part_frames`
+    // floats, each followed by kCanary guard floats (checked after every split block)
+    std::vector<float> part_buf;
+    uint32_t part_frames = 0, part_stride = 0;
+    uint64_t split_blocks = 0, canary_hits = 0, part_out_writes = 0;   // (checks: writes outside scratch)
+    double part_ns = 0, mix_ns = 0, part_max_ns = 0;   // split timing (serial mode)
+    double last_part_ns = 0, last_mix_ns = 0;          // the last block: its slowest part, num_parts+mix
+    uint32_t parts_max = 0;
 };
 
 class SlotHost {
@@ -121,6 +136,17 @@ class SlotHost {
     float tempo() const { return tempo_; }
     bool check_outputs = true;     // count subnormal/non-finite/over-range samples per slot
 
+    // ---- API v6 parts ----
+    // split: plugins with parts run num_parts / process_part / process_mix instead of process()
+    // (amyx-dsp --split on|off; the board's D O split=). parts_threads: 1 = the parts serially
+    // (deterministic, the default), 2 = on two threads with a barrier (thread-safety test: TSan).
+    // skip_part: for checks, treat that part as late (done = 0) every block (-1 = none).
+    bool split = true;
+    int parts_threads = 1;
+    int skip_part = -1;
+    bool parts_reverse = false;   // checks: the parts in reverse order (serial mode)
+    bool time_parts = false;      // measure part/mix time per block (Slot::part_ns/mix_ns)
+
     // ---- background preparation (API v4) ----
     // Synchronous by default (offline/compare/check/bench: deterministic): after every control
     // call, each slot's background() runs until it returns 0, before the next process().
@@ -140,6 +166,14 @@ class SlotHost {
     void after_control();         // background(): synchronously, or wake the thread
     void bg_pause();
     void bg_resume();
+    void run_split(Slot &s, amyx_dsp_io_t &io);
+    // the part thread (parts_threads = 2): runs the odd parts while the caller runs the even ones
+    std::thread part_thread_;
+    std::mutex part_mu_;
+    std::condition_variable part_cv_;
+    uint64_t part_gen_ = 0, part_done_ = 0;
+    bool part_quit_ = false;
+    std::function<void()> part_job_;
     std::thread bg_thread_;
     std::atomic<bool> bg_async_{false}, bg_stop_{false}, bg_wake_{false}, bg_paused_{false}, bg_busy_{false};
     std::atomic<bool> in_process_{false};

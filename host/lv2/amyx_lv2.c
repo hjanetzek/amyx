@@ -27,6 +27,8 @@
  *     run, as the contract allows), else synchronously in run() before the next chunk
  *     (deterministic: offline hosts).
  *   - output params -> their mon_ ports (get_param); meters are computed here.
+ *   - API v6 parts: num_parts / process_part (in part order, serially) / process_mix instead of
+ *     process() (the same output; a thread pool could run the parts later).
  *   - CV (cv_in_1/2, cv_out_1/2, volts): io->cv_in of a block is the mean of the CV input over
  *     the previous block (one block, 0.67 ms, of CV latency; less aliasing than one sample, and
  *     the same for any host period, which a block's own mean -- split over two periods -- would
@@ -105,6 +107,9 @@ typedef struct {
     double cv_sum[2];
     uint32_t cv_cnt;
     float cv_cur[2], cv_hold[2];
+    /* API v6 parts: called serially (bit-exact with process()); host-owned scratch */
+    float *parts;
+    uint32_t part_frames;
 } inst_t;
 
 static void *amem(size_t n)
@@ -168,6 +173,11 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
         return NULL;
     }
     amyx_lv2_layout(P, s->mem, AMYX_LV2_CV_PARAMS, &s->L);
+    if (P->max_parts && P->num_parts && P->process_part && P->process_mix && P->max_parts <= AMYX_DSP_MAX_PARTS &&
+        P->part_channels && P->part_channels <= AMYX_DSP_MAX_PART_CHANNELS) {
+        s->part_frames = (s->max_block + P->part_extra_frames + 3u) & ~3u;
+        s->parts = (float *)amem((size_t)P->max_parts * P->part_channels * s->part_frames * sizeof(float));
+    }
     if (s->L.route_param >= 0 && P->set_param)
         P->set_param(s->mem, (uint32_t)s->L.route_param, (float)s->L.route_value);
     s->bg_dirty = 1;
@@ -365,7 +375,22 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
         meter(s, &s->m[0], il, n);
         meter(s, &s->m[1], ir, n);
     }
-    P->process(s->mem, &io);
+    if (s->parts) {   /* API v6: num_parts, the parts in order, the mix */
+        float *ch[AMYX_DSP_MAX_PARTS][AMYX_DSP_MAX_PART_CHANNELS];
+        float *const *sp[AMYX_DSP_MAX_PARTS];
+        uint32_t k = P->num_parts(s->mem, &io);
+        if (k > P->max_parts)
+            k = P->max_parts;
+        for (uint32_t v = 0; v < k; v++) {
+            for (uint32_t c = 0; c < P->part_channels; c++)
+                ch[v][c] = s->parts + ((size_t)v * P->part_channels + c) * s->part_frames;
+            sp[v] = ch[v];
+            P->process_part(s->mem, &io, v, sp[v]);
+        }
+        P->process_mix(s->mem, &io, (float *const *const *)sp, NULL, k);
+    } else {
+        P->process(s->mem, &io);
+    }
     for (int c = 0; c < 2; c++) {
         float *y = s->port[L->cv_out[c]];
         if (!isnan(io.cv_out[c]))
@@ -508,6 +533,7 @@ static void cleanup(LV2_Handle h)
     free(s->zero);
     free(s->sink[0]);
     free(s->sink[1]);
+    free(s->parts);
     free(s);
 }
 

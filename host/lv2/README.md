@@ -115,6 +115,11 @@ The wrapper behaves like the board's slot host:
   only, with no dry signal.
 - **Model and polyphony changes** are prepared in the background and crossfade in after
   96 blocks (64 ms).
+- **Output change in 1.1.** modal_res 1.1 (API v6 parts) renders its voices with their own
+  random streams. The released 1.0 package and the next one therefore render the string
+  models at polyphony 2/4 (internal exciter or dispersion) with a different noise
+  realization: the same sound, not the same samples. Ports and presets are unchanged. The
+  wrapper calls the parts serially.
 
 As a result, the output is bit-identical with `amyx-dsp offline -n 32` at any host period
 (fixed, variable, 7 frames, 4096 frames) and at both 48 kHz and 44.1 kHz. The one condition

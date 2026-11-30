@@ -2,6 +2,10 @@
 #include "slot_host.hpp"
 
 #include <chrono>
+#include <cstddef>
+#include <cstring>
+
+#include <chrono>
 
 #include <cmath>
 #include <cstdlib>
@@ -65,7 +69,7 @@ const amyx_dsp_plugin_t *find_plugin(const std::string &name)
     return nullptr;
 }
 
-// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..5 from .so files)
+// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..6 from .so files)
 namespace {
 struct ParamV4 {   // amyx_dsp_param_t before v5 (no group)
     const char *name, *unit;
@@ -123,6 +127,11 @@ static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
         return nullptr;
     }
     auto *p = new amyx_dsp_plugin_t();
+    if (api == 5) {   // v5 = the current layout without the v6 tail (max_parts..process_mix)
+        memcpy(p, raw, offsetof(amyx_dsp_plugin_t, max_parts));
+        p->api_version = AMYX_DSP_API_VERSION;
+        return p;
+    }
     const ParamV4 *op = nullptr;
     const FnsV2 *f = nullptr;
     if (api == 2) {
@@ -238,6 +247,14 @@ SlotHost::SlotHost(float sr, uint32_t block) : sr_(sr), block_(block), q_(1024)
 SlotHost::~SlotHost()
 {
     stop_background();
+    if (part_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> g(part_mu_);
+            part_quit_ = true;
+        }
+        part_cv_.notify_all();
+        part_thread_.join();
+    }
     for (auto &s : slots_) {
         aligned_free(s.mem);
         aligned_free(s.fast);
@@ -274,6 +291,17 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
     }
     for (uint32_t i = 0; i < p->num_params; i++)
         s.values.push_back(p->params[i].def);
+    if (p->max_parts) {   // API v6: validate and allocate the part scratch
+        if (!p->num_parts || !p->process_part || !p->process_mix || p->max_parts > AMYX_DSP_MAX_PARTS ||
+            !p->part_channels || p->part_channels > AMYX_DSP_MAX_PART_CHANNELS) {
+            aligned_free(s.mem);
+            aligned_free(s.fast);
+            throw std::runtime_error(std::string(p->name) + ": API v6 parts incomplete or over the limits");
+        }
+        s.part_frames = (block_ + p->part_extra_frames + 3u) & ~3u;
+        s.part_stride = s.part_frames + kCanary;   // 16-byte aligned channels (floats, multiple of 4)
+        s.part_buf.assign((size_t)p->max_parts * p->part_channels * s.part_stride + 4, kCanaryValue);
+    }
     slots_.push_back(s);
     return (int)slots_.size() - 1;
 }
@@ -620,7 +648,10 @@ void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *cons
     for (auto &s : slots_) {
         io.cv_out[0] = io.cv_out[1] = NAN;
         in_process_.store(true, std::memory_order_relaxed);
-        s.p->process(s.mem, &io);
+        if (split && s.p->max_parts)
+            run_split(s, io);
+        else
+            s.p->process(s.mem, &io);
         in_process_.store(false, std::memory_order_relaxed);
         for (int c = 0; c < 2; c++)
             if (!std::isnan(io.cv_out[c]))
@@ -643,6 +674,115 @@ void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *cons
                 }
     }
     frame_ += n;
+}
+
+// API v6: num_parts, the parts (serially, or the odd ones on the part thread), process_mix
+void SlotHost::run_split(Slot &s, amyx_dsp_io_t &io)
+{
+    const amyx_dsp_plugin_t *p = s.p;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto t0 = now();
+    uint32_t k = p->num_parts(s.mem, &io);
+    if (k > p->max_parts)
+        k = p->max_parts;   // a plugin bug; counted by the check below
+    // 16-byte aligned base (the vector's data is at least 8-aligned; skip to 16)
+    float *base = s.part_buf.data();
+    base += ((16u - ((uintptr_t)base & 15u)) & 15u) / sizeof(float);
+    float *ch[AMYX_DSP_MAX_PARTS][AMYX_DSP_MAX_PART_CHANNELS];
+    float *const *sp[AMYX_DSP_MAX_PARTS];
+    uint8_t done[AMYX_DSP_MAX_PARTS];
+    for (uint32_t v = 0; v < k; v++) {
+        for (uint32_t c = 0; c < p->part_channels; c++)
+            ch[v][c] = base + ((size_t)v * p->part_channels + c) * s.part_stride;
+        sp[v] = ch[v];
+        done[v] = (int)v != skip_part;
+    }
+    const amyx_dsp_io_t *cio = &io;
+    double tmax = 0, tsum = 0;
+    // checks: the parts must not write io->out (the chain's signal exists only in the mix)
+    std::vector<float> outs;
+    if (check_outputs)
+        for (int o = 0; o < AMYX_DSP_NUM_OUT; o++)
+            outs.insert(outs.end(), io.out[o], io.out[o] + io.n);
+    if (parts_threads >= 2 && k > 1) {
+        if (!part_thread_.joinable())
+            part_thread_ = std::thread([this] {
+                std::unique_lock<std::mutex> lk(part_mu_);
+                uint64_t seen = 0;
+                for (;;) {
+                    part_cv_.wait(lk, [&] { return part_quit_ || part_gen_ != seen; });
+                    if (part_quit_)
+                        return;
+                    seen = part_gen_;
+                    auto job = part_job_;
+                    lk.unlock();
+                    job();
+                    lk.lock();
+                    part_done_ = seen;
+                    part_cv_.notify_all();
+                }
+            });
+        {
+            std::lock_guard<std::mutex> g(part_mu_);
+            void *mem = s.mem;
+            std::array<float *const *, AMYX_DSP_MAX_PARTS> spa;
+            for (uint32_t v = 0; v < k; v++)
+                spa[v] = sp[v];
+            part_job_ = [p, mem, cio, k, spa] {
+                for (uint32_t v = 1; v < k; v += 2)
+                    p->process_part(mem, cio, v, spa[v]);
+            };
+            part_gen_++;
+        }
+        part_cv_.notify_all();
+        for (uint32_t v = 0; v < k; v += 2)
+            p->process_part(s.mem, cio, v, sp[v]);
+        std::unique_lock<std::mutex> lk(part_mu_);   // the barrier
+        part_cv_.wait(lk, [&] { return part_done_ == part_gen_; });
+    } else {
+        for (uint32_t i = 0; i < k; i++) {
+            uint32_t v = parts_reverse ? k - 1 - i : i;
+            auto a = now();
+            p->process_part(s.mem, cio, v, sp[v]);
+            if (time_parts) {
+                double d = std::chrono::duration<double, std::nano>(now() - a).count();
+                tsum += d;
+                tmax = d > tmax ? d : tmax;
+            }
+        }
+    }
+    auto t1 = now();
+    if (check_outputs) {
+        size_t at = 0;
+        for (int o = 0; o < AMYX_DSP_NUM_OUT; o++, at += io.n)
+            if (memcmp(outs.data() + at, io.out[o], io.n * sizeof(float)) != 0)
+                s.part_out_writes++;
+    }
+    p->process_mix(s.mem, &io, sp, done, k);
+    if (time_parts) {
+        double mix = std::chrono::duration<double, std::nano>(now() - t1).count() +
+                     std::chrono::duration<double, std::nano>(t1 - t0).count() - tsum;   // num_parts + mix
+        s.part_ns += tsum;
+        s.mix_ns += mix;
+        s.part_max_ns = tmax > s.part_max_ns ? tmax : s.part_max_ns;
+        s.last_part_ns = tmax;
+        s.last_mix_ns = mix;
+    }
+    s.split_blocks++;
+    s.parts_max = k > s.parts_max ? k : s.parts_max;
+    if (check_outputs)   // the guard floats after every channel
+        for (uint32_t v = 0; v < p->max_parts; v++)
+            for (uint32_t c = 0; c < p->part_channels; c++) {
+                const float *g = base + ((size_t)v * p->part_channels + c) * s.part_stride + s.part_frames;
+                for (uint32_t i = 0; i < kCanary; i++)
+                    if (memcmp(&g[i], &kCanaryValue, sizeof(float)) != 0) {
+                        s.canary_hits++;
+                        float *w = const_cast<float *>(g);
+                        for (uint32_t j = 0; j < kCanary; j++)
+                            w[j] = kCanaryValue;
+                        break;
+                    }
+            }
 }
 
 void SlotHost::process(const float *const in[AMYX_DSP_NUM_IN], float *const out[AMYX_DSP_NUM_OUT], size_t frames)

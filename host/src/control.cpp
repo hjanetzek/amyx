@@ -565,6 +565,13 @@ DspStatus Control::dsp_status()
         s.misses = ul(s.raw, "miss");
         s.auto_count = ul(s.raw, "autocount");
         s.queue_drops = ul(s.raw, "qdrop");
+        s.split = str(s.raw, "split");
+        s.est0 = atof(str(s.raw, "est0").c_str());
+        s.c0 = atof(str(s.raw, "c0").c_str());
+        s.wait = atof(str(s.raw, "wait").c_str());
+        s.part_late = ul(s.raw, "part_late");
+        s.steals = ul(s.raw, "steals");
+        s.split_off = ul(s.raw, "split_off");
         st.slots.push_back(s);
     }
     auto pair = [&](const char *k, double &a, double &b) {
@@ -650,6 +657,22 @@ DspCycles Control::dsp_cycles(int slot)
         s.swaps = ul(kv, "swaps");
         s.late_swaps = ul(kv, "late");
         s.bg_max = ul(kv, "bg_max");
+        s.split = str(kv, "split");
+        if (!s.split.empty()) {   // c0=<mean>/<p99>/<max>
+            auto f = split(str(kv, "c0"), '/');
+            s.c0_mean = f.size() > 0 ? strtoul(f[0].c_str(), nullptr, 10) : 0;
+            s.c0_p99 = f.size() > 1 ? strtoul(f[1].c_str(), nullptr, 10) : 0;
+            s.c0_max = f.size() > 2 ? strtoul(f[2].c_str(), nullptr, 10) : 0;
+            s.part_p99 = ul(kv, "part");
+            s.part_max = ul(kv, "part_max");
+            s.mix_p99 = ul(kv, "mix");
+            s.mix_max = ul(kv, "mix_max");
+            s.wait_p99 = ul(kv, "wait");
+            s.wait_max = ul(kv, "wait_max");
+            s.part_late = ul(kv, "part_late");
+            s.steals = ul(kv, "steals");
+            s.split_off = ul(kv, "split_off");
+        }
         c.slots.push_back(s);
     }
     c.budget = ul(c.raw, "budget");

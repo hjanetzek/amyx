@@ -19,6 +19,12 @@ Patches (copies under DIR/inc; the fetched checkout stays untouched):
   plaits/dsp/voice.{h,cc}  the six-op banks (models 2..4) as three engine objects; API v4 background preparation: Voice::PrepareEngine() (an engine's
                     Init + LoadUserData + Reset off the audio thread, into a given allocator) and
                     Render() skipping its own reset for the prepared engine
+  rings/dsp/part.cc  the chord tables const (flash/rodata instead of internal RAM .data)
+  rings/dsp/part.h  Part's members public: modal_res renders the voices itself (API v6 parts,
+                    Part::Process split into planning / per-voice parts / mix)
+  rings/dsp/plucker.h, rings/dsp/string.{h,cc}, stmlib/utils/random.h  a per-object RNG state
+                    pointer (default: the global stream) instead of the global Random, so voices
+                    can render concurrently with their own streams (voice 0 keeps the global one)
   plaits/dsp/dsp.h  kCorrectedSampleRate 47872.34 (the module's STM32 I2S clock divider error)
                     -> 48000: we run at exactly 48 kHz; at 44.1 kHz the plugin retunes the note
                     (forced_48k, see macro_osc.cc)
@@ -76,6 +82,49 @@ def main():
             write_if_changed(os.path.join(a.out, "inc", "rings", f), t2)
         out = [("shared " + os.path.join(a.out, "inc", "rings", "resources.cc")) if l.endswith("rings/resources.cc") else l
                for l in out]
+        # API v6 parts (modal_res.cc): Part public, per-object RNG streams
+        def patch(rel, pairs, base=er):
+            t = open(os.path.join(base, rel)).read()
+            for old, new in pairs:
+                if t.count(old) != 1:
+                    sys.exit("mi_prepare: %s changed upstream (%r); update the patch" % (rel, old[:40]))
+                t = t.replace(old, new)
+            dst = os.path.join(a.out, "inc", rel)
+            write_if_changed(dst, t)
+            return dst
+        patch("rings/dsp/part.h", [("\n private:\n  void ConfigureResonators();",
+                                    "\n public:  // amyx: modal_res renders the voices itself (API v6 parts)\n"
+                                    "  void ConfigureResonators();")])
+        rng_member = ("  // amyx: the RNG stream this object draws from (default: the global one)\n"
+                      "  uint32_t* rng_ = stmlib::Random::state_ptr();\n")
+        rng_setter = "  void set_rng(uint32_t* state) { rng_ = state; }  // amyx\n"
+        patch("rings/dsp/plucker.h", [("  void Trigger(float frequency, float cutoff, float position) {",
+                                       rng_setter + "  void Trigger(float frequency, float cutoff, float position) {"),
+                                      ("  DISALLOW_COPY_AND_ASSIGN(Plucker);", rng_member + "  DISALLOW_COPY_AND_ASSIGN(Plucker);"),
+                                      ("Random::GetFloat()", "Random::GetFloat(rng_)")])
+        patch("rings/dsp/string.h", [("namespace rings {", '#include "stmlib/utils/random.h"  // amyx\n\nnamespace rings {'),
+                                     ("  void Init(bool enable_dispersion);",
+                                      rng_setter + "  void Init(bool enable_dispersion);"),
+                                     ("  DISALLOW_COPY_AND_ASSIGN(String);", rng_member + "  DISALLOW_COPY_AND_ASSIGN(String);")])
+        scc = patch("rings/dsp/string.cc", [("Random::GetFloat()", "Random::GetFloat(rng_)")])
+        # the chord tables are never written: const, so they go to flash (rodata), not 1.4 KiB
+        # of internal RAM (.data) on the board -- both definitions (BRYAN_CHORDS or not)
+        t = open(os.path.join(er, "rings/dsp/part.cc")).read()
+        old = "\nfloat chords[kMaxPolyphony][11][8] = {"
+        if t.count(old) != 2:
+            sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (chords); update the patch")
+        pcc = os.path.join(a.out, "inc", "rings", "dsp", "part.cc")
+        write_if_changed(pcc, t.replace(old, "\nconst float chords[kMaxPolyphony][11][8] = {  // amyx: const"))
+        out = [("instance " + pcc) if l.endswith("rings/dsp/part.cc") else l for l in out]
+        out = [("instance " + scc) if l.endswith("rings/dsp/string.cc") else l for l in out]
+        patch("stmlib/utils/random.h", [("  static inline float GetFloat() {",
+                                         "  // amyx: the same LCG on a given state (per-object streams)\n"
+                                         "  static inline uint32_t* state_ptr() { return &rng_state_; }\n"
+                                         "  static inline float GetFloat(uint32_t* state) {\n"
+                                         "    *state = *state * 1664525L + 1013904223L;\n"
+                                         "    return static_cast<float>(*state) / 4294967296.0f;\n"
+                                         "  }\n\n"
+                                         "  static inline float GetFloat() {")], base=a.src)
     if a.family == "plaits":
         p = os.path.join(er, "plaits", "dsp", "dsp.h")
         t = open(p).read()

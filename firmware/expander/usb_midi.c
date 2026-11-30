@@ -49,6 +49,7 @@
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 #include "esp_attr.h"
+#include "esp_rom_sys.h"
 #include "esp_task.h"
 #include "soc/rtc_cntl_reg.h"
 #include "esp32s3/rom/usb/usb_dc.h"
@@ -95,10 +96,12 @@ static inline uint32_t rget(uint32_t *buf, uint32_t n, ridx_t *r) {
 
 // The SysEx control channel runs in this task, incl. the DSP slot host's loads
 // (plugin init + cost measurement run plugin code here): native builds need more.
+// 8 KB: the measured high-water mark is ~3.8 KB (loads of macro_osc/modal_res/am_reverb,
+// D commands; `D N` reports it), so 2x margin; 12 KB starved internal RAM (4i).
 #if AMYX_HAVE_AMY
 #define USB_MIDI_TASK_STACK 4096
 #else
-#define USB_MIDI_TASK_STACK 12288
+#define USB_MIDI_TASK_STACK 8192
 #endif
 static TaskHandle_t midi_task_handle;
 static TaskHandle_t din_task_handle;
@@ -810,7 +813,8 @@ void usb_midi_start(void) {
         for (int c = 0; c < AMYX_MIDI_CABLES; c++) {
             stream_mutex[c] = xSemaphoreCreateRecursiveMutex();
         }
-        xTaskCreatePinnedToCore(usb_midi_task, "usb_midi", USB_MIDI_TASK_STACK, NULL, ESP_TASK_PRIO_MAX - 3, &midi_task_handle, 0);
+        if (xTaskCreatePinnedToCore(usb_midi_task, "usb_midi", USB_MIDI_TASK_STACK, NULL, ESP_TASK_PRIO_MAX - 3, &midi_task_handle, 0) != pdPASS)
+            esp_rom_printf("usb_midi: task create failed (stack %d)\n", USB_MIDI_TASK_STACK);
         xTaskCreatePinnedToCore(din_tx_task, "din_tx", 2048, NULL, ESP_TASK_PRIO_MAX - 4, &din_task_handle, 0);
     }
 }

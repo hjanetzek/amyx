@@ -121,6 +121,10 @@ struct DspSlot {
     bool bypass = false, auto_bypassed = false, forward = false;
     double est = 0, mean = 0, max = 0;           // % of the block's cycle budget
     unsigned long overruns = 0, misses = 0, auto_count = 0, queue_drops = 0;
+    // voice-parallel split (4i; empty split = not a split slot): est = core 1's admitted share
+    std::string split;             // on | serial | admit_serial | off
+    double est0 = 0, c0 = 0, wait = 0;   // core 0's admitted share, mean core-0 parts, mean barrier wait (%)
+    unsigned long part_late = 0, steals = 0, split_off = 0;
     KeyValues raw;
 };
 
@@ -143,6 +147,14 @@ struct DspSlotCycles {
     unsigned long misses = 0;      // worker misses (0 inline)
     unsigned long swaps = 0, late_swaps = 0;   // background-prepared swaps (API v4 swap_stats), since the reset
     unsigned long bg_max = 0;      // longest background() call, cycles (since load)
+    // voice-parallel split (API v6, 4i; empty split = not a split slot). mean/p99/max above are
+    // then the core-1 critical path (own parts + barrier wait + num_parts + mix).
+    std::string split;             // on | serial (tripped) | admit_serial | off (D O split=off)
+    unsigned long c0_mean = 0, c0_p99 = 0, c0_max = 0;   // core-0 part cycles per block
+    unsigned long part_p99 = 0, part_max = 0;            // one part
+    unsigned long mix_p99 = 0, mix_max = 0;              // num_parts + process_mix
+    unsigned long wait_p99 = 0, wait_max = 0;            // core 1 at the barrier
+    unsigned long part_late = 0, steals = 0, split_off = 0;   // since the reset
 };
 struct DspCycles {
     std::vector<DspSlotCycles> slots;

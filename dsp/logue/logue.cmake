@@ -9,8 +9,10 @@
 #                    [OUT_OBJECTS <var>]        # the instance object files (e.g. for IRAM placement)
 #                    [EXTRA_FLAGS <flags...>]   # target compile flags (units, runtime, adapter, glue)
 #                    [IRAM]                     # ESP: instance code -> .iram1.* sections
-#                    [SNAP_PSRAM])              # ESP: the state snapshots in PSRAM (.ext_ram.bss.*,
+#                    [SNAP_PSRAM]               # ESP: the state snapshots in PSRAM (.ext_ram.bss.*,
 #                                               #   CONFIG_SPIRAM_ALLOW_BSS_EXT_MEM_PLACEMENT)
+#                    [STATE_PSRAM_UNITS <name...>])   # ESP: these units' zero-initialized state
+#                                               #   (e.g. pluck's 16 KiB delay line) in PSRAM too
 #
 # Pipeline, per unit of the list:
 #   configure: tools/logue_prepare.py stages the sources (init fix) and the shared runtime
@@ -27,7 +29,7 @@ cmake_minimum_required(VERSION 3.16)
 set(AMYX_LOGUE_DIR ${CMAKE_CURRENT_LIST_DIR})
 
 function(amyx_logue_build)
-  cmake_parse_arguments(L "IRAM;SNAP_PSRAM" "TARGET;LIST;SRC;OUT_DESCRIPTORS;OUT_OBJECTS" "EXTRA_FLAGS" ${ARGN})
+  cmake_parse_arguments(L "IRAM;SNAP_PSRAM" "TARGET;LIST;SRC;OUT_DESCRIPTORS;OUT_OBJECTS" "EXTRA_FLAGS;STATE_PSRAM_UNITS" ${ARGN})
   if(NOT L_LIST)
     set(L_LIST ${AMYX_LOGUE_DIR}/logue.list)
   endif()
@@ -186,12 +188,16 @@ function(amyx_logue_build)
     set(all ${ub}/${name}_all.o)
     set(iobjs "")
     set(cmds COMMAND ${CMAKE_LINKER} -r -o ${all} $<TARGET_OBJECTS:amyx_logue_u_${name}>)
+    set(ubss "")
+    if(name IN_LIST L_STATE_PSRAM_UNITS)
+      set(ubss --bss-section .ext_ram.bss.lgu_bss_)
+    endif()
     math(EXPR last "${ninst}-1")
     foreach(k RANGE ${last})
       set(io ${ub}/${name}_${k}.o)
       list(APPEND iobjs ${io})
       list(APPEND cmds COMMAND ${Python3_EXECUTABLE} ${AMYX_LOGUE_DIR}/tools/logue_prefix.py --nm ${CMAKE_NM}
-                               --objcopy ${CMAKE_OBJCOPY} --objdump ${CMAKE_OBJDUMP} --ld ${CMAKE_LINKER} ${iram} --prefix lgu_${name}_${k}_ ${all} ${io})
+                               --objcopy ${CMAKE_OBJCOPY} --objdump ${CMAKE_OBJDUMP} --ld ${CMAKE_LINKER} ${iram} ${ubss} --prefix lgu_${name}_${k}_ ${all} ${io})
     endforeach()
     add_custom_command(OUTPUT ${iobjs} ${cmds}
                        DEPENDS amyx_logue_u_${name} $<TARGET_OBJECTS:amyx_logue_u_${name}> ${AMYX_LOGUE_DIR}/tools/logue_prefix.py

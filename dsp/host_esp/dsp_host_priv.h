@@ -25,6 +25,54 @@
 #define DSP_OVER_N       8           // consecutive overruns/misses -> auto-bypass
 #define DSP_HIST_N       200         // 1/8-octave buckets: 2^(i/8) cycles, up to 2^25
 
+// Voice-parallel split (4i, API v6): inline slots of plugins with max_parts render their
+// parts on both cores in the same block (dsp_host_rt.c); s->v6 = the plugin when it splits.
+#define DSP_MAX_PARTS    AMYX_DSP_MAX_PARTS
+#define DSP_MAX_PART_CH  AMYX_DSP_MAX_PART_CHANNELS
+#define DSP_SPLIT_DL_PCT 90          // barrier deadline: % of the block from the block start
+#define DSP_SPLIT_CORE0_PCT 90       // admission: core 0 (worker slots + split shares) <= 90 %
+#define DSP_SPLIT_SYNC_CYC 4000      // admission: wake/barrier allowance on core 1 (measured ~2k, max ~5k)
+
+typedef struct {
+    volatile uint32_t word;                 // (seq << 8) | next part to claim; seq = 24 bits
+    volatile uint32_t arm;                  // seq being prepared (core 0 waits for word to match)
+    uint8_t np;                             // num_parts() this block
+    volatile uint8_t c0_ok;                 // core 0 may claim (not for a single part: core 1 renders it)
+    volatile uint8_t pending[DSP_MAX_PARTS];   // claimed or to be claimed, not finished
+    volatile uint32_t done[DSP_MAX_PARTS];  // the seq each part finished for
+    volatile uint32_t cyc[DSP_MAX_PARTS];   // render cycles
+    volatile uint8_t by0[DSP_MAX_PARTS];    // rendered by core 0
+    volatile int64_t t_post;                // us, for the wake latency
+    volatile uint32_t wake_us, wake_seq;
+    amyx_dsp_io_t io;                       // in/cv_in/frame of the block (out unused)
+} sp_ctx_t;
+
+typedef struct dsp_split {
+    sp_ctx_t ctx;
+    float *mem;              // scratch (internal SRAM): max_parts x part_channels x (B + extra)
+    float *ch[DSP_MAX_PARTS][DSP_MAX_PART_CH];
+    float *const *scr[DSP_MAX_PARTS];   // scr[p] = ch[p]
+    uint8_t posted;          // audio task: this block's parts are posted
+    uint32_t np_cyc;         // num_parts() cycles this block
+    volatile uint8_t off;    // serial (all parts on core 1): leaky bucket tripped
+    uint8_t consec;
+    volatile uint8_t reset;  // D Y R: the audio task clears the split stats
+    // split stats (audio task writes): per block sums / maxima, cycles (wake: us)
+    uint32_t n, serial;
+    uint64_t crit, c1, c0, wait, mix, wake;
+    uint32_t crit_max, c1_max, c0_max, wait_max, mix_max, wake_max, wake_n;
+    uint32_t parts_c0, parts_c1, late, offs;
+    uint32_t hard, hard_max;   // block starts that waited for a late part (ordering rule)
+    uint8_t serial_only;       // admitted serial (core 0 couldn't take its share): never splits
+    uint8_t half;              // ceil(parts / 2): core 1's share (steals = parts beyond it)
+    uint32_t steals;           // parts core 1 rendered beyond its share (D W, since W R)
+    // D H (since D H R, applied with the slot's h_reset): histograms (PSRAM) + exact sums/maxima
+    uint16_t *hist;            // 4 x DSP_HIST_N: c0 per block, each part, mix (+num_parts), wait
+    uint64_t h_c0_sum;
+    uint32_t h_n, h_c0_max, h_part_max, h_mix_max, h_wait_max, h_late, h_steals, h_offs;
+} dsp_split_t;
+enum { DSP_SH_C0 = 0, DSP_SH_PART, DSP_SH_MIX, DSP_SH_WAIT };
+
 enum { SL_EMPTY = 0, SL_LOADING, SL_ACTIVE, SL_RETIRING, SL_RETIRED };
 enum { EV_PARAM = 0, EV_MIDI, EV_NOTE_ON, EV_NOTE_OFF, EV_ALL_OFF, EV_BEND, EV_TEMPO, EV_PRESET, EV_RESET };
 
@@ -72,6 +120,11 @@ typedef struct {
     uint32_t h_swaps0, h_late0;  // swap_stats() at the last D H R (counts since then)
     float mean;
     volatile uint32_t overs, consec, misses, autocount;
+    // voice-parallel split (4i): v6 = the plugin's split table, sp = its state (allocated
+    // in internal RAM at load; NULL = the slot runs the serial process())
+    const amyx_dsp_plugin_t *v6;   // == pl when the slot splits
+    uint32_t est0;              // split slots: core 0's admitted share (cycles per block)
+    struct dsp_split *sp;
 } dsp_slot_t;
 
 typedef struct {
@@ -88,6 +141,10 @@ extern dsp_map_t dsp_map[DSP_MAPS];
 extern portMUX_TYPE dsp_ev_mux;
 extern volatile bool dsp_cap_dac;     // USB IN 1/2 = DAC bus (device compare)
 extern volatile bool dsp_force_delay;
+extern volatile bool dsp_split_on;    // D O split=on|off (off: v6 parts all on core 1)
+const amyx_dsp_plugin_t *dsp_v6_of(const amyx_dsp_plugin_t *p);   // p if it has a usable v6 split, else NULL
+bool dsp_split_idle(int slot);
+bool dsp_split_task(void);        // create the core-0 part task (first v6 load)    // no part of the slot pending/rendering
 extern volatile uint8_t dsp_worker_depth;   // worker deadline in blocks (1 or 2) // keep the one-block worker path engaged (fixed latency)
 extern volatile float dsp_bend_range;  // semitones
 extern volatile uint32_t dsp_worker_misses, dsp_blocks, dsp_over_blocks;
@@ -101,6 +158,7 @@ const amyx_dsp_plugin_t *dsp_find_plugin(const char *name);
 
 bool dsp_push_ev(dsp_slot_t *s, const dsp_ev_t *e);   // any task
 uint32_t dsp_hist_edge(int bucket);                     // upper edge (cycles) of a bucket
+uint32_t dsp_hist_p99(const uint16_t *hist, uint32_t max);   // 99th percentile edge (<= max)
 // Profile table (generated from dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt)
 typedef struct {
     const char *name;
@@ -110,6 +168,9 @@ typedef struct {
     uint8_t core, wdelay, heavy;
     uint8_t spike;          // reconfiguration (model/engine change) spikes above max
     uint32_t spike_cyc;     // their size, cycles (0 = unknown)
+    // voice-parallel split (4i): per-part and mix (num_parts + process_mix) costs, cycles
+    uint8_t split, parts;   // split: the line has split costs; parts: the profiled num_parts bound
+    uint32_t part, part_sp99, mix, mix_sp99;
 } amyx_dsp_profile_t;
 // API v5 helpers: output (read-only monitor) params, current values
 static inline int dsp_param_is_out(const amyx_dsp_plugin_t *p, uint32_t k) {

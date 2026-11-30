@@ -45,6 +45,38 @@ make -C tools/amyboard-usbif esp-lint                              # ESP32-S3 cr
 Examples: `biquad_eq` (4-band EQ, smoothed, presets), `am_reverb` (Clouds/Rings reverb, int16
 tanks, `mem` and `fast_mem`), `gain` (the firmware agent's test plugin).
 
+### Voice-parallel parts (API v6, Phase 4i)
+
+A plugin whose block splits into independent parts, such as voices, can have them rendered on
+both board cores in the same block. The contract is in `amyx_dsp.h`. In short:
+
+1. `num_parts(mem, io)` runs serially after the events. It may read `io->in`, and it plans the
+   block: voice allocation, strum, which state the parts use.
+2. `process_part(mem, io, p, scratch[p])` runs for every part, in any order, on any core.
+   - It reads only `io->in`, `io->cv_in`, the plan and its own state. It writes only its own
+     state and its host-owned scratch.
+   - It never touches `io->out`. The chain's signal exists only in the mix, so a plugin that
+     needs it as a part input can't split.
+3. `process_mix(mem, io, scratch, done, k)` runs serially. It sums the parts in part order, so
+   the output doesn't depend on the split, and then runs the shared stages. `done[p] = 0`
+   means part p was late and is mixed as silence.
+
+`process()` stays required and must give the same output; modal_res implements it as these
+three stages run serially.
+
+- **Host (`SlotHost`):** the parts run serially by default. `--split off` calls `process()`
+  instead (the board's `D O split=off`). `--parts-threads 2` runs the odd parts on a second
+  thread with a barrier; this is the thread-safety test, meant for a `-fsanitize=thread` build.
+- **`amyx-dsp check`:** for plugins with parts, checks that
+  - split, `process()`, the parts in reverse order and 2 threads are bit-exact;
+  - the parts write only their scratch (guard floats after every channel, `io->out`
+    unchanged);
+  - a part that is skipped every block still leaves the output finite;
+  - a threaded background with 2 part threads swaps without guard hits (run it under TSan).
+- **`amyx-dsp bench --stimulus`:** prints the per-block p99 of the slowest part and of
+  num_parts + mix. Board profile lines get `split parts= part= part_sp99= mix= mix_sp99=` from
+  the board's `D H` (`amyx-dsp profile --write`).
+
 ## ESP cost rules (checklist)
 
 Each of these has cost real time on the board. `amyx-dsp check` and `esp-lint` catch them.
@@ -219,6 +251,20 @@ same stimulus on the host. It prints the host mean/p99/max, the ESP estimate, th
 line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
+
+**modal_res 1.1 (API v6 parts).** Each voice is a part (polyphony 1/2/4); `rings::Part::Process`
+is split into planning, per-voice renders and the mix. The voice renders are copied verbatim
+from `part.cc`, with the shared buffers moved per call; `mi_prepare.py` makes `Part`'s members
+public.
+
+The global `stmlib::Random`, which the plucker and the strings' dispersion use, is replaced by
+per-voice streams; voice 0 keeps the global one. As a result:
+- polyphony 1, and Modal and FM Voice at any polyphony, render bit-exactly as in 1.0;
+- the string models at polyphony 2/4 with the internal exciter or dispersion get a different
+  noise realization (the same character);
+- after a swap into String or String+Reverb, the background's configure chunk no longer draws
+  from voice 0's stream. That draw was a data race between threads in 1.0.
+
 
 `tulip/amyboard/dsp/mi/` builds two native plugins on Emilie Gillet's MIT eurorack code:
 `macro_osc` (24 synthesis models) and `modal_res` (6 resonator models, polyphony 1/2/4). The

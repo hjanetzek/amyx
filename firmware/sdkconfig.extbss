@@ -1,0 +1,4 @@
+# Zero-initialized .ext_ram.bss in PSRAM (EXT_RAM_BSS_ATTR / sections named .ext_ram.bss.*):
+# used by AMYX_LOGUE_STATE_PSRAM (logue unit state). IDF zeroes it in call_start_cpu0, before
+# the static constructors.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y

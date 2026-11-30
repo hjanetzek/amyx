@@ -19,14 +19,17 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 5u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
-                                  // 4: background; 5: get_param, bus masks, param groups, latency
-// Hosts must accept api_version 2..5 for plugins they did not build themselves (the dlopen
+#define AMYX_DSP_API_VERSION 6u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+                                  // 4: background; 5: get_param, bus masks, param groups, latency;
+                                  // 6: voice-parallel parts (num_parts, process_part, process_mix)
+// Hosts must accept api_version 2..6 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
 //   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
 //   4 -> 5: `group` appended to amyx_dsp_param_t (the param table stride changed!) and
 //           `get_param`, `bus_in`, `bus_out`, `latency` appended to the descriptor
+//   5 -> 6: `max_parts`, `part_channels`, `part_extra_frames`, `num_parts`, `process_part`,
+//           `process_mix` appended to the descriptor
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -210,7 +213,57 @@ typedef struct amyx_dsp_plugin {
     // Algorithmic latency in frames (e.g. 16 for the MI plugins' chunk FIFO); reported, not
     // compensated by the AMYboard host.
     uint32_t latency;
+
+    // ---- API v6: voice-parallel rendering (optional; max_parts = 0 / NULL = not split) ----
+    // A plugin whose block splits into independent parts (e.g. voices) can have them rendered on
+    // both cores in the same block (board: core 1 + the worker on core 0, a barrier, then the mix
+    // on core 1) instead of one process(). process() stays required and must produce exactly the
+    // output of the split path run serially; a host may use either for any block (board
+    // `D O split=off`, amyx-dsp `--split off` force process()).
+    // Per block, instead of process():
+    //   1. events and control calls as usual (serial, between blocks)
+    //   2. k = num_parts(mem, io): serial, once, after the events, before any part. May read
+    //      io->in[], io->cv_in, io->n, io->frame and write any plugin state (voice allocation,
+    //      strum/onset detection, planning). Returns 0..max_parts (0: nothing to render).
+    //   3. process_part(mem, io, p, scratch[p]) for every p < k: any order, any core, concurrently
+    //      with each other.
+    //   4. process_mix(mem, io, scratch, done, k): serial; writes io->out[] / io->cv_out like
+    //      process(). Sums the parts in part order 0..k-1 (whatever core ran them), so the output
+    //      does not depend on the split.
+    // process_part reads only io->in[] (the raw ADC/USB OUT inputs, which no plugin modifies),
+    //   io->cv_in, io->n, io->frame, state num_parts() wrote for this block, and part p's own state;
+    //   it writes only part p's own state and scratch[p]. Never io->out[]: the chain's signal at the
+    //   slot (dry pre-fill, upstream plugins) exists only in process_mix, so a plugin that needs it
+    //   as a part input cannot split. No allocation, no locks.
+    // scratch[p][c], c < part_channels: host-owned, 16-byte aligned, max_block + part_extra_frames
+    //   floats each (the part uses io->n + part_extra_frames at most), uninitialized at entry; the
+    //   part writes every frame the mix reads. Board: internal SRAM.
+    // Late parts: the host may stop waiting for a part (a counted miss) and call process_mix with
+    //   done[p] = 0; the mix then treats part p as silent. That part may still be running during
+    //   process_mix, so process_mix must not write state any part reads or writes, nor read part
+    //   p's state while !done[p]. A part rendered late (or not at all) leaves its state consistent;
+    //   the next block renders normally.
+    // Ordering: the host calls nothing else (events, set_param, num_parts, the next block's parts,
+    //   reset, init) until every process_part of the block has returned; only process_mix may
+    //   overlap a late part, and two calls for the same part never overlap. Hosts must wait for any
+    //   running part before the next block's control calls (board: a late part still running at
+    //   the next block start is a counted hard miss, which feeds the split_off leaky bucket).
+    //   background() keeps its v4 rule (may run concurrently with any of these); the plugin keeps
+    //   it off state the parts of the current block use.
+    // Cost reporting: hosts time num_parts + process_mix as the serial cost (core 1; profile
+    //   `mix=`) and each process_part separately (per-part profile lines).
+    uint32_t max_parts;          // upper bound of num_parts(), <= AMYX_DSP_MAX_PARTS
+    uint32_t part_channels;      // scratch channels per part, <= AMYX_DSP_MAX_PART_CHANNELS
+    uint32_t part_extra_frames;  // scratch frames per channel beyond max_block (a chunked plugin
+                                 // may complete chunks past io->n; modal_res: 15)
+    uint32_t (*num_parts)(void *mem, const amyx_dsp_io_t *io);
+    void (*process_part)(void *mem, const amyx_dsp_io_t *io, uint32_t part, float *const *scratch);
+    void (*process_mix)(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, const uint8_t *done,
+                        uint32_t nparts);
 } amyx_dsp_plugin_t;
+
+#define AMYX_DSP_MAX_PARTS 8
+#define AMYX_DSP_MAX_PART_CHANNELS 4
 
 #define AMYX_DSP_BUS(k) (1u << (k))
 #define AMYX_DSP_BUS_NONE (1u << 31)   // bus_in/bus_out declared empty (e.g. an oscillator's

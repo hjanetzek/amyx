@@ -109,13 +109,19 @@ float stim_audio(uint32_t cat, uint64_t i, int bus, unsigned sr)
 // ------------------------------------------------------------------- profile file
 
 // <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]
+//          [split parts=<n> part=<p99> part_sp99=<p99> mix=<p99> mix_sp99=<p99>]
 //   mean/p99: the "typical" phase (placement), sp99: the "stress" phase p99 (admission), max: overall
+//   split (API v6, 4i): the board's per-part and num_parts+mix cycles (D H part=/mix=), typical
+//   and stress phase -- per-core admission
 struct ProfileLine {
     std::string plugin;
     double mean = 0, p99 = 0, sp99 = 0, max = 0;   // cycles per block
     int core = 1, wdelay = 1;
     bool heavy = false;
     bool spike = false;   // max > 100 % of the block
+    bool split = false;
+    unsigned parts = 0;
+    double part = 0, part_sp99 = 0, mix = 0, mix_sp99 = 0;
 };
 
 std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned block, unsigned dma)
@@ -143,6 +149,12 @@ static bool parse_line(const std::string &line, ProfileLine *p)
         else if (k == "wdelay") p->wdelay = atoi(v.c_str());
         else if (k == "heavy") p->heavy = true;
         else if (k == "spike" && v.empty()) p->spike = true;
+        else if (k == "split" && v.empty()) p->split = true;
+        else if (k == "parts") p->parts = (unsigned)atoi(v.c_str());
+        else if (k == "part") p->part = atof(v.c_str());
+        else if (k == "part_sp99") p->part_sp99 = atof(v.c_str());
+        else if (k == "mix") p->mix = atof(v.c_str());
+        else if (k == "mix_sp99") p->mix_sp99 = atof(v.c_str());
     }
     if (p->sp99 == 0)
         p->sp99 = p->p99;
@@ -164,12 +176,15 @@ static std::map<std::string, ProfileLine> read_profile(const std::string &path)
 
 static std::string fmt_line(const ProfileLine &p)
 {
-    char b[300];
-    char sp[48] = "";
+    char b[400];
+    char sp[48] = "", sl[160] = "";
     if (p.spike)
         snprintf(sp, sizeof sp, " spike=%.0f spike", p.max);
-    snprintf(b, sizeof b, "%-16s mean=%.0f p99=%.0f sp99=%.0f max=%.0f core=%d wdelay=%d%s%s", p.plugin.c_str(), p.mean,
-             p.p99, p.sp99, p.max, p.core, p.wdelay, p.heavy ? " heavy" : "", sp);
+    if (p.split)
+        snprintf(sl, sizeof sl, " split parts=%u part=%.0f part_sp99=%.0f mix=%.0f mix_sp99=%.0f", p.parts, p.part,
+                 p.part_sp99, p.mix, p.mix_sp99);
+    snprintf(b, sizeof b, "%-16s mean=%.0f p99=%.0f sp99=%.0f max=%.0f core=%d wdelay=%d%s%s%s", p.plugin.c_str(), p.mean,
+             p.p99, p.sp99, p.max, p.core, p.wdelay, p.heavy ? " heavy" : "", sp, sl);
     return b;
 }
 
@@ -221,6 +236,9 @@ struct Cycles {
     bool ok = false;
     double mean = 0, p99 = 0, max = 0, budget = 0;
     unsigned long blocks = 0, misses = 0, overruns = 0, swaps = 0, late = 0, bg_max = 0;
+    // API v6 split slots (D H h<i>=...,split=on,part=<p99>,mix=<p99>,...): per part / num_parts+mix
+    bool split = false;
+    double part = 0, mix = 0;
 };
 
 static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
@@ -242,6 +260,17 @@ static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
             c.late = s.late_swaps;
             c.bg_max = s.bg_max;
         }
+    auto it = dc.raw.find("h" + std::to_string(slot));
+    if (it != dc.raw.end()) {   // the split fields (control.hpp keeps them only in raw)
+        size_t comma = it->second.find(',');
+        amyx::KeyValues kv = amyx::parse_kv(comma == std::string::npos ? "" : it->second.substr(comma + 1), ",");
+        auto sp = kv.find("split");
+        if (sp != kv.end() && sp->second == "on") {
+            c.split = true;
+            c.part = atof(kv["part"].c_str());
+            c.mix = atof(kv["mix"].c_str());
+        }
+    }
     amyx::DspStatus st = ctl.dsp_status();
     for (auto &s : st.slots)
         if (s.index == slot && s.loaded)
@@ -545,6 +574,18 @@ static ProfileLine derive(const std::string &name, const std::vector<RunResult> 
         L.max = r->max();
         L.core = core;
         L.wdelay = wd;
+        L.split = r->typ.split;
+        if (L.split) {
+            const amyx_dsp_plugin_t *pl = nullptr;
+            for (auto *q : registry())
+                if (name == q->name)
+                    pl = q;
+            L.parts = pl ? pl->max_parts : 0;
+            L.part = r->typ.part;
+            L.part_sp99 = r->stress.split ? r->stress.part : r->typ.part;
+            L.mix = r->typ.mix;
+            L.mix_sp99 = r->stress.split ? r->stress.mix : r->typ.mix;
+        }
     };
     // a placement must also be admissible with its own stress p99 (the firmware's admission
     // uses sp99): inline <= 70 %, worker wdelay=1 <= 85 %, wdelay=2 <= 100 %
@@ -722,7 +763,8 @@ int cmd_profile(const ProfileOpts &o)
             "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "
             "(cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline, <= 70 % worker wdelay=1, "
             "else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max "
-            "> 100 % of the block)"};
+            "> 100 % of the block; split: API v6 parts=<max parts> part=<per-part p99> mix=<num_parts+mix p99>, typical "
+            "and stress (_sp99) -> per-core admission)"};
         for (auto &n : o.notes)
             hdr.push_back("# finding: " + n);
         std::string ml = "# measured " + std::string(date) + " by amyx-dsp profile (" + std::to_string(measured.size()) +
@@ -770,6 +812,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
         SlotHost h((float)g_sr, o.n);
         h.check_outputs = false;
         h.bg_manual = true;
+        h.time_parts = true;   // API v6: the slowest part and num_parts+mix per block (serial)
         h.add(p, "0");
         Schedule sc;
         sc.add_script_file(stim_script(o.dsp_dir, p->category));
@@ -785,7 +828,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             ip[i] = ib[(size_t)i].data();
         for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
             op[k] = ob[(size_t)k].data();
-        std::vector<double> t(blocks);
+        std::vector<double> t(blocks), tpart(blocks), tmix(blocks);
         for (size_t b = 0; b < blocks; b++) {
             sc.run_until(h, h.frame());
             for (int i = 0; i < AMYX_DSP_NUM_IN; i++)
@@ -794,6 +837,8 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             auto a = std::chrono::steady_clock::now();
             h.process_block(ip, op, o.n);
             t[b] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count();
+            tpart[b] = h.slot(0).last_part_ns;
+            tmix[b] = h.slot(0).last_mix_ns;
             h.run_background_sync();   // background preparation between blocks, outside the timing (as on the board)
         }
         double t_stress = secs + 1.0;
@@ -804,11 +849,11 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
         struct St3 {
             double mean = 0, p99 = 0, max = 0;
         };
-        auto stats = [&](size_t b0, size_t b1) {
+        auto stats_of = [&](const std::vector<double> &tv, size_t b0, size_t b1) {
             St3 r;
             if (b1 <= b0)
                 return r;
-            std::vector<double> v(t.begin() + (long)b0, t.begin() + (long)b1);
+            std::vector<double> v(tv.begin() + (long)b0, tv.begin() + (long)b1);
             for (double x : v)
                 r.mean += x;
             r.mean /= (double)v.size();
@@ -817,6 +862,7 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             r.max = v.back();
             return r;
         };
+        auto stats = [&](size_t b0, size_t b1) { return stats_of(t, b0, b1); };
         St3 ty = stats(0, bs), stz = bs < blocks ? stats(bs, blocks) : ty;
         double mx = std::max(ty.max, stz.max);
         printf("  %-16s host  typical mean %7.0f ns  p99 %7.0f | stress p99 %7.0f | max %8.0f  (%4.1f %% of the block)\n",
@@ -825,6 +871,15 @@ int bench_stimulus(const ProfileOpts &o, const std::string &calib)
             printf("  %-16s ESP est mean %6.0f  p99 %6.0f  sp99 %6.0f cyc  (%4.1f / %4.1f / %4.1f %%, ratio %.1fx)\n", "",
                    ty.mean * med * 0.24, ty.p99 * med * 0.24, stz.p99 * med * 0.24, 100 * ty.mean * med / budget_ns,
                    100 * ty.p99 * med / budget_ns, 100 * stz.p99 * med / budget_ns, med);
+        if (p->max_parts && h.split) {   // API v6: per part and num_parts+mix (serial; the board splits them)
+            St3 pt = stats_of(tpart, 0, bs), ps = bs < blocks ? stats_of(tpart, bs, blocks) : pt;
+            St3 mt = stats_of(tmix, 0, bs), ms = bs < blocks ? stats_of(tmix, bs, blocks) : mt;
+            printf("  %-16s host  split parts=%u part=%.0f part_sp99=%.0f mix=%.0f mix_sp99=%.0f ns (p99 per block: the "
+                   "slowest part; num_parts+mix)\n", "", p->max_parts, pt.p99, ps.p99, mt.p99, ms.p99);
+            if (med > 0)
+                printf("  %-16s ESP est split part=%.0f part_sp99=%.0f mix=%.0f mix_sp99=%.0f cyc\n", "", pt.p99 * med * 0.24,
+                       ps.p99 * med * 0.24, mt.p99 * med * 0.24, ms.p99 * med * 0.24);
+        }
         auto it = prof.find(nm);
         if (it != prof.end()) {
             const ProfileLine &L = it->second;

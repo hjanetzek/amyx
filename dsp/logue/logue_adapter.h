@@ -87,6 +87,7 @@ typedef struct {
      * the first init and restores at every later one. NULL = not available (dlopen path:
      * every load is a fresh copy anyway) */
     uint8_t *state_start, *state_end, *snap;
+    uint8_t *bss_start, *bss_end;   /* the zero-initialized state (its own section; may be PSRAM) */
     uint8_t *snap_done;
 } amyx_logue_unit_t;
 
