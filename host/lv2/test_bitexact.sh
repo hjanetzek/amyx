@@ -1,9 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # test_bitexact.sh -- the LV2 bundles vs `amyx-dsp offline -n 32` (4h): bit-identical output for
 # several host periods (fixed, variable, larger than the plugin block), at 48 and 44.1 kHz.
 #   test_bitexact.sh AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR
 # SPDX-License-Identifier: MIT
-set -euo pipefail
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail   # POSIX sh (busybox/dash) safe
 D=$1 H=$2 B=$3 W=$4
 U=https://github.com/hjanetzek/amyboard/dsp
 export LV2_PATH="$B${LV2_PATH:+:$LV2_PATH}"
@@ -11,7 +12,7 @@ mkdir -p "$W"
 cd "$W"
 fail=0
 check() {   # label, lv2_offline args...
-    local label=$1
+    label=$1
     shift
     if out=$("$H" "$@" 2>&1); then
         printf '  ok    %s\n' "$label"
