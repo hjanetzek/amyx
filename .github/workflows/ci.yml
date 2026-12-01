@@ -1,0 +1,63 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        fp: [table, strict]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev librtaudio-dev librtmidi-dev \
+            lv2-dev liblilv-dev libsndfile1-dev python3
+      - name: fetch the MI and logue sources
+        run: dsp/mi/fetch.sh && dsp/logue/fetch.sh
+      - name: build
+        run: |
+          cmake -S host -B host/build -G Ninja -DAMYX_DSP_FP_MODE=${{ matrix.fp }}
+          cmake --build host/build
+      - name: test
+        run: ctest --test-dir host/build --output-on-failure
+
+  lv2:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config lv2-dev python3
+      - name: fetch the MI sources
+        run: dsp/mi/fetch.sh
+      - name: build (AMYX_LV2_ONLY)
+        run: |
+          cmake -S host -B host/build-lv2 -G Ninja -DAMYX_LV2_ONLY=ON
+          cmake --build host/build-lv2
+          ls host/build-lv2/lv2
+
+  firmware:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.4.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch TinyUSB, the MI and logue sources
+        run: firmware/fetch.sh && dsp/mi/fetch.sh && dsp/logue/fetch.sh
+      - name: build
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          cd firmware && idf.py -B build build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amyx-firmware
+          path: |
+            firmware/build/amyboard_native.bin
+            firmware/build/ota_data_initial.bin
+            firmware/build/partition_table/partition-table.bin
+            firmware/build/bootloader/bootloader.bin

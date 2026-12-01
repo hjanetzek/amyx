@@ -1,10 +1,10 @@
-# amyboard-usbif: host side of the AMYboard USB expander
+# amyx host: libamyx, amyx-test, amyx-dsp, the LV2 bundles, the widget runner
 
-This directory holds the Linux host software for the AMYboard in **expander mode**
+This directory holds the Linux host software for the AMYboard running the amyx firmware
 (`caf0:4019`: UAC2 audio with 2 or 4 out / 2 in, three USB-MIDI cables Synth/DIN/CV, and the
 SysEx control channel). The user documentation is
-[`docs/usb_interface.md`](../../docs/usb_interface.md); the design and the
-measurements are in `docs/plan.md` §4.
+[`docs/usb_interface.md`](../docs/usb_interface.md); the design and the
+measurements are in [`docs/plan.md`](../docs/plan.md) §4.
 
 - **libamyx**: a C++17 library for C++ programs that drive the board (RtAudio + RtMidi on
   ALSA, plus discovery and the SysEx control client).
@@ -13,8 +13,9 @@ measurements are in `docs/plan.md` §4.
   (`dsp/amyx_dsp.h`): offline WAV, real-time, bench, check and board compare
   modes, plugin tests, the ESP cross-check (`make esp-lint`) and the logue SDK unit adapter.
   See [dsp-host/README.md](dsp-host/README.md).
-- **examples/**: `amyx_play.cpp`, the template for an application; `ch34_fx.py`, which runs on
-  the board (AMY effects on USB channels 3/4).
+- **examples/**: `amyx_play.cpp`, the template for an application.
+- **lv2/**: the per-plugin LV2 bundles (wrapper, offline host, tests). **ui/**: the zynwidgets
+  runner for board and host instances (Python, PySide6).
 - **linux/**: udev rule and WirePlumber rule. **phone/**: the s3ve3g bring-up script and its
   handoff notes.
 

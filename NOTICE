@@ -1,0 +1,17 @@
+amyx -- third-party code
+========================
+
+amyx's own code is MIT licensed (LICENSE). Three sets of third-party code are fetched at
+pinned commits by fetch scripts into gitignored directories; none of it is vendored here.
+Builds that include them must carry their notices:
+
+- firmware/fetch.sh -> firmware/tinyusb/: TinyUSB 0.17.0 (hathach/tinyusb @ 5217cee5), MIT,
+  Copyright (c) 2018 Ha Thach (tinyusb.org). firmware/expander/usb_audio_device.c and
+  usb_dcd_dwc2.c are patched copies of two of its files (MIT, their headers say what changed).
+- dsp/mi/fetch.sh -> dsp/mi/src/: Mutable Instruments eurorack (plaits, rings) and stmlib,
+  MIT, Copyright (c) Emilie Gillet. Details: dsp/mi/NOTICE.
+- dsp/logue/fetch.sh -> dsp/logue/src/: the Korg logue SDK (BSD 3-Clause, KORG INC.) and
+  techno-cat/nts-1_mkii-my-templates (MIT). Details: dsp/logue/NOTICE.
+
+The plugin algorithms credit their sources in their file headers (e.g. the RBJ cookbook
+formulas in biquad_eq, the Clouds/Rings reverb topology in am_reverb).

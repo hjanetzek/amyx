@@ -81,7 +81,7 @@ install(TARGETS amyx EXPORT amyxTargets
 install(DIRECTORY include/amyx DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES amyx_card.h amyx_midi.h amyx_rtaudio.h amyx_rtmidi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/amyx/c)
 install(TARGETS amyx-test RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES examples/amyx_play.cpp examples/ch34_fx.py examples/CMakeLists.txt
+install(FILES examples/amyx_play.cpp examples/CMakeLists.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/amyx/examples)
 install(EXPORT amyxTargets NAMESPACE amyx:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amyx)
 include(CMakePackageConfigHelpers)
