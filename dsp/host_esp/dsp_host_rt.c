@@ -271,12 +271,22 @@ static uint32_t sp_wait_pending(dsp_slot_t *s) {
     return w;
 }
 
+// D O bgsync=1 (debug): the executing thread runs background() to completion before the block, as
+// the host emulation does (the dsp_bg task skips the slot then). No bg_hold juggling: in bgsync mode
+// the dsp_bg task never enters the slot, so nothing can be busy.
+static void bg_sync_run(dsp_slot_t *s) {
+    if (!dsp_bg_sync || !s->pl->background || __atomic_load_n(&s->bg_busy, __ATOMIC_SEQ_CST)) return;
+    for (int g = 0; g < 100000 && s->pl->background(s->mem); g++) {
+    }
+}
+
 // Audio task, block start (split mode only).
 static void sp_post(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t seq) {
     sp_ctx_t *c = &s->sp->ctx;
     if (s->sp->reset) sp_stats_reset(s);
     sp_wait_pending(s);
     drain(s, io->frame);
+    bg_sync_run(s);
     c->io = *io;
     __atomic_store_n(&c->arm, seq, __ATOMIC_RELEASE);
     c->t_post = esp_timer_get_time();
@@ -438,13 +448,7 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
             memcpy(pre[b], io->out[b], sizeof(float) * DSP_B);
         }
     }
-    if (dsp_bg_sync && s->pl->background && !posted) {   // debug: background synchronously, as the host emulation
-        __atomic_store_n(&s->bg_hold, 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&s->bg_busy, __ATOMIC_SEQ_CST))
-            for (int g = 0; g < 100000 && s->pl->background(s->mem); g++) {
-            }
-        __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
-    }
+    if (!posted) bg_sync_run(s);   // debug (D O bgsync=1); split slots: in sp_post
     if (s->ym_pending && io->frame == ym_frame) {   // anchored on the marker sample itself
         s->marker_y = (int64_t)s->frames_reset + ym_off;
         s->ym_pending = 0;
@@ -611,16 +615,6 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
             st_pads++;
             st_pad_frames += DSP_B - pos_got;
         }
-        if (usb_out_marker < 0)
-            for (uint32_t i = 0; i < pos_got; i++)
-                if (bin[AMYX_DSP_IN_USB_1][i] == 0.5f) {
-                    usb_out_marker = (int32_t)(pos_idx + i);
-                    ym_frame = frame_ctr;
-                    ym_off = i;
-                    for (int q = 0; q < DSP_SLOTS; q++)
-                        if (dsp_slot[q].state == SL_ACTIVE) dsp_slot[q].ym_pending = 1;
-                    break;
-                }
         last_idx = pos_idx;
         last_got = pos_got;
     } else if (alt && s0_known) {   // streaming, but no data this block
@@ -661,6 +655,17 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
         bout[AMYX_DSP_OUT_USB_IN_1][i] = s16f(insrc[i], 0);
         bout[AMYX_DSP_OUT_USB_IN_2][i] = s16f(insrc[i], 1);
     }
+    // compare's marker (USB OUT 1 sample == 0.5) in THIS block's data (bin[] filled just above)
+    if (alt && pos_got && usb_out_marker < 0)
+        for (uint32_t i = 0; i < pos_got; i++)
+            if (bin[AMYX_DSP_IN_USB_1][i] == 0.5f) {
+                usb_out_marker = (int32_t)(pos_idx + i);
+                ym_frame = frame_ctr;
+                ym_off = i;
+                for (int q = 0; q < DSP_SLOTS; q++)
+                    if (dsp_slot[q].state == SL_ACTIVE) dsp_slot[q].ym_pending = 1;
+                break;
+            }
     amyx_dsp_io_t io = { .n = DSP_B, .frame = frame_ctr };
     for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = bin[k];
     io.cv_in[0] = cv_input_hook(0);

@@ -1159,7 +1159,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                                (unsigned long)pr->part_sp99, (unsigned long)pr->mix, (unsigned long)pr->mix_sp99);
                 }
             }
-            APPEND(";fp=%s", amyx_dsp_fp_global);   // the build's AMYX_DSP_FP_MODE (table | strict | contract | fast)
+            APPEND(";fp=%s;mk_fixed=1", amyx_dsp_fp_global);   // mk_fixed: marker_y from the current block (compare)   // the build's AMYX_DSP_FP_MODE (table | strict | contract | fast)
             APPEND(";profiles=%s;wdelay=%d(%s)", amyx_dsp_profile_file[0] ? amyx_dsp_profile_file : "none",
                    dsp_worker_depth, dsp_wdelay_manual ? "manual" : "profile");
             APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;mem_free=%u;fast=%u;fast_free=%u;psram=%d", DSP_SLOTS, DSP_B,

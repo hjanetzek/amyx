@@ -999,6 +999,8 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
             amyx::KeyValues L = ctl.dsp_summary();
             if (L.count("block") && atol(L["block"].c_str()) > 0)
                 board_block = atol(L["block"].c_str());
+            if (L.count("mk_fixed") && L["mk_fixed"] == "1")   // firmware scans the current block: no lag
+                board_block = 0;
         } catch (...) {}
         // play: 0.3 s silence (with the marker), the signal, 1 s tail; capture everything
         const size_t pre = cmp_pre(), total = pre + sig.size() + g_sr, mk = cmp_marker();
