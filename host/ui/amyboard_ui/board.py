@@ -4,15 +4,15 @@ BoardBackend owns one transport and one worker thread; every round trip runs the
 ParamModel calls (get/set/monitors/note) never block the GUI:
   - set(): the latest value per (slot, symbol) is kept and sent once (D V), coalesced;
   - notes: FIFO, raw MIDI on the Synth cable, forwarded to the slot (D F <slot> 1 <chan>);
-  - polling: one D G per visible instance at poll_hz (default 15): input values that changed on
-    the board (presets, MIDI-mapped params, clamping) go to notify(), output params (model_active)
-    and the meters to notify_monitors(). Meters: the request carries meters=1 (ignored by today's
-    firmware); the proposed reply adds @in_l/@in_r/@out_l/@out_r in dBFS, mapped to the LV2
-    wrapper's mon_in_l/r, mon_out_l/r;
+  - polling: one D G <slot> meters=1 per visible instance at poll_hz (default 15): input values
+    that changed on the board (presets, MIDI-mapped params, clamping) go to BaseParamModel.changed(),
+    output params (model_active) and the meters into its mons. The meters (@in_l/@in_r/@out_l/
+    @out_r, dBFS, held peaks; the firmware meters only while polled) map to the LV2 wrapper's
+    mon_in_l/r, mon_out_l/r, clamped to their port range;
   - status: D S (+ D H) about once a second.
 Port info: the generated LV2 bundle's TTL (ranges, enum labels, groups exactly as LV2), merged with
 D P (log flag, group names, units, and the board-only params the TTL lacks: route, CV-only params,
-shown in their D P group)."""
+shown in their D P group); enum labels the TTL doesn't have (logue units: no bundle) from D E."""
 
 import os
 import queue
@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 
 from . import protocol as P
-from .model import Backend, BaseParamModel, CachedModel, PortInfo, ports_from_ttl
+from typing import Any, Optional
+
+from .model import Backend, BaseParamModel, PortInfo, ports_from_ttl
 from .transport import AmyxTransport
 
 URI_BASE = "https://github.com/hjanetzek/amyboard/dsp/"
@@ -106,14 +108,16 @@ class _Job:
     __slots__ = ("fn", "done", "result", "error")
 
     def __init__(self, fn):
-        self.fn, self.done, self.result, self.error = fn, threading.Event(), None, None
+        self.fn, self.done = fn, threading.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
 
 
 class BoardBackend(Backend):
     name = "board"
 
     def __init__(self, transport=None, board="", poll_hz=15.0, status_period=1.0):
-        self.t = transport or AmyxTransport(board)
+        self.t: Any = transport or AmyxTransport(board)   # AmyxTransport, or a fake with request/send/close
         self.poll_hz = poll_hz
         self.status_period = status_period
         self.instances = {}          # slot -> BoardModel
@@ -124,6 +128,7 @@ class BoardBackend(Backend):
         self._lock = threading.Lock()
         self._stop = False
         self.errors = []             # (time, text) of failed background requests, last 50
+        self._enum_cache = {}        # (plugin, param) -> [(value, label)] from D E
         info = P.parse_kv(self.t.request("I"))
         self.info = info
         self.caps = set(info.get("caps", "").split(","))
@@ -131,7 +136,7 @@ class BoardBackend(Backend):
             raise RuntimeError(f"board firmware without the DSP slot host (caps={info.get('caps')})")
         self.list_globals, self._plugins = P.parse_list(self.t.request("D", "L"))
         _, hg = P.parse_history(self.t.request("D", "H"))
-        self.rate = float(hg.get("rate", 48000) or 48000)
+        self.rate = float(info.get("rate") or hg.get("rate") or 48000)   # I rate= (native), else D H
         self.block = int(self.list_globals.get("block", hg.get("block", 32)) or 32)
         self.status = {"total": None, "worker": None}
         self._thread = threading.Thread(target=self._run, name="amyboard-board", daemon=True)
@@ -142,7 +147,7 @@ class BoardBackend(Backend):
     def plugins(self):
         return [(p.name, p.category) for p in self._plugins]
 
-    def add(self, plugin, core=None, split=None, slot=None, chan=None, **params):
+    def add(self, plugin, core=None, split=None, slot=None, chan=None, **params) -> "BoardModel":
         """Load plugin into a free slot (D A ... fwd=1): a BoardModel. Blocks until loaded"""
         return self.call(lambda: self._add(plugin, core, split, slot, chan, params), timeout=30)
 
@@ -159,7 +164,7 @@ class BoardBackend(Backend):
 
     # ---- the worker
 
-    def call(self, fn, timeout=10):
+    def call(self, fn, timeout=10) -> Any:
         """Run fn() on the worker thread and wait for its result (setup calls, not from the GUI tick)"""
         j = _Job(fn)
         self._jobs.put(j)
@@ -253,6 +258,22 @@ class BoardBackend(Backend):
             if d:
                 m._status = d
 
+    def _fill_labels(self, plugin, ports):
+        """Enum labels the TTL doesn't give (logue units without a bundle): D E per stepped input
+        param of at most 64 steps, cached per plugin and param"""
+        for p in ports:
+            if p.output or not p.integer or p.toggled or p.points or p.max - p.min + 1 > 64:
+                continue
+            key = (plugin, p.symbol)
+            if key not in self._enum_cache:
+                try:
+                    r = self.t.request("D", f"E {plugin} {p.symbol}", timeout_ms=5000)
+                    self._enum_cache[key] = [] if r.startswith("error") else P.parse_enum(r)[0]
+                except Exception as e:
+                    self._err(f"D E {plugin} {p.symbol}: {e}")
+                    self._enum_cache[key] = []
+            p.points = list(self._enum_cache[key])
+
     def _free_slot(self):
         slots, _ = P.parse_slots(self.t.request("D", "S"))
         for i in sorted(slots):
@@ -275,30 +296,33 @@ class BoardBackend(Backend):
         self.t.request("D", f"F {slot} 1 {chan + 1}")
         spec = P.parse_plugin(self.t.request("D", f"P {plugin}"))
         bundle = find_bundle(plugin)
-        ttl = None
+        ttl: Optional[list] = None
         if bundle:
             try:
                 ttl = ports_from_ttl(str(Path(bundle) / f"{base_name(plugin)}.ttl"))
             except Exception as e:
                 self._err(f"{bundle}: {e}")
-        m = BoardModel(self, slot, plugin, spec, merge_ports(spec, ttl), bundle, chan, r)
+        ports = merge_ports(spec, ttl)
+        self._fill_labels(plugin, ports)
+        m = BoardModel(self, slot, plugin, spec, ports, bundle, chan, r)
         m._apply_values(P.parse_values(self.t.request("D", f"G {slot}")), initial=True)
         if "bend_range" in m._inputs:
             bend = P.parse_kv(self.t.request("D", "O")).get("bend")
             if bend:
-                m._store("bend_range", float(bend))
+                m.values["bend_range"] = float(bend)
         self.instances[slot] = m
         return m
 
 
-class BoardModel(CachedModel, BaseParamModel):
-    """One board slot as a ParamModel (non-blocking: the backend's worker does the round trips)"""
+class BoardModel(BaseParamModel):
+    """One board slot as a zynwidgets.standalone ParamModel. Non-blocking: get()/monitors() read
+    BaseParamModel's values/mons caches, set()/note() queue to the backend's worker. What the board
+    reports goes to changed() (inputs: values and the pages' processors) and mons (outputs)."""
 
     def __init__(self, backend, slot, plugin, spec, ports, bundle_dir, chan, load_reply=""):
         base = base_name(plugin)
         super().__init__(URI_BASE + base, f"AMYboard {spec.name or plugin} (slot {slot})", ports,
                          bundle_dir=bundle_dir, midi_chan=chan, rate=backend.rate)
-        self._init_cache(ports)
         self.backend, self.slot, self.plugin, self.spec = backend, slot, plugin, spec
         self.load_reply = load_reply
         self.polling = True          # set False while no page shows it
@@ -309,9 +333,10 @@ class BoardModel(CachedModel, BaseParamModel):
         self._from_board = {b: s for s, b in self._to_board.items() if b}
         self._outputs = {p.symbol for p in ports if p.output}
         self._inputs = {p.symbol for p in ports if not p.output}
+        self._range = {p.symbol: (p.min, p.max) for p in ports if p.output}
         lat = next((e.extra.get("lat") for e in backend._plugins if e.name == plugin), None)
         if "latency" in self._outputs and lat:
-            self._mons["latency"] = float(lat)
+            self.mons["latency"] = float(lat)
         self._status = {}
         self._closed = False
         self._pending = {}           # symbol -> (value, time) of sets not yet echoed
@@ -320,7 +345,7 @@ class BoardModel(CachedModel, BaseParamModel):
     def set(self, symbol, value):
         if self._closed or symbol not in self._inputs:
             return
-        self._store(symbol, value)
+        super().set(symbol, value)
         b = self._to_board.get(symbol)
         if b:
             self._pending[symbol] = (float(value), time.monotonic())
@@ -334,7 +359,12 @@ class BoardModel(CachedModel, BaseParamModel):
         self.backend.queue_note(P.note_bytes((self.midi_chan if chan is None else chan) + 1, note, vel if on else 0))
 
     def sample_rate(self):
+        """The board's rate (I rate=, else D H rate=: the firmware's DSP_SR)"""
         return self.backend.rate
+
+    def plugin_file(self, name):
+        """A file of the plugin's generated LV2 bundle (models.json for zw.ModelWidget)"""
+        return super().plugin_file(name)
 
     def close(self):
         if self._closed:
@@ -373,13 +403,15 @@ class BoardModel(CachedModel, BaseParamModel):
                 "split": d.get("split"), "over": d.get("over"), "miss": d.get("miss"), "state": d.get("state")}
 
     # worker side
-    def _apply_values(self, vals, sent=None, initial=False):
+    def _apply_values(self, vals, sent: Optional[str] = None, initial=False):
         mons = {}
         now = time.monotonic()
         for bsym, (v, txt) in vals.items():
-            if bsym.startswith("@"):   # meters (proposed: D G <slot> meters=1 -> @out_l=<dBFS>;...)
-                if "mon_" + bsym[1:] in self._outputs:
-                    mons["mon_" + bsym[1:]] = v
+            if bsym.startswith("@"):   # meters: D G <slot> meters=1 -> @in_l/@in_r/@out_l/@out_r in dBFS
+                sym = "mon_" + bsym[1:]
+                rng = self._range.get(sym)
+                if rng:   # into the meter port's range (TTL: -60..6; the firmware's floor is -90)
+                    mons[sym] = min(rng[1], max(rng[0], v))
                 continue
             sym = self._from_board.get(bsym, bsym)
             if txt is not None:
@@ -397,10 +429,7 @@ class BoardModel(CachedModel, BaseParamModel):
                     else:
                         continue
                 if initial:
-                    self._store(sym, v)
-                elif v != self.get(sym):
-                    self.notify(sym, v)
-        if mons:
-            changed = {k: v for k, v in mons.items() if initial or self.monitors().get(k) != v}
-            if changed:
-                self.notify_monitors(changed)
+                    self.values[sym] = v
+                elif v != self.values.get(sym):
+                    self.changed(sym, v)
+        self.mons.update(mons)

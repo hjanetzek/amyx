@@ -1,4 +1,5 @@
 import time
+import types
 
 import pytest
 
@@ -37,7 +38,7 @@ def test_load_ports_values(backend):
 def test_set_is_coalesced_and_echo_safe(backend):
     m = backend.add("modal_res_0")
     seen = []
-    m.add_listener(lambda k, d: seen.append((k, d)))
+    m.attach(types.SimpleNamespace(notify=lambda sym, v: seen.append(("value", (sym, v)))))   # a page's processor
     for i in range(20):
         m.set("structure", i / 20)
     assert m.get("structure") == pytest.approx(19 / 20)   # at once, no round trip
@@ -52,7 +53,7 @@ def test_set_is_coalesced_and_echo_safe(backend):
 def test_board_side_changes_notify(backend):
     m = backend.add("modal_res_0")
     seen = []
-    m.add_listener(lambda k, d: seen.append((k, d)))
+    m.attach(types.SimpleNamespace(notify=lambda sym, v: seen.append(("value", (sym, v)))))   # a page's processor
     m.set("model", 3)
     assert wait(lambda: m.monitors().get("model_active") == 3)
     assert m.value_text("model_active") == "FM Voice"

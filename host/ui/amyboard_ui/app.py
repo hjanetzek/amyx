@@ -1,10 +1,12 @@
-"""The app shell: instances of AMYboard DSP plugins on the board (and, once zynwidgets.standalone.lv2
-exists, as host LV2 instances), one widget page each.
+"""The app shell: AMYboard DSP plugins on the board (SysEx) and as host LV2 instances (jalv,
+zynwidgets.standalone.lv2), one widget page each.
 
     python3 -m amyboard_ui [--board SEL] [--theme tk|classic|enterprise] [--add PLUGIN[@core=1,measure=1]]...
+                           [--host PLUGIN]... [--jalv PATH]
 
-Each page is the plugin's zynwidgets declaration (zynwidgets.qt's DeclView, or WidgetPage once
-the standalone module is there) when one exists, else a generic list of the ports."""
+Each page is the plugin's zynwidgets declaration in a WidgetPage (zynwidgets.standalone) when one
+exists, else a generic list of the ports. zynwidgets: see model.py (ZYNWIDGETS_PATH). Host
+monitors need zynthian's jalv fork (ZW_JALV / --jalv; the status line warns on stock jalv)."""
 
 import argparse
 import sys
@@ -13,10 +15,15 @@ import traceback
 
 from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 
-from .model import HAVE_STANDALONE, ensure_zynwidgets
-from . import zwadapter
+from typing import TYPE_CHECKING, Optional
 
-ensure_zynwidgets()
+if TYPE_CHECKING:
+    from zynwidgets.standalone import WidgetController
+
+    from .board import BoardBackend
+
+from .model import find_jalv
+from . import zwadapter
 QML_DIR = __import__("pathlib").Path(__file__).resolve().parent / "qml"
 
 
@@ -29,7 +36,7 @@ class Page(QObject):
         super().__init__(parent)
         self.model = model
         self.backend_name = backend_name
-        self.ctl = None
+        self.ctl: Optional["WidgetController"] = None
         try:
             self.ctl = zwadapter.controller_for(model)
         except Exception:
@@ -56,13 +63,13 @@ class Page(QObject):
     @Property(QObject, notify=changed)
     def controller(self):
         """The WidgetController (zynwidgets.standalone: for WidgetPage, which ticks it itself)"""
-        return self.ctl if HAVE_STANDALONE else None
+        return self.ctl
 
-    @Property("QVariantList", notify=changed)
+    @Property(list, notify=changed)
     def ports(self):
         return self._ports
 
-    @Property("QVariantList", notify=changed)
+    @Property(list, notify=changed)
     def presets(self):
         return list(getattr(self.model, "presets", lambda: [])())
 
@@ -111,19 +118,9 @@ class Page(QObject):
     def loadPreset(self, i):
         self.model.load_preset(i)
 
-    @Slot()
-    def shown(self):
-        if self.ctl and hasattr(self.ctl, "show"):
-            self.ctl.show()
-
     def tick(self, visible):
         if hasattr(self.model, "polling"):
             self.model.polling = visible
-        if self.ctl and not HAVE_STANDALONE:   # (WidgetPage ticks its controller itself)
-            if visible:
-                self.ctl.refresh()
-            else:
-                self.ctl.processor.tick()
         snap = (tuple(self.model.monitors().items()), tuple((p["symbol"], self.model.get(p["symbol"]))
                                                              for p in self._ports if not p["output"]))
         if snap != self._last:
@@ -139,14 +136,21 @@ class App(QObject):
     _added = Signal(object, str)
     _failed = Signal(str, str)
 
-    def __init__(self, board_sel="", connect_board=True, parent=None, theme="enterprise"):
+    def __init__(self, board_sel="", connect_board=True, parent=None, theme="enterprise", jalv=None):
         super().__init__(parent)
         self._theme = theme
+        # host instances: zynthian's jalv fork (#CTR>/#MON> output); stock jalv sets values but
+        # its monitor output is wrong (meters, model_active)
+        self.jalv, self.jalv_fork = find_jalv(jalv)
+        self.jalv_note = ("" if self.jalv is None or self.jalv_fork else
+                          f"host monitors unreliable: {self.jalv} is stock jalv (set ZW_JALV/--jalv to zynthian's jalv)")
+        if self.jalv is None:
+            self.jalv_note = "no jalv: host instances unavailable"
         self._pages = []
         self._status = ""
         self._busy = False
         self._queue = []
-        self.board = None
+        self.board: Optional["BoardBackend"] = None
         self.current = 0
         if connect_board:
             try:
@@ -162,7 +166,7 @@ class App(QObject):
         self._timer.start(50)
         self._n = 0
 
-    @Property("QVariantList", notify=pagesChanged)
+    @Property(list, notify=pagesChanged)
     def pages(self):
         return self._pages
 
@@ -170,18 +174,21 @@ class App(QObject):
     def status(self):
         return self._status
 
-    @Property("QVariantList", notify=pluginsChanged)
+    @Property(list, notify=pluginsChanged)
     def boardPlugins(self):
         return [n for n, _ in self.board.plugins()] if self.board else []
 
+    @Property(str, constant=True)
+    def jalvNote(self):
+        """The host-instance warning for the status line ("" with zynthian's jalv)"""
+        return self.jalv_note
+
     @Property(bool, constant=True)
     def hostAvailable(self):
-        return HAVE_STANDALONE
+        return self.jalv is not None
 
     @Property(str, constant=True)
     def widgetPageUrl(self):
-        if not HAVE_STANDALONE:
-            return ""
         from zynwidgets.standalone import qt as zsqt
         return QUrl.fromLocalFile(str(zsqt.WIDGET_PAGE)).toString()
 
@@ -189,10 +196,6 @@ class App(QObject):
     def themeName(self):
         return self._theme
 
-    @Property(str, constant=True)
-    def declViewUrl(self):
-        from zynwidgets import qt as zwqt
-        return QUrl.fromLocalFile(str(zwqt.DECL_QML)).toString()
 
     @Slot(int)
     def setCurrent(self, i):
@@ -216,6 +219,7 @@ class App(QObject):
         def run():
             try:
                 core = opts.pop("core", None)
+                assert self.board is not None
                 m = self.board.add(plugin, core=core, **opts)
                 self._added.emit(m, "board")
             except Exception as e:
@@ -226,18 +230,17 @@ class App(QObject):
     def addHost(self, plugin):
         """The same plugin as a host LV2 instance (zynwidgets.standalone.lv2: jalv on JACK), from our
         generated bundle when found, else by URI on the LV2 path. Off the GUI thread (jalv start)"""
-        try:
-            from zynwidgets.standalone import lv2
-        except ImportError:
-            self._set_status("host LV2 instances need zynwidgets.standalone.lv2")
+        if self.jalv is None:
+            self._set_status(self.jalv_note)
             return
+        from zynwidgets.standalone import lv2
         from .board import URI_BASE, base_name, find_bundle
         target = find_bundle(plugin) or URI_BASE + base_name(plugin)
         self._set_status(f"starting jalv for {target} ...")
 
         def run():
             try:
-                self._added.emit(lv2.Lv2Model.open(target), "host")
+                self._added.emit(lv2.Lv2Model.open(target, jalv=self.jalv), "host")
             except Exception as e:
                 self._failed.emit(f"host {plugin}: {e}", "host")
         threading.Thread(target=run, daemon=True).start()
@@ -258,7 +261,7 @@ class App(QObject):
         if kind == "host":
             self._pages.append(Page(model, kind, self))
             self.pagesChanged.emit()
-            self._set_status(f"started {model.name} (jalv)")
+            self._set_status(f"started {model.name} ({self.jalv})")
             return
         self._pages.append(Page(model, kind, self))
         self.pagesChanged.emit()
@@ -304,6 +307,8 @@ def main(argv=None):
     ap.add_argument("--theme", default="enterprise")
     ap.add_argument("--add", action="append", default=[], help="PLUGIN[@opt=v,...] to load on the board")
     ap.add_argument("--host", action="append", default=[], help="PLUGIN to start as a host LV2 instance (jalv)")
+    ap.add_argument("--jalv", default=None, help="the jalv binary for host instances (default: ZW_JALV, a zynthian "
+                    "jalv build, the jalv on PATH)")
     ap.add_argument("--quit-after", type=float, default=0, help="seconds (smoke tests)")
     ap.add_argument("--shot", default="", help="save a screenshot of each tab before quitting (PATH prefix)")
     ap.add_argument("--no-board", action="store_true", help="don't connect to a board")
@@ -311,13 +316,10 @@ def main(argv=None):
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtQml import QQmlApplicationEngine
     app = QGuiApplication(sys.argv[:1])
-    from zynwidgets import qt as zwqt
-    zwqt.register_qml()
     engine = QQmlApplicationEngine()
-    if HAVE_STANDALONE:
-        from zynwidgets import standalone as zs
-        zs.register_qml(engine)
-    shell = App(a.board, connect_board=not a.no_board, theme=a.theme)
+    from zynwidgets.standalone.qt import register_qml
+    register_qml(engine)
+    shell = App(a.board, connect_board=not a.no_board, theme=a.theme, jalv=a.jalv)
     for spec in a.add:
         plugin, _, opts = spec.partition("@")
         shell.addBoard(plugin, opts)
@@ -331,9 +333,11 @@ def main(argv=None):
     if a.quit_after:
         if a.shot:
             def shots():
-                win = engine.rootObjects()[0]
+                from typing import cast
+                from PySide6.QtQuick import QQuickWindow
+                win = cast(QQuickWindow, engine.rootObjects()[0])
                 tabs = win.findChild(QObject, "tabs")
-                n = len(shell.pages)
+                n = len(shell._pages)
                 for i in range(max(1, n)):
                     if tabs is not None and n:
                         tabs.setProperty("currentIndex", i)
@@ -348,7 +352,7 @@ def main(argv=None):
     # teardown order: the QML scene before the pages and controllers it references (else Qt
     # touches deleted Python-owned QObjects at interpreter exit)
     for w in engine.rootObjects():
-        w.close()
+        w.deleteLater()
     del engine
     import gc
     gc.collect()

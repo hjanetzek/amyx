@@ -2,6 +2,7 @@
 commands and 'I'). Pure functions over the reply text, so they are unit-tested without a board."""
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 # AMYX_DSP_PARAM_* (tulip/amyboard/dsp/amyx_dsp.h)
 PARAM_LOG, PARAM_STEPPED, PARAM_OUTPUT, PARAM_CV = 1, 2, 4, 8
@@ -29,11 +30,18 @@ def _split(text, seps):
     return out
 
 
-def _num(s, default=0.0):
+def _num(s, default: float = 0.0) -> float:
     try:
         return float(s)
     except (TypeError, ValueError):
         return default
+
+
+def _opt(s) -> Optional[float]:
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -71,7 +79,7 @@ class ParamSpec:
     flags: int
     group: str
     output: bool
-    value: float = None
+    value: Optional[float] = None
 
 
 @dataclass
@@ -99,7 +107,7 @@ def parse_plugin(text):
     names = names.split("|") if names else []
     count = int(_num(n, 0))
     spec.presets = [names[i] if i < len(names) else str(i) for i in range(count)]
-    spec.slot = int(_num(kv.get("slot"), -1))
+    spec.slot = int(_num(kv.get("slot"), -1.0))
     params = []
     for k, v in kv.items():
         if k.startswith("p") and k[1:].isdigit():
@@ -108,7 +116,7 @@ def parse_plugin(text):
             flags = int(_num(f[5], 0))
             params.append(ParamSpec(int(k[1:]), f[0], f[1], _num(f[2]), _num(f[3]), _num(f[4]), flags, f[6],
                                     f[7] == "out" or bool(flags & PARAM_OUTPUT),
-                                    _num(f[8], None) if f[8] != "" else None))
+                                    _opt(f[8])))
     spec.params = sorted(params, key=lambda p: p.index)
     return spec
 
@@ -160,6 +168,15 @@ def parse_history(text):
         else:
             glob[k] = v
     return slots, glob
+
+
+def parse_enum(text):
+    """`D E <plugin> <param>` -> ([(value, label)], truncated): labels of a stepped param, from=first"""
+    kv = parse_kv(text)
+    start = _num(kv.get("from"), 0.0)
+    n = int(_num(kv.get("n"), 0))
+    points = [(start + i, kv.get(f"v{i}", "")) for i in range(n)]
+    return points, kv.get("truncated") == "1"
 
 
 def note_bytes(chan, note, vel):

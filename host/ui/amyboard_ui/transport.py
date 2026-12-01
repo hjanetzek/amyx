@@ -11,6 +11,7 @@ import ctypes
 import os
 import threading
 from pathlib import Path
+from typing import Optional
 
 
 class TransportError(RuntimeError):
@@ -63,7 +64,7 @@ class AmyxTransport:
         h = L.amyx_ctl_open(board.encode(), err, len(err))
         if not h:
             raise TransportError(err.value.decode(errors="replace") or "no AMYboard")
-        self._h = h
+        self._h: Optional[int] = h
         self._buf = threading.local()
         self.description = L.amyx_ctl_description(h).decode(errors="replace")
         self.library = path

@@ -38,10 +38,8 @@ def test_shell(qapp, tmp_path, monkeypatch):
     shell = App(connect_board=False)
     shell.board = B.BoardBackend(FakeTransport(), poll_hz=50, status_period=0.1)
     engine = QQmlApplicationEngine()
-    from amyboard_ui.model import HAVE_STANDALONE
-    if HAVE_STANDALONE:
-        from zynwidgets import standalone as zs
-        zs.register_qml(engine)
+    from zynwidgets.standalone.qt import register_qml
+    register_qml(engine)
     errors = []
     engine.warnings.connect(lambda ws: errors.extend(w.toString() for w in ws))
     engine.setInitialProperties({"app": shell})

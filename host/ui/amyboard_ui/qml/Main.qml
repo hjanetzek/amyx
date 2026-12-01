@@ -55,18 +55,13 @@ ApplicationWindow {
                 model: app.pages
                 Item {
                     required property var modelData
-                    Loader {   // zynwidgets.standalone's WidgetPage (ticks itself), else DeclView
+                    Loader {   // zynwidgets.standalone's WidgetPage (it ticks its controller itself)
                         anchors.fill: parent
                         active: modelData.hasDecl
-                        source: !modelData.hasDecl ? "" : app.widgetPageUrl !== "" ? app.widgetPageUrl : app.declViewUrl
+                        source: modelData.hasDecl ? app.widgetPageUrl : ""
                         onLoaded: {
-                            if (app.widgetPageUrl !== "") {
-                                item.theme = app.themeName
-                                item.controller = modelData.controller
-                            } else {
-                                item.model = modelData.declModel
-                            }
-                            modelData.shown()
+                            item.theme = app.themeName
+                            item.controller = modelData.controller
                         }
                     }
                     GenericPage { anchors.fill: parent; visible: !modelData.hasDecl; page: modelData }
@@ -77,7 +72,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             padding: 4
             elide: Text.ElideRight
-            text: app.status + (tabs.currentIndex >= 0 && tabs.currentIndex < app.pages.length
+            text: app.status + (app.jalvNote !== "" ? "  |  " + app.jalvNote : "") + (tabs.currentIndex >= 0 && tabs.currentIndex < app.pages.length
                                 ? "  |  " + app.pages[tabs.currentIndex].statusText : "")
         }
     }
