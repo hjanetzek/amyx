@@ -362,7 +362,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
     // API v5 conventions (4h, LV2/Zynthian): output params after all inputs and only with
     // get_param; groups of <= 4 consecutive params; names <= 16 characters, [a-z0-9_]
     {
-        bool seen_out = false, order_ok = true, names_ok = true, groups_ok = true;
+        bool seen_out = false, late_in = false, order_ok = true, names_ok = true, groups_ok = true;
         std::string why;
         std::map<std::string, int> gcount;
         std::string last_group = "\x01";
@@ -370,8 +370,12 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         for (uint32_t i = 0; i < p->num_params; i++) {
             const amyx_dsp_param_t &q = p->params[i];
             bool out = q.flags & AMYX_DSP_PARAM_OUTPUT;
-            if (!out && seen_out)
+            // inputs, then the outputs; inputs after the outputs are params appended in a later
+            // version (the LV2 layout puts them at the end), but no output after those
+            if (out && late_in)
                 order_ok = false;
+            if (!out && seen_out)
+                late_in = true;
             seen_out |= out;
             std::string n = q.name ? q.name : "";
             bool nm_ok = !n.empty() && n.size() <= 16 && strspn(n.c_str(), "abcdefghijklmnopqrstuvwxyz0123456789_") == n.size();
@@ -401,7 +405,8 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             why += " output params without get_param";
         }
         r.check(order_ok && names_ok && groups_ok, nm,
-                "descriptor: v5 conventions (outputs last, groups <= 4 consecutive, names [a-z0-9_] <= 16)", why);
+                "descriptor: v5 conventions (outputs after the inputs, appended inputs after them, groups <= 4 consecutive, "
+                "names [a-z0-9_] <= 16)", why);
     }
     if (p->max_parts)
         check_parts(p, r, o);
@@ -571,7 +576,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         double steady = 0;
         uint32_t late = 0, sw = 0;
         uint64_t bgc = 0, bgin = 0;
-        uint32_t window = (p->swap_blocks ? p->swap_blocks : 0) + 8;
+        uint32_t window = swap_wait_blocks(p, 32) + 8;   // the driver runs 32-frame blocks
         for (int rep = 0; rep < 5; rep++) {
             Driver d(p);
             d.h.bg_manual = true;

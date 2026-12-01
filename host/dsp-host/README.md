@@ -360,6 +360,28 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.2.**
+- **Chunk-rate constants:** the note filter and the string LFOs run at the 16-frame chunk rate
+  (`AMYX_RINGS_CHUNK` in `mi_prepare.py`). The module derives them from its 24-frame calls, so
+  in 1.1 they ran 1.5x fast. This changes the sympathetic-string models audibly, slightly.
+- **The host's sample rate:** Rings' `kSampleRate` is a runtime value set at init. 44.1 kHz runs
+  with the module's own tuning and time constants instead of a retune; only the reverb's delays
+  stay in samples, so the room is 8.8 % smaller at 44.1 kHz.
+- **Swaps by frames (API v7 `swap_frames` 3072):** the same swap frame at any host block size.
+  n = 32 is unchanged.
+- **`note_mode` (appended; LV2 index 29, after the old ports):** in poly mode, every note-on
+  strums a voice of its own (one per chunk, past the strummer's inhibit). The velocity scales the
+  internal exciter.
+- **Quiescence (API v7 `is_silent`):** after 64 chunks below -100 dBFS with zero input and nothing
+  pending, process() freezes. Frozen blocks render nothing, so a host may skip them exactly
+  (`amyx-dsp-test` checks skip == process at n = 32/128).
+- **State in mem:** voice 0's RNG stream and `model_gains_` const; the only writable global left
+  is the process-wide `rings::kSampleRate`.
+- **Build options** for small hosts: `AMYX_MODAL_RES_SINGLE_PART` (one Part, reconfigured in
+  place while silent) and `AMYX_MODAL_RES_NO_REVERB` (String+Reverb plays as String). mem at
+  44.1 kHz / max_block 128: default 352 KiB, no reverb 224 KiB, single Part 179 KiB, both
+  115 KiB.
+
 **modal_res 1.1 (API v6 parts).** Each voice is a part (polyphony 1/2/4); `rings::Part::Process`
 is split into planning, per-voice renders and the mix. The voice renders are copied verbatim
 from `part.cc`, with the shared buffers moved per call; `mi_prepare.py` makes `Part`'s members

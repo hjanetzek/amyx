@@ -40,6 +40,10 @@ const size_t kSharedRam = 16384;            // the module's shared_buffer; two o
 // ~8.4k/block (5 % of core 0). A model switch 21 ms later is not perceptible as a delay.
 // (Board, 4g v4 run: 8 blocks gave 1 late swap in 4 with modal_res on the worker.)
 const uint32_t kSwapBlocks = 32;
+// the same in frames (API v7 swap_frames): the model changes with the first chunk starting at or
+// after the request frame + kSwapFrames, the same frame for any host block size (n = 32: the
+// first chunk of the 32nd block, as before)
+const uint64_t kSwapFrames = 32u * 32u;
 
 // Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
 // of <= 4: Model (model, harmonics, timbre, morph), Voice (coarse, decay, lpg_color, level),
@@ -83,7 +87,7 @@ struct St {
     // background preparation (API v4): process thread <-> background thread, SPSC
     int active_model;          // the model Render() uses (process thread)
     int target_model;          // last requested (process thread)
-    uint32_t blk, req_blk;     // process() calls; the block of the last request
+    uint64_t frames, req_frame;   // frames processed; the frame of the last request
     bool pending;
     std::atomic<uint32_t> want, ready;   // (gen << 8) | model: requested / prepared
     std::atomic<uint32_t> swaps, late;
@@ -126,7 +130,7 @@ int init(void *mem, void *fast_mem, float sr, uint32_t)
         stmlib::BufferAllocator a0(s->ram[0], kSharedRam);   // the first engine: no reset in process()
         s->voice.PrepareEngine(s->active_model, &a0);
     }
-    s->blk = s->req_blk = 0;
+    s->frames = s->req_frame = 0;
     s->pending = false;
     s->want.store((uint32_t)s->active_model);
     s->ready.store((uint32_t)s->active_model);
@@ -199,16 +203,6 @@ void render_chunk(St *s)
 void process(void *mem, amyx_dsp_io_t *io)
 {
     St *s = st(mem);
-    // a prepared model change: exactly kSwapBlocks blocks after the request (late if not ready)
-    if (s->pending && s->blk >= s->req_blk + kSwapBlocks &&
-        s->ready.load(std::memory_order_acquire) == s->want.load(std::memory_order_relaxed)) {
-        s->active_model = s->target_model;
-        s->pending = false;
-        s->swaps.fetch_add(1, std::memory_order_relaxed);
-        if (s->blk > s->req_blk + kSwapBlocks)
-            s->late.fetch_add(1, std::memory_order_relaxed);
-    }
-    s->blk++;
     s->cv[0] = io->cv_in[0];
     s->cv[1] = io->cv_in[1];
     int route = (int)s->p[P_ROUTE];
@@ -226,7 +220,20 @@ void process(void *mem, amyx_dsp_io_t *io)
             l[i] += a;
             r[i] += b;
         }
+        s->frames++;
         if (++s->pos == kChunk) {
+            // a prepared model change: with the first chunk starting at or after the request
+            // frame + kSwapFrames (late if not ready by then). The chunk rendered now plays from
+            // frame s->frames on
+            const uint64_t due = s->req_frame + kSwapFrames + kChunk;
+            if (s->pending && s->frames >= due &&
+                s->ready.load(std::memory_order_acquire) == s->want.load(std::memory_order_relaxed)) {
+                s->active_model = s->target_model;
+                s->pending = false;
+                s->swaps.fetch_add(1, std::memory_order_relaxed);
+                if (s->frames >= due + kChunk)
+                    s->late.fetch_add(1, std::memory_order_relaxed);
+            }
             render_chunk(s);
             s->pos = 0;
         }
@@ -251,7 +258,7 @@ void set_param(void *mem, uint32_t i, float v)
         if (m == s->target_model)
             return;
         s->target_model = m;
-        s->req_blk = s->blk;
+        s->req_frame = s->frames;
         s->pending = true;
         uint32_t gen = (s->want.load(std::memory_order_relaxed) >> 8) + 1;
         uint32_t w = (gen << 8) | (uint32_t)m;
@@ -364,7 +371,7 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_macro_osc = {
     "macro oscillator, 24 models (code by Emilie Gillet, MIT); 48 kHz native, forced_48k at 44.1 kHz; "
     "latency 16 frames",
     "MIT",
-    0x010000u,
+    0x010001u,   // 1.0.1: model swaps by frames (API v7 swap_frames; n = 32 output unchanged)
     AMYX_DSP_CAT_OSC,
     0,         // flags: per-instance copies (mi.cmake), no singleton
     P_N,
@@ -392,4 +399,7 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_macro_osc = {
     AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R) | AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_1) |
         AMYX_DSP_BUS(AMYX_DSP_OUT_USB_IN_2),
     (uint32_t)kChunk,    // latency: the chunk FIFO
+    0, 0, 0, nullptr, nullptr, nullptr,   // API v6: not split
+    (uint32_t)kSwapFrames,   // API v7: swaps by frames (any host block size)
+    nullptr,             // is_silent: the engines' oscillators run free (never canonical)
 };

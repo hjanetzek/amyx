@@ -19,10 +19,11 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 6u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+#define AMYX_DSP_API_VERSION 7u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
                                   // 4: background; 5: get_param, bus masks, param groups, latency;
                                   // 6: voice-parallel parts (num_parts, process_part, process_mix)
-// Hosts must accept api_version 2..6 for plugins they did not build themselves (the dlopen
+                                  // 7: swap_frames, is_silent
+// Hosts must accept api_version 2..7 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
 //   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
@@ -30,6 +31,7 @@ extern "C" {
 //           `get_param`, `bus_in`, `bus_out`, `latency` appended to the descriptor
 //   5 -> 6: `max_parts`, `part_channels`, `part_extra_frames`, `num_parts`, `process_part`,
 //           `process_mix` appended to the descriptor
+//   6 -> 7: `swap_frames`, `is_silent` appended to the descriptor
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -194,6 +196,8 @@ typedef struct amyx_dsp_plugin {
     //    swaps at the first block after it is (hosts count this as a late swap). The
     //    host harness runs background() synchronously in offline/compare modes, so
     //    a board that finishes within swap_blocks renders identically.
+    //    API v7 plugins with swap_frames != 0 count frames instead (see swap_frames),
+    //    so the swap lands on the same frame for any host block size.
     int (*background)(void *mem);
     uint32_t swap_blocks;   // blocks between a request and its swap (0 = plugin has no background work)
     // Optional swap statistics: returns the number of swaps done so far and stores the
@@ -260,6 +264,31 @@ typedef struct amyx_dsp_plugin {
     void (*process_part)(void *mem, const amyx_dsp_io_t *io, uint32_t part, float *const *scratch);
     void (*process_mix)(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, const uint8_t *done,
                         uint32_t nparts);
+
+    // ---- API v7 (optional; 0/NULL = not provided) ----
+    // swap_frames: the v4 swap delay in frames. The plugin counts the frames it processed and
+    //   applies a prepared change at its first internal boundary (chunk) at or after the request's
+    //   frame + swap_frames (a request between process() calls has the frame count at that
+    //   moment), so the output doesn't depend on the host block size (n = 32 and n = 128 render
+    //   identically for the same event times). swap_blocks stays set (swap_frames / 32, rounded
+    //   up) for v4..v6 hosts; hosts that know swap_frames use it for their warm-up loops
+    //   (ceil(swap_frames / n) + a few blocks). 0 = block-counting plugin (swap_blocks).
+    uint32_t swap_frames;
+    // is_silent(mem, n): nonzero only if process() on a block of n frames with all-zero inputs
+    //   (io->in[] and cv_in) and no events would leave io->out[] unchanged (add exact zeros; a
+    //   plugin in a mode that overwrites a bus, e.g. an insert route, is never silent) and leave its
+    //   own state exactly as it is (its frame counter aside): it reached a canonical quiescent state on its own, inside
+    //   process(). n matters for plugins with internal chunks: skipping must not shift their chunk
+    //   phase (modal_res: n a multiple of 16 at a chunk boundary). A pure query (no state change).
+    //   A host that skips calls it on the thread that runs process(), right before the block (the
+    //   answer depends on the plugin's chunk phase, which only that thread sees consistently);
+    //   calls from other threads are informational only. The host
+    //   checks its own side: the busses the plugin reads (bus_in) and cv_in are all zero for the
+    //   block and no event or control call is pending; then it may skip process() for that block.
+    //   Any event, control call or nonzero input requires process(). A plugin with a pending
+    //   background swap is never silent, so skipped frames don't affect swap timing.
+    //   NULL = never skipped.
+    int (*is_silent)(void *mem, uint32_t n);
 } amyx_dsp_plugin_t;
 
 #define AMYX_DSP_MAX_PARTS 8

@@ -37,7 +37,8 @@ function(amyx_mi_build)
   # user data); no exceptions/RTTI/static destructors. The FP flags come last, per unit, from
   # ../fp_modes.txt (fp_modes.cmake; the const tables: its "shared" mode)
   set(mi_flags -O2 -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
-               -fno-use-cxa-atexit -fno-threadsafe-statics -DTEST -include cstdio -w ${M_EXTRA_FLAGS})
+               -fno-use-cxa-atexit -fno-threadsafe-statics -DTEST -DAMYX_MI_PREFIXED=1 -include cstdio -w
+               ${M_EXTRA_FLAGS})
   amyx_fp_unit_flags(shared fp_shared)
   set(extra "")
   if(M_SNAP_PSRAM)

@@ -155,6 +155,8 @@ static const char *param_comment(const std::string &n, const std::string &param)
                              "Odd/Even: odd -> L, even -> R; Mono: their sum on both; Auto: mono for one voice of "
                              "Modal and FM Voice (whose even partials vanish at position 0.5), else odd/even."},
         {"modal_res.coarse", "Transposition in semitones; without notes, the pitch."},
+        {"modal_res.note_mode", "Mono: the newest held note sets the pitch (the module). Poly: every note-on strums a "
+                                "voice of its own (with polyphony 2/4), its velocity setting the internal exciter's level."},
         {"modal_res.exciter", "What excites the resonator: In L, the mean of In L and R, or the internal exciter "
                               "(plays from notes alone)."},
         {"modal_res.strum", "What strikes the resonator: note-ons, or onsets detected in the input (no MIDI needed)."},

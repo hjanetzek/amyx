@@ -19,9 +19,16 @@ Patches (copies under DIR/inc; the fetched checkout stays untouched):
   plaits/dsp/voice.{h,cc}  the six-op banks (models 2..4) as three engine objects; API v4 background preparation: Voice::PrepareEngine() (an engine's
                     Init + LoadUserData + Reset off the audio thread, into a given allocator) and
                     Render() skipping its own reset for the prepared engine
-  rings/dsp/part.cc  the chord tables const (flash/rodata instead of internal RAM .data)
+  rings/dsp/part.cc  the chord tables const (flash/rodata instead of internal RAM .data); the note
+                    filter's rate and the string LFOs' increment per call from AMYX_RINGS_CHUNK
+                    (16, modal_res's call size) instead of kMaxBlockSize (24, the module's); a3 from
+                    the runtime rate
+  rings/dsp/dsp.h   kSampleRate a runtime value (extern float, set by modal_res's init to the host's
+                    rate), so the module runs at 44.1 kHz with its own time constants and tuning
   rings/dsp/part.h  Part's members public: modal_res renders the voices itself (API v6 parts,
-                    Part::Process split into planning / per-voice parts / mix)
+                    Part::Process split into planning / per-voice parts / mix); model_gains_ const
+                    (with the RNG streams in modal_res's mem, Rings has no writable globals left but
+                    the process-wide kSampleRate)
   rings/dsp/plucker.h, rings/dsp/string.{h,cc}, stmlib/utils/random.h  a per-object RNG state
                     pointer (default: the global stream) instead of the global Random, so voices
                     can render concurrently with their own streams (voice 0 keeps the global one)
@@ -94,7 +101,9 @@ def main():
             return dst
         patch("rings/dsp/part.h", [("\n private:\n  void ConfigureResonators();",
                                     "\n public:  // amyx: modal_res renders the voices itself (API v6 parts)\n"
-                                    "  void ConfigureResonators();")])
+                                    "  void ConfigureResonators();"),
+                                   ("  static float model_gains_[RESONATOR_MODEL_LAST];",
+                                    "  static const float model_gains_[RESONATOR_MODEL_LAST];  // amyx: const (never written)")])
         rng_member = ("  // amyx: the RNG stream this object draws from (default: the global one)\n"
                       "  uint32_t* rng_ = stmlib::Random::state_ptr();\n")
         rng_setter = "  void set_rng(uint32_t* state) { rng_ = state; }  // amyx\n"
@@ -114,7 +123,36 @@ def main():
         if t.count(old) != 2:
             sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (chords); update the patch")
         pcc = os.path.join(a.out, "inc", "rings", "dsp", "part.cc")
-        write_if_changed(pcc, t.replace(old, "\nconst float chords[kMaxPolyphony][11][8] = {  // amyx: const"))
+        t = t.replace(old, "\nconst float chords[kMaxPolyphony][11][8] = {  // amyx: const")
+        # the per-call rates: the module calls Part::Process every kMaxBlockSize (24) frames and
+        # derives the note filter's rate and the string LFOs' increment from that; modal_res calls
+        # it every AMYX_RINGS_CHUNK (16) frames (otherwise both ran 1.5x fast)
+        for old2, new2 in (("      kSampleRate / kMaxBlockSize,\n      0.001f,",
+                            "      kSampleRate / AMYX_RINGS_CHUNK,  // amyx: our call size\n      0.001f,"),
+                           ("          float f_lfo = float(kMaxBlockSize) / float(kSampleRate);",
+                            "          float f_lfo = float(AMYX_RINGS_CHUNK) / float(kSampleRate);  // amyx")):
+            if t.count(old2) != 1:
+                sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (%r); update the patch" % old2[:40])
+            t = t.replace(old2, new2)
+        t = t.replace('#include "rings/dsp/part.h"', '#include "rings/dsp/part.h"\n\n'
+                      '#ifndef AMYX_RINGS_CHUNK\n#define AMYX_RINGS_CHUNK 16  // amyx: frames per Part::Process call (modal_res kChunk)\n#endif', 1)
+        if t.count("  reverb_.Init(reverb_buffer);") != 1:
+            sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (reverb_.Init); update the patch")
+        t = t.replace("  reverb_.Init(reverb_buffer);",
+                      "  if (reverb_buffer)  // amyx: no reverb RAM (modal_res AMYX_MODAL_RES_NO_REVERB)\n"
+                      "    reverb_.Init(reverb_buffer);")
+        if t.count("\nfloat Part::model_gains_[] = {") != 1:
+            sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (model_gains_); update the patch")
+        t = t.replace("\nfloat Part::model_gains_[] = {", "\nconst float Part::model_gains_[] = {  // amyx: const")
+        if t.count(") * a3;") != 2:
+            sys.exit("mi_prepare: rings/dsp/part.cc changed upstream (a3); update the patch")
+        t = t.replace(") * a3;", ") * (440.0f / kSampleRate);  // amyx: runtime rate")
+        write_if_changed(pcc, t)
+        # the sample rate at run time (modal_res init: the host's rate, 48000 or 44100): every time
+        # constant and filter of the module follows it; a3 (440 Hz in cycles/sample) with it
+        patch("rings/dsp/dsp.h", [("static const float kSampleRate = 48000.0f;\nconst float a3 = 440.0f / kSampleRate;",
+                                   "// amyx: set at init (modal_res.cc defines it; one rate per process, the host's)\n"
+                                   "extern float kSampleRate;\n// a3 = 440.0f / kSampleRate: computed where used (amyx)")])
         out = [("instance " + pcc) if l.endswith("rings/dsp/part.cc") else l for l in out]
         out = [("instance " + scc) if l.endswith("rings/dsp/string.cc") else l for l in out]
         patch("stmlib/utils/random.h", [("  static inline float GetFloat() {",

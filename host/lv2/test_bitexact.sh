@@ -126,4 +126,15 @@ for sr in 48000 44100; do
         fi
     done
 done
+# every note sounds (36..96, one per 0.5 s, held 0.3 s, velocity 100) at its pitch, at a large and
+# an odd host period: no dropped, quantized or mistuned notes (instrument plugins)
+if command -v python3 >/dev/null; then
+    awk 'BEGIN { for (n = 36; n <= 96; n++) printf "%.3f note %d 100 0.3\n", (n - 36) * 0.5, n }' > allnotes.txt
+    for m in "-n 1024" "-n 300 --var"; do
+        "$H" "$U/macro_osc" --rate 48000 --seconds 31 -o notes_mo.wav $m --script allnotes.txt >/dev/null 2>&1 &&
+            python3 "$(dirname "$0")/check_notes.py" notes_mo.wav "macro_osc $m" || fail=1
+        "$H" "$U/modal_res" --rate 48000 --seconds 31 -o notes_mr.wav $m --set exciter=2 --script allnotes.txt >/dev/null 2>&1 &&
+            python3 "$(dirname "$0")/check_notes.py" notes_mr.wav "modal_res $m (internal exciter)" || fail=1
+    done
+fi
 exit $fail

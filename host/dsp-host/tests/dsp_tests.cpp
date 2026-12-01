@@ -424,7 +424,7 @@ static void test_mi(const std::vector<const amyx_dsp_plugin_t *> &list)
                 const int nn[4] = {48, 55, 62, 69};
                 int step = (int)(g_sr / 4 / 32);
                 // the polyphony change takes effect swap_blocks (+ the fade) after the request (API v4)
-                for (uint32_t k = 0; k < p->swap_blocks + 4; k++)
+                for (uint32_t k = 0; k < amyx_dsp::swap_wait_blocks(p, 32) + 4; k++)
                     inst_block(x, 0, 0.0f, l, r);
                 l.clear();
                 r.clear();
@@ -444,6 +444,81 @@ static void test_mi(const std::vector<const amyx_dsp_plugin_t *> &list)
                   "polyphony: an earlier note keeps ringing with 4 voices, not with 1",
                   "note 48 vs note 69 after the 4th strum: poly 1 " + std::to_string(e48[0] - e69[0]) + " dB, poly 4 " +
                       std::to_string(e48[1] - e69[1]) + " dB");
+        }
+    }
+}
+
+// API v7 is_silent: skipping the blocks a plugin reports silent (zero inputs, no events) renders
+// exactly what processing them renders, at n = 32 and n = 128; and some blocks are skipped (the
+// plugin does reach quiescence after a note's decay)
+static void test_is_silent(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *p : list) {
+        if (p->api_version < 7 || !p->is_silent)
+            continue;
+        int iex = -1, idamp = -1;
+        for (uint32_t i = 0; i < p->num_params; i++) {
+            if (!strcmp(p->params[i].name, "exciter"))
+                iex = (int)i;
+            if (!strcmp(p->params[i].name, "damping"))
+                idamp = (int)i;
+        }
+        for (uint32_t n : {32u, 128u}) {
+            std::vector<float> out[2];
+            uint32_t skipped = 0, blocks = 0;
+            for (int skip = 0; skip < 2; skip++) {
+                Inst x;
+                x.p = p;
+                amyx_dsp_mem_req_t r = p->mem_req((float)g_sr, n);
+                x.mem.assign(r.mem / sizeof(float) + 16, 0.0f);
+                x.fmem.assign(r.fast_mem / sizeof(float) + 16, 0.0f);
+                p->init(x.mem.data(), x.fmem.data(), (float)g_sr, n);
+                if (iex >= 0)
+                    p->set_param(x.mem.data(), (uint32_t)iex, 2.0f);   // modal_res: the internal exciter
+                if (idamp >= 0)
+                    p->set_param(x.mem.data(), (uint32_t)idamp, 0.2f);   // a short decay: silence within the run
+                static float in[AMYX_DSP_NUM_IN][128], o[AMYX_DSP_NUM_OUT][128];
+                memset(in, 0, sizeof in);
+                const uint32_t total = 6u * g_sr / n;   // 6 s: a note, decay, silence, a note, silence
+                blocks = total;
+                for (uint32_t b = 0; b < total; b++) {
+                    uint64_t f = (uint64_t)b * n;
+                    bool ev = false;
+                    if (p->note_on && (f == 0 || f == 3u * 128u * (g_sr / 128u))) {
+                        p->note_on(x.mem.data(), f ? 67 : 60, 0.9f);
+                        ev = true;
+                    }
+                    if (p->note_off && (f == 64u * 128u || f == 3u * 128u * (g_sr / 128u) + 64u * 128u)) {
+                        p->note_off(x.mem.data(), f > 64u * 128u ? 67 : 60);
+                        ev = true;
+                    }
+                    if (ev)
+                        inst_bg(x);
+                    memset(o, 0, sizeof o);
+                    if (skip && !ev && p->is_silent(x.mem.data(), n)) {
+                        skipped++;
+                    } else {
+                        amyx_dsp_io_t io;
+                        memset(&io, 0, sizeof io);
+                        for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+                            io.in[k] = in[k];
+                        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                            io.out[k] = o[k];
+                        io.cv_out[0] = io.cv_out[1] = NAN;
+                        io.n = n;
+                        io.frame = f;
+                        p->process(x.mem.data(), &io);
+                    }
+                    out[skip].insert(out[skip].end(), o[0], o[0] + n);
+                    out[skip].insert(out[skip].end(), o[1], o[1] + n);
+                }
+            }
+            size_t diff = 0;
+            for (size_t i = 0; i < out[0].size(); i++)
+                diff += memcmp(&out[0][i], &out[1][i], 4) != 0;
+            char d[160];
+            snprintf(d, sizeof d, "n=%u: %u of %u blocks skipped, %zu differing samples", n, skipped, blocks, diff);
+            check(diff == 0 && skipped > 0, p->name, "is_silent: skipping == processing (API v7)", d);
         }
     }
 }
@@ -482,6 +557,7 @@ int main(int argc, char **argv)
     test_reinit(list);
     test_logue_pitch(list);
     test_mi(list);
+    test_is_silent(list);
     for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
         test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);

@@ -132,6 +132,11 @@ static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
         p->api_version = AMYX_DSP_API_VERSION;
         return p;
     }
+    if (api == 6) {   // v6 = the current layout without the v7 tail (swap_frames, is_silent)
+        memcpy(p, raw, offsetof(amyx_dsp_plugin_t, swap_frames));
+        p->api_version = AMYX_DSP_API_VERSION;
+        return p;
+    }
     const ParamV4 *op = nullptr;
     const FnsV2 *f = nullptr;
     if (api == 2) {

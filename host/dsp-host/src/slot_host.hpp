@@ -33,6 +33,14 @@ namespace amyx_dsp {
 // static registry (generated from tulip/amyboard/dsp/plugins.list)
 const std::vector<const amyx_dsp_plugin_t *> &registry();
 const amyx_dsp_plugin_t *find_plugin(const std::string &name);
+// blocks of n frames until a requested background swap has happened: API v7 swap_frames when set,
+// else swap_blocks (counted in blocks of the board's 32 frames, the host's n here)
+inline uint32_t swap_wait_blocks(const amyx_dsp_plugin_t *p, uint32_t n)
+{
+    if (p->swap_frames && n)
+        return (p->swap_frames + n - 1) / n;
+    return p->swap_blocks;
+}
 // dlopen() a .so exporting `amyx_dsp_plugin`; the handle stays open for the process lifetime
 const amyx_dsp_plugin_t *load_so(const std::string &path, std::string *err);
 

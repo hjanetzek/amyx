@@ -120,7 +120,11 @@ The wrapper behaves like the board's slot host:
 - **Output.** `route` is fixed to the board's "DAC Insert", so the output is the resonator
   only, with no dry signal.
 - **Model and polyphony changes** are prepared in the background and crossfade in after
-  96 blocks (64 ms).
+  3072 frames (64 ms at 48 kHz).
+- **1.2:** a `note_mode` port (poly strums every note on its own voice) at index 29, after
+  every older port. Output changes: the sympathetic-string models (LFOs at the right rate),
+  the host's sample rate (44.1 kHz no longer retuned), and long silences now freeze to exact
+  zeros. Model and polyphony swaps land on the same frame at any host period.
 - **Output change in 1.1.** modal_res 1.1 (API v6 parts) renders its voices with their own
   random streams. The released 1.0 package and the next one therefore render the string
   models at polyphony 2/4 (internal exciter or dispersion) with a different noise

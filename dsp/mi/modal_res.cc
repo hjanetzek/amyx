@@ -9,10 +9,13 @@
 // Category modfx: its defining use is resonating an audio input (default exciter: USB OUT 3/4,
 // the FX send, like the other fx); with exciter=internal it plays as a note-driven voice.
 //
-// Rendering: fixed 16-frame chunks (the module uses 24; the strummer is initialized for the
-// chunk rate) through a FIFO: +16 frames (0.33 ms) latency, output independent of the host
-// block size. Memory: the Part object and the 64 KiB reverb RAM in mem. 48 kHz native; retuned at
-// 44.1 kHz (forced_48k: 8.8 % slow otherwise).
+// Rendering: fixed 16-frame chunks (the module uses 24; the strummer, the note filter and the
+// string LFOs are set up for the chunk rate, mi_prepare.py AMYX_RINGS_CHUNK) through a FIFO: +16
+// frames (0.33 ms) latency, output independent of the host block size. Memory: the Part object and
+// the 64 KiB reverb RAM in mem. Sample rate: the module's kSampleRate is a runtime value
+// (mi_prepare.py), set to the host's rate at init, so 44.1 kHz runs with the module's own tuning
+// and time constants; only the reverb's delay lengths are in samples (8.8 % shorter at 44.1 kHz:
+// a slightly smaller room).
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -25,6 +28,10 @@
 #include "rings/dsp/strummer.h"
 #include "stmlib/dsp/units.h"
 
+namespace rings {
+float kSampleRate = 48000.0f;   // the module's rate, at run time (rings/dsp/dsp.h, mi_prepare.py)
+}
+
 namespace {
 
 using namespace amyx_mi;
@@ -34,6 +41,23 @@ using namespace amyx_mi;
 const size_t kChunk = 16;
 static_assert(kChunk <= rings::kMaxBlockSize, "chunk");
 const size_t kReverbWords = 32768;            // the module's reverb_buffer (one per Part)
+// Build options for small hosts (MicroDexed-touch: Teensy 4, ~166 KB heap, no PSRAM):
+//   AMYX_MODAL_RES_SINGLE_PART: one Part (110 KB) instead of two: no shadow; a model/polyphony
+//     change fades the Part out at once, background() reconfigures it in place while the plugin
+//     is silent (the module itself re-initializes in place), and it plays again at the first
+//     chunk at or after the request + kSwapFrames (late if the preparation isn't done by then)
+//   AMYX_MODAL_RES_NO_REVERB: no reverb RAM (64 KiB per Part); String+Reverb plays as String
+// The default build (both off) is the board's and the LV2 bundles'.
+#ifdef AMYX_MODAL_RES_SINGLE_PART
+const int kNumParts = 1;
+#else
+const int kNumParts = 2;
+#endif
+#ifdef AMYX_MODAL_RES_NO_REVERB
+const int kReverbParts = 0;
+#else
+const int kReverbParts = kNumParts;
+#endif
 // API v4 background preparation: a model/polyphony change re-initializes the whole resonator
 // bank (Part::ConfigureResonators, ~700k cycles = 4.4 blocks on the ESP). A second (shadow)
 // Part is configured off the audio thread instead; at the swap block the playing Part fades out
@@ -46,14 +70,20 @@ const size_t kReverbWords = 32768;            // the module's reverb_buffer (one
 // price of a glitch-free model/polyphony switch (the module itself re-initializes in place,
 // silencing the strings). (Board, 4g v4 run: 32 blocks gave 2 late swaps in 5.)
 const uint32_t kSwapBlocks = 96;
+// the same in frames (API v7 swap_frames): the fade starts at the first chunk starting at or after
+// request frame + kSwapFrames, the same frame for any host block size (n = 32: the chunk of the
+// 96th block, as before)
+const uint64_t kSwapFrames = 96u * 32u;
 const int kFadeChunks = 2;
+const uint32_t kQuietChunks = 64;     // 21 ms at 48 kHz below kQuietPeak before freezing
+const float kQuietPeak = 1e-5f;       // -100 dBFS
 const uint32_t kRvClearWords = 512;   // per 16-frame chunk: 2 KiB per 32-frame block, all of it in 21 ms
 
 // Parameters in display order (= the LV2 port order, 4h; stable forever: append only), in blocks
 // of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
 // coarse), Input (exciter, strum, input_gain, level), Setup (route, stereo).
 enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHORD, P_COARSE, P_EXCITER, P_STRUM,
-       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_N };   // P_MODEL_ACTIVE: output (v5)
+       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_NOTE_MODE, P_N };   // P_MODEL_ACTIVE: output (v5)
 
 const amyx_dsp_param_t kParams[P_N] = {
     {"structure", "", 0.0f, 1.0f, 0.4f, 0, "Resonator"},
@@ -78,6 +108,11 @@ const amyx_dsp_param_t kParams[P_N] = {
     // output (read-only, API v5): the resonator model actually playing (follows `model` and
     // `polyphony` kSwapBlocks blocks later: the shadow Part)
     {"model_active", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_OUTPUT, "Monitor"},
+    // 1.2: how notes strum. 0 mono (the module: the newest held note sets the pitch, one strum per
+    // chunk, the strummer's 10 ms inhibit); 1 poly: every note-on strums a voice of its own (Rings'
+    // voice rotation), queued one per chunk past the inhibit, its velocity scaling the internal
+    // exciter (Modal: the pulse, the string models: the noise burst; FM Voice: not)
+    {"note_mode", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Notes"},
 };
 
 // enumeration labels (<= 10 characters; the values are stable forever)
@@ -86,6 +121,7 @@ const char *const kExc[3] = {"ADC L", "USB 3+4", "Internal"};
 const char *const kStrum[2] = {"Notes", "Onsets"};
 const char *const kRoute[3] = {"DAC Add", "DAC Insert", "USB IN"};
 const char *const kStereo[3] = {"Odd/Even", "Mono", "Auto"};
+const char *const kNoteMode[2] = {"Mono", "Poly"};
 // chord names (performance_state.chord -> the BRYAN_CHORDS table of rings/dsp/part.cc, which
 // rings/dsp/dsp.h enables): polyphony 1 and 2 play these chords; with 4 voices the table holds
 // two-note intervals instead
@@ -98,7 +134,7 @@ const char *const kIntervals[11] = {"-Oct", "M2", "m3", "M3", "4th", "5th", "M6"
 // chunks (rings::Part's voice loop body, verbatim, with per-call buffers); process_mix() sums the
 // voices in voice order (the same float operations as Part::Process) and runs the shared stages
 // (String+Reverb's reverb, the limiter, stereo/level/fade) and the output FIFO.
-const uint32_t kMaxChunks = 64;   // chunks completing in one call: (15 + n) / 16, n <= 1009
+const uint32_t kMaxChunks = 64;   // chunks completing in one call: (15 + n) / 16, n <= 1009 (plan[]: after St, sized for max_block)
 const uint32_t kParts = rings::kMaxPolyphony;
 
 struct ChunkPlan {
@@ -109,21 +145,25 @@ struct ChunkPlan {
     int poly;                            // its polyphony
     int32_t active_voice;
     float note[rings::kMaxPolyphony];
+    float vel[rings::kMaxPolyphony];     // the internal exciter's level per voice (note_mode poly; 1 mono)
     bool mono, fade;
     bool rv_skip;                        // String+Reverb: the reverb buffer is still being cleared (reset)
+    bool in_zero;                        // the chunk's raw exciter input was all zero (or unused)
     float g0, g1;                        // the gain ramp (g0 == g1 when not fading)
 };
 
 struct St {
-    rings::Part part[2];
-    uint16_t reverb[2][kReverbWords];
+    rings::Part part[kNumParts];
+#ifndef AMYX_MODAL_RES_NO_REVERB
+    uint16_t reverb[kReverbParts][kReverbWords];
+#endif
     rings::Strummer strummer;
     // background preparation (API v4): process thread <-> background thread, SPSC
     int active;                          // the playing Part (process thread)
     std::atomic<int> active_a;           // the same, for the background thread
     int active_model, active_poly;       // the playing Part's configuration
     int target_model, target_poly;       // the last request
-    uint32_t blk, req_blk;
+    uint64_t frames, req_frame;          // input frames consumed; the frame of the last request
     bool pending, deferred;
     int fading;                          // chunks left of the fade-out before the swap
     bool fade_late;
@@ -131,11 +171,18 @@ struct St {
     std::atomic<uint32_t> swaps, late;
     float bg_in[kChunk], bg_out[kChunk], bg_aux[kChunk];   // background thread's scratch
     float p[P_N];
-    float retune, in_level;
+    float in_level;
     uint8_t notes[16];
     int nnotes;
     float bend;
     bool strum_pending;
+    // note_mode poly: note-ons waiting for their strum (one per chunk), the newest strummed note,
+    // the velocity each voice was strummed with (per Part)
+    uint8_t qnote[16];
+    float qvel[16];
+    uint32_t qh, qt;
+    float poly_note;
+    float vvel[kNumParts][rings::kMaxPolyphony];
     float in[kChunk], out[kChunk], aux[kChunk];
     float out_l[kChunk], out_r[kChunk];
     uint32_t pos;
@@ -147,9 +194,19 @@ struct St {
     // is clear, String+Reverb renders without its reverb (no stale tail is heard or recirculated)
     int rv_clear_part;                   // -1: nothing to clear
     uint32_t rv_clear_pos;
-    ChunkPlan plan[kMaxChunks];
+    ChunkPlan *plan;                     // (15 + max_block) / 16 entries, after St and the scratch
+    bool parked;                         // AMYX_MODAL_RES_SINGLE_PART: faded out, being reconfigured
+    // quiescence (API v7 is_silent): after kQuietChunks chunks below -100 dBFS with zero input, no
+    // strum, no fade/swap/reverb clear pending, process() freezes: blocks with zero input and no
+    // events then render nothing (state untouched, output zero), so skipping them is exact. Any
+    // event, control call or nonzero input thaws it (resuming from the frozen state)
+    uint32_t quiet_chunks;
+    std::atomic<bool> quiescent;
+    bool idle;                           // this block: frozen (num_parts -> process_mix)
     // per-voice RNG streams (voice 0: the global one) per Part, and the background's scratch stream
-    uint32_t rng[2][kParts], rng_cfg[2];
+    uint32_t rng[kNumParts][kParts], rng_cfg[kNumParts];
+    uint32_t rng_g;                      // the "global" stream (voice 0, init): in mem, not stmlib's
+                                         // Random::rng_state_ (modal_res has no writable globals)
     // process(): its own part scratch, after St in mem (kParts x 2 channels x pframes)
     uint32_t pframes;
     float *scratch;
@@ -168,7 +225,7 @@ uint32_t pack(uint32_t gen, int model, int poly) { return (gen << 8) | ((uint32_
 void set_rngs(St *s, int k, int poly, bool scratch)
 {
     rings::Part &P = s->part[k];
-    uint32_t *g = stmlib::Random::state_ptr();
+    uint32_t *g = &s->rng_g;
     for (int v = 0; v < rings::kMaxPolyphony; v++)
         P.plucker_[v].set_rng(scratch ? &s->rng_cfg[k] : v == 0 ? g : &s->rng[k][v]);
     for (int i = 0; i < rings::kNumStrings; i++) {
@@ -188,7 +245,7 @@ void configure(St *s, int k, int model, int poly, bool global_rng)
     s->rng_cfg[k] = 0x2545F491u + (uint32_t)k;
     set_rngs(s, k, poly, !global_rng);
     if (global_rng) {   // the configure chunk below: voice 0's objects on the global stream only
-        uint32_t *g = stmlib::Random::state_ptr();
+        uint32_t *g = &s->rng_g;
         for (int v = 0; v < rings::kMaxPolyphony; v++)
             P.plucker_[v].set_rng(g);
         for (int i = 0; i < rings::kNumStrings; i++)
@@ -209,23 +266,51 @@ void configure(St *s, int k, int model, int poly, bool global_rng)
 }
 
 // process thread: publish the current target to the background thread
-void request(St *s)
+void publish(St *s)
 {
-    s->req_blk = s->blk;
-    s->pending = true;
     uint32_t w = pack((s->want.load(std::memory_order_relaxed) >> 8) + 1, s->target_model, s->target_poly);
     s->want.store(w, std::memory_order_release);
+}
+
+void request(St *s)
+{
+    s->req_frame = s->frames;
+    s->pending = true;
+    if (kNumParts == 1) {   // single Part: fade out first; the background may touch it only when parked
+        if (s->parked)
+            publish(s);
+        else if (!s->fading)
+            s->fading = kFadeChunks;
+        return;
+    }
+    publish(s);
 }
 
 uint32_t part_frames(uint32_t max_block) { return (max_block + (uint32_t)kChunk - 1u + 3u) & ~3u; }
 
 size_t st_size() { return (sizeof(St) + 15u) & ~(size_t)15u; }
 
+uint32_t plan_entries(uint32_t max_block) { return (15u + max_block) / (uint32_t)kChunk; }
+
+size_t scratch_bytes(uint32_t max_block) { return (size_t)kParts * 2u * part_frames(max_block) * sizeof(float); }
+
 amyx_dsp_mem_req_t mem_req(float, uint32_t max_block)
 {
-    // two Parts + two reverb RAMs: ~354 KiB (PSRAM), + process()'s own part scratch
-    amyx_dsp_mem_req_t r = {st_size() + (size_t)kParts * 2u * part_frames(max_block) * sizeof(float), 0};
+    // two Parts + two reverb RAMs: ~354 KiB (PSRAM) -- one Part (+ none) with the build options --,
+    // process()'s own part scratch, and the chunk plans of one call
+    amyx_dsp_mem_req_t r = {st_size() + scratch_bytes(max_block) + (size_t)plan_entries(max_block) * sizeof(ChunkPlan), 0};
     return r;
+}
+
+uint16_t *reverb_ram(St *s, int k)
+{
+#ifdef AMYX_MODAL_RES_NO_REVERB
+    (void)s;
+    (void)k;
+    return nullptr;
+#else
+    return s->reverb[k];
+#endif
 }
 
 int init(void *mem, void *, float sr, uint32_t max_block)
@@ -236,10 +321,14 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     St *s = new (mem) St;
     s->pframes = part_frames(max_block);
     s->scratch = reinterpret_cast<float *>(static_cast<char *>(mem) + st_size());
+    s->plan = reinterpret_cast<ChunkPlan *>(static_cast<char *>(mem) + st_size() + scratch_bytes(max_block));
+    s->parked = false;
     s->pos0 = s->nchunks = s->nparts = 0;
     s->publish_deferred = false;
     s->rv_clear_part = -1;
     s->rv_clear_pos = 0;
+    rings::kSampleRate = sr;   // before anything derives from it (strummer, Part, filters)
+    s->rng_g = 0x21;           // stmlib's Random::rng_state_ at boot (random.cc): as before
     s->strummer.Init(0.01f, rings::kSampleRate / kChunk);
     for (int i = 0; i < P_N; i++)
         s->p[i] = kParams[i].def;
@@ -247,9 +336,9 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     s->active_a.store(0);
     s->active_model = s->target_model = (int)kParams[P_MODEL].def;
     s->active_poly = s->target_poly = (int)kParams[P_POLY].def;
-    s->part[0].Init(s->reverb[0]);
+    s->part[0].Init(reverb_ram(s, 0));
     configure(s, 0, s->active_model, s->active_poly, true);   // here, not in the first process()
-    s->blk = s->req_blk = 0;
+    s->frames = s->req_frame = 0;
     s->pending = s->deferred = false;
     s->fading = 0;
     s->fade_late = false;
@@ -257,11 +346,18 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     s->ready.store(s->want.load());
     s->swaps.store(0);
     s->late.store(0);
-    s->retune = retune_semitones(sr);
     s->in_level = 0.0f;
     s->nnotes = 0;
     s->bend = 0.0f;
     s->strum_pending = false;
+    s->qh = s->qt = 0;
+    s->poly_note = 60.0f;
+    s->quiet_chunks = 0;
+    s->quiescent.store(false);
+    s->idle = false;
+    for (int k = 0; k < kNumParts; k++)
+        for (int v = 0; v < rings::kMaxPolyphony; v++)
+            s->vvel[k][v] = 1.0f;
     for (size_t i = 0; i < kChunk; i++)
         s->in[i] = s->out_l[i] = s->out_r[i] = 0.0f;
     s->pos = 0;
@@ -284,10 +380,24 @@ void plan_chunk(St *s, ChunkPlan &c)
     ps.internal_exciter = exc == 2;
     ps.internal_strum = onsets;   // onsets: the strummer's onset detector on the exciter input
     ps.internal_note = false;     // pitch always from our notes
-    ps.strum = !onsets && s->strum_pending;
+    bool poly = !onsets && (int)s->p[P_NOTE_MODE] == 1;
+    bool qstrum = false;
+    float qvel = 1.0f;
+    if (poly) {   // the next queued note-on (one per chunk), else no strum
+        if (s->qh != s->qt) {
+            uint32_t k = s->qt++ & 15u;
+            s->poly_note = (float)s->qnote[k];
+            qvel = s->qvel[k];
+            qstrum = true;
+        }
+        ps.strum = qstrum;
+        ps.note = s->poly_note + s->bend;
+    } else {
+        ps.strum = !onsets && s->strum_pending;
+        ps.note = (s->nnotes ? (float)s->notes[s->nnotes - 1] : 60.0f) + s->bend;
+    }
     s->strum_pending = false;
-    ps.tonic = s->p[P_COARSE] + s->retune;
-    ps.note = (s->nnotes ? (float)s->notes[s->nnotes - 1] : 60.0f) + s->bend;
+    ps.tonic = s->p[P_COARSE];
     ps.fm = 0.0f;
     ps.chord = (int32_t)s->p[P_CHORD];
     if (exc == 2)
@@ -302,6 +412,8 @@ void plan_chunk(St *s, ChunkPlan &c)
         c.in[i] = gain * x;
     }
     s->strummer.Process(onsets ? c.in : nullptr, kChunk, &ps);
+    if (qstrum)
+        ps.strum = true;   // a queued poly note strums past the inhibit
     // anti-denormal: the module runs on a Cortex-M4 with flush-to-zero; we don't (host x86 without
     // DAZ/FTZ, the ESP32-S3), so decaying resonator/reverb states would go subnormal. A +-1e-20
     // alternating offset (-400 dBFS) keeps them normal (after the onset detector)
@@ -309,9 +421,18 @@ void plan_chunk(St *s, ChunkPlan &c)
         c.in[i] += (i & 1) ? -1e-20f : 1e-20f;
     // rings::Part::Process up to the voice loop (bypass is never set)
     c.part = s->active;
+    if (s->parked) {   // single Part being reconfigured (background): silence, the Part untouched
+        c.part = -1;
+        c.poly = 0;
+        c.active_voice = 0;
+        c.mono = c.fade = false;
+        c.rv_skip = true;
+        c.g0 = c.g1 = 0.0f;
+        return;
+    }
     if (s->rv_clear_part >= 0) {   // reset(): one more slice of the reverb RAM per chunk (any block size)
         uint32_t n = (uint32_t)kReverbWords - s->rv_clear_pos < kRvClearWords ? (uint32_t)kReverbWords - s->rv_clear_pos : kRvClearWords;
-        memset(&s->reverb[s->rv_clear_part][s->rv_clear_pos], 0, n * sizeof(uint16_t));
+        memset(reverb_ram(s, s->rv_clear_part) + s->rv_clear_pos, 0, n * sizeof(uint16_t));
         s->rv_clear_pos += n;
         if (s->rv_clear_pos >= kReverbWords)
             s->rv_clear_part = -1;
@@ -321,7 +442,12 @@ void plan_chunk(St *s, ChunkPlan &c)
     P.ConfigureResonators();
     P.note_filter_.Process(ps.note, ps.strum);
     if (ps.strum) {
-        P.note_[P.active_voice_] = P.note_filter_.stable_note();
+        // the outgoing voice keeps the filter's delayed stable note (the module: a CV edge must not
+        // leak into it); note_mode poly assigns every voice its own note at its strum, so the
+        // outgoing one keeps exactly that (the delayed note would be an older note: strums come
+        // one chunk apart, the filter's delay is 12 chunks)
+        if (!poly)
+            P.note_[P.active_voice_] = P.note_filter_.stable_note();
         if (P.polyphony_ > 1 && P.polyphony_ & 1) {
             P.active_voice_ = kPingPattern[P.step_counter_ % 8];
             P.step_counter_ = (P.step_counter_ + 1) % 8;
@@ -332,8 +458,12 @@ void plan_chunk(St *s, ChunkPlan &c)
     P.note_[P.active_voice_] = P.note_filter_.note();
     c.poly = P.polyphony_;
     c.active_voice = P.active_voice_;
-    for (int v = 0; v < rings::kMaxPolyphony; v++)
+    if (ps.strum)
+        s->vvel[c.part][P.active_voice_] = poly ? qvel : 1.0f;
+    for (int v = 0; v < rings::kMaxPolyphony; v++) {
         c.note[v] = P.note_[v];
+        c.vel[v] = s->vvel[c.part][v];
+    }
     // the output stage's decisions (render_chunk after Part::Process)
     float g = s->p[P_LEVEL];
     int sm = (int)s->p[P_STEREO];
@@ -343,7 +473,11 @@ void plan_chunk(St *s, ChunkPlan &c)
     if (c.fade) {   // fade-out of the playing Part before the swap
         c.g0 = g * (float)s->fading / kFadeChunks;
         c.g1 = g * (float)(s->fading - 1) / kFadeChunks;
-        if (--s->fading == 0) {
+        if (--s->fading == 0 && kNumParts == 1) {   // single Part: parked; the background may prepare it from
+            s->rv_clear_part = -1;                    // the next num_parts on (this block's parts and mix still
+            s->parked = true;                         // render this fade chunk with it)
+            s->publish_deferred = true;
+        } else if (s->fading == 0) {
             if (s->rv_clear_part == s->active)   // retired: its next preparation (Part::Init) clears it
                 s->rv_clear_part = -1;
             s->active = 1 - s->active;
@@ -355,7 +489,7 @@ void plan_chunk(St *s, ChunkPlan &c)
             if (s->fade_late)
                 s->late.fetch_add(1, std::memory_order_relaxed);
             // a request during the fade: published at the next num_parts, when no part of this
-            // block renders the old Part any more (same req_blk as publishing it here)
+            // block renders the old Part any more
             if (s->deferred)
                 s->publish_deferred = true;
         }
@@ -370,17 +504,11 @@ uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
     if (s->publish_deferred) {   // a request deferred during the last fade: for the new shadow
         s->publish_deferred = false;
         s->deferred = false;
-        if (s->target_model != s->active_model || s->target_poly != s->active_poly)
+        if (kNumParts == 1)
+            publish(s);   // single Part: parked since the last block; now the background may prepare it
+        else if (s->target_model != s->active_model || s->target_poly != s->active_poly)
             request(s);
     }
-    // a prepared Part: the fade-out starts exactly kSwapBlocks blocks after the request (late if
-    // the background preparation isn't ready by then)
-    if (s->pending && !s->fading && s->blk >= s->req_blk + kSwapBlocks &&
-        s->ready.load(std::memory_order_acquire) == s->want.load(std::memory_order_relaxed)) {
-        s->fading = kFadeChunks;
-        s->fade_late = s->blk > s->req_blk + kSwapBlocks;
-    }
-    s->blk++;
     // the input FIFO: every chunk completing in this call
     int exc = (int)s->p[P_EXCITER];
     float gain = s->p[P_IN_GAIN];
@@ -389,14 +517,53 @@ uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
     s->pos0 = s->pos;
     s->nchunks = 0;
     s->nparts = 0;
+    s->idle = false;
+    if (s->quiescent.load(std::memory_order_relaxed)) {   // frozen: stays so on zero input
+        bool zero = true;
+        for (uint32_t i = 0; exc != 2 && i < io->n && zero; i++)
+            zero = a[i] == 0.0f && (exc != 1 || b[i] == 0.0f);
+        if (zero) {
+            s->idle = true;
+            s->frames += io->n;
+            s->pos = (s->pos + io->n) % kChunk;   // (the input FIFO holds zeros; the output FIFO too)
+            return 0;
+        }
+        s->quiescent.store(false, std::memory_order_relaxed);
+        s->quiet_chunks = 0;
+    }
     uint32_t pos = s->pos;
     for (uint32_t i = 0; i < io->n; i++) {
         // clipped to +-1 like the module's codec input: the resonators (FM voice) aren't stable
         // beyond full scale (non-finite output at in_gain 2.4 on full-scale noise)
         s->in[pos] = clampf(gain * (exc == 1 ? 0.5f * (a[i] + b[i]) : a[i]), -1.0f, 1.0f);
+        s->frames++;
         if (++pos == kChunk) {
+            // a prepared Part: the fade-out starts with the first chunk starting at or after the
+            // request frame + kSwapFrames (late if the background preparation isn't ready by then)
+            const uint64_t due = s->req_frame + kSwapFrames + kChunk;   // this chunk's last frame + 1
+            if (kNumParts == 1) {   // single Part: plays again once reconfigured (it faded out at the request)
+                uint32_t w = s->want.load(std::memory_order_relaxed);
+                if (s->parked && s->frames >= due && s->ready.load(std::memory_order_acquire) == w) {
+                    s->parked = false;
+                    s->pending = false;
+                    s->active_model = (int)((w >> 4) & 0xF);
+                    s->active_poly = (int)(w & 0xF);
+                    s->swaps.fetch_add(1, std::memory_order_relaxed);
+                    if (s->frames >= due + kChunk)
+                        s->late.fetch_add(1, std::memory_order_relaxed);
+                    if (s->target_model != s->active_model || s->target_poly != s->active_poly)
+                        request(s);   // changed again while it was being prepared
+                }
+            } else if (s->pending && !s->fading && s->frames >= due &&
+                       s->ready.load(std::memory_order_acquire) == s->want.load(std::memory_order_relaxed)) {
+                s->fading = kFadeChunks;
+                s->fade_late = s->frames >= due + kChunk;
+            }
             ChunkPlan &c = s->plan[s->nchunks++];
             memcpy(c.in, s->in, sizeof c.in);
+            c.in_zero = true;
+            for (size_t k = 0; exc != 2 && k < kChunk && c.in_zero; k++)
+                c.in_zero = s->in[k] == 0.0f;
             plan_chunk(s, c);
             if ((uint32_t)c.poly > s->nparts)
                 s->nparts = (uint32_t)c.poly;
@@ -420,7 +587,8 @@ void render_modal(rings::Part &P, int32_t voice, const ChunkPlan &c, float frequ
     const rings::Patch &patch = c.pa;
     // Internal exciter is a pulse, pre-filter.
     if (performance_state.internal_exciter && voice == c.active_voice && performance_state.strum) {
-        rin[0] += 0.25f * SemitonesToRatio(filter_cutoff * filter_cutoff * 24.0f) / filter_cutoff;
+        float pulse = 0.25f * SemitonesToRatio(filter_cutoff * filter_cutoff * 24.0f) / filter_cutoff;
+        rin[0] += c.vel[voice] == 1.0f ? pulse : pulse * c.vel[voice];   // (note_mode poly: velocity)
     }
     // Process through filter.
     P.excitation_filter_[voice].Process<FILTER_MODE_LOW_PASS>(rin, rin, size);
@@ -469,7 +637,7 @@ void render_string(rings::Part &P, int32_t voice, const ChunkPlan &c, float freq
                                          performance_state.tonic + c.note[voice] + performance_state.fm, parameter,
                                          frequencies, num_strings);
         for (int32_t i = 0; i < num_strings; ++i) {
-            frequencies[i] = SemitonesToRatio(frequencies[i] - 69.0f) * rings::a3;
+            frequencies[i] = SemitonesToRatio(frequencies[i] - 69.0f) * (440.0f / rings::kSampleRate);
         }
     } else {
         frequencies[0] = frequency;
@@ -491,8 +659,14 @@ void render_string(rings::Part &P, int32_t voice, const ChunkPlan &c, float freq
             P.plucker_[voice].Trigger(frequency, filter_cutoff * 8.0f, patch.position);
         }
         P.plucker_[voice].Process(nb, size);
-        for (size_t i = 0; i < size; ++i) {
-            rin[i] += nb[i];
+        if (c.vel[voice] == 1.0f) {
+            for (size_t i = 0; i < size; ++i) {
+                rin[i] += nb[i];
+            }
+        } else {   // note_mode poly: the burst scaled by the note's velocity
+            for (size_t i = 0; i < size; ++i) {
+                rin[i] += nb[i] * c.vel[voice];
+            }
         }
     }
     P.dc_blocker_[voice].Process(rin, size);
@@ -571,7 +745,7 @@ void process_part(void *mem, const amyx_dsp_io_t *, uint32_t voice, float *const
         // rings::Part::Process, the voice loop body
         float cutoff = c.pa.brightness * (2.0f - c.pa.brightness);
         float note = c.note[voice] + c.ps.tonic + c.ps.fm;
-        float frequency = SemitonesToRatio(note - 69.0f) * rings::a3;
+        float frequency = SemitonesToRatio(note - 69.0f) * (440.0f / rings::kSampleRate);
         float filter_cutoff_range = c.ps.internal_exciter ? frequency * SemitonesToRatio((cutoff - 0.5f) * 96.0f)
                                                           : 0.4f * SemitonesToRatio((cutoff - 1.0f) * 108.0f);
         float filter_cutoff = std::min((int32_t)voice == c.active_voice ? filter_cutoff_range : (10.0f / kSampleRate), 0.499f);
@@ -619,8 +793,17 @@ void process_mix(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, con
         if (++pos < kChunk)
             continue;
         pos = 0;
+        if (s->idle)   // frozen block: nothing rendered (the output FIFO holds zeros)
+            continue;
         // chunk j: the rendered voices -> out_l/out_r
         const ChunkPlan &c = s->plan[j];
+        if (c.part < 0) {   // parked (single Part): silence
+            for (size_t k = 0; k < kChunk; k++)
+                s->out_l[k] = s->out_r[k] = 0.0f;
+            s->quiet_chunks = 0;
+            j++;
+            continue;
+        }
         rings::Part &P = s->part[c.part];
         const size_t size = kChunk;
         float *out = s->out, *aux = s->aux;
@@ -675,8 +858,34 @@ void process_mix(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, con
                 s->out_r[k] = aux[k] * c.g0;
             }
         }
+        float pk = 0.0f;
+        for (size_t k = 0; k < kChunk; k++)
+            pk = std::max(pk, std::max(std::fabs(s->out_l[k]), std::fabs(s->out_r[k])));
+        s->quiet_chunks = (pk < kQuietPeak && c.in_zero && !c.ps.strum && !c.fade) ? s->quiet_chunks + 1 : 0;
         j++;
     }
+    // freeze at a block end (deterministic: process() decides, is_silent() only reads the flag);
+    // the output FIFO's last chunk (below -100 dBFS) is dropped, so a frozen block outputs zeros
+    if (!s->idle && s->quiet_chunks >= kQuietChunks && !s->pending && !s->fading && s->rv_clear_part < 0 &&
+        s->qh == s->qt && !s->strum_pending) {
+        for (size_t k = 0; k < kChunk; k++)
+            s->out_l[k] = s->out_r[k] = 0.0f;
+        s->quiescent.store(true, std::memory_order_relaxed);
+    }
+}
+
+// API v7: nonzero if skipping a block of n frames with zero input and no events == processing it
+int is_silent(void *mem, uint32_t n)
+{
+    St *s = st(mem);
+    return s->quiescent.load(std::memory_order_relaxed) && s->pos == 0 && n % kChunk == 0 &&
+           (int)s->p[P_ROUTE] == 0;   // insert / USB IN routes overwrite their bus: never silent
+}
+
+void thaw(St *s)   // any event or control call
+{
+    s->quiescent.store(false, std::memory_order_relaxed);
+    s->quiet_chunks = 0;
 }
 
 // the serial path: the same three stages (so split on/off is bit-exact by construction)
@@ -698,15 +907,20 @@ void process(void *mem, amyx_dsp_io_t *io)
 void reset(void *mem)
 {
     St *s = st(mem);
+    thaw(s);
     s->nnotes = 0;
     s->strum_pending = false;
-    s->rv_clear_part = s->active;   // cleared incrementally from the next block on (num_parts)
+    s->qt = s->qh;
+    // the reverb RAM, cleared incrementally from the next block on (num_parts); not while a single
+    // Part is parked or fading to park (its preparation, Part::Init, clears it)
+    s->rv_clear_part = kReverbParts == 0 || s->parked || (kNumParts == 1 && s->fading) ? -1 : s->active;
     s->rv_clear_pos = 0;
 }
 
 void set_param(void *mem, uint32_t i, float v)
 {
     St *s = st(mem);
+    thaw(s);
     if (i >= P_N)
         return;
     s->p[i] = clampf(v, kParams[i].min, kParams[i].max);
@@ -717,6 +931,15 @@ void set_param(void *mem, uint32_t i, float v)
         return;
     s->target_model = m;
     s->target_poly = po;
+#ifdef AMYX_MODAL_RES_NO_REVERB
+    if (m == rings::RESONATOR_MODEL_STRING_AND_REVERB)
+        m = s->target_model = rings::RESONATOR_MODEL_STRING;   // no reverb RAM: String+Reverb plays as String
+#endif
+    if (kNumParts == 1) {   // single Part: fade out and reconfigure in place (request handles the states)
+        if (m != s->active_model || po != s->active_poly || s->pending)
+            request(s);
+        return;
+    }
     if (s->fading)
         s->deferred = true;   // the shadow is being faded to: publish after the swap
     else if (m == s->active_model && po == s->active_poly && s->pending) {
@@ -735,8 +958,8 @@ int background(void *mem)
     uint32_t w = s->want.load(std::memory_order_acquire);
     if (w == s->ready.load(std::memory_order_acquire))
         return 0;
-    int k = 1 - s->active_a.load(std::memory_order_acquire);
-    s->part[k].Init(s->reverb[k]);
+    int k = kNumParts == 1 ? 0 : 1 - s->active_a.load(std::memory_order_acquire);   // single: in place (parked)
+    s->part[k].Init(reverb_ram(s, k));
     configure(s, k, (int)((w >> 4) & 0xF), (int)(w & 0xF), false);
     s->ready.store(w, std::memory_order_release);
     return s->want.load(std::memory_order_acquire) != w;
@@ -771,6 +994,7 @@ void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
     else if (i == P_STRUM && k >= 0 && k < 2) t = kStrum[k];
     else if (i == P_ROUTE && k >= 0 && k < 3) t = kRoute[k];
     else if (i == P_STEREO && k >= 0 && k < 3) t = kStereo[k];
+    else if (i == P_NOTE_MODE && k >= 0 && k < 2) t = kNoteMode[k];
     else if (i == P_CHORD && k >= 0 && k < 11) t = (mem && (int)st(mem)->p[P_POLY] == 2) ? kIntervals[k] : kChords[k];
     if (t) {
         strncpy(buf, t, len - 1);
@@ -793,9 +1017,10 @@ void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
     }
 }
 
-void note_on(void *mem, uint8_t note, float)
+void note_on(void *mem, uint8_t note, float vel)
 {
     St *s = st(mem);
+    thaw(s);
     for (int i = 0; i < s->nnotes; i++)
         if (s->notes[i] == note) {
             memmove(&s->notes[i], &s->notes[i + 1], (size_t)(s->nnotes - i - 1));
@@ -805,11 +1030,17 @@ void note_on(void *mem, uint8_t note, float)
     if (s->nnotes < 16)
         s->notes[s->nnotes++] = note;
     s->strum_pending = true;
+    if ((int)s->p[P_NOTE_MODE] == 1 && s->qh - s->qt < 16u) {   // note_mode poly: queued for its strum
+        s->qnote[s->qh & 15u] = note;
+        s->qvel[s->qh & 15u] = vel;
+        s->qh++;
+    }
 }
 
 void note_off(void *mem, uint8_t note)
 {
     St *s = st(mem);
+    thaw(s);
     for (int i = 0; i < s->nnotes; i++)
         if (s->notes[i] == note) {
             memmove(&s->notes[i], &s->notes[i + 1], (size_t)(s->nnotes - i - 1));
@@ -818,18 +1049,30 @@ void note_off(void *mem, uint8_t note)
         }
 }
 
-void all_notes_off(void *mem) { st(mem)->nnotes = 0; }
-void pitch_bend(void *mem, float semitones) { st(mem)->bend = semitones; }
+void all_notes_off(void *mem)
+{
+    St *s = st(mem);
+    thaw(s);
+    s->nnotes = 0;
+    s->qt = s->qh;
+}
+void pitch_bend(void *mem, float semitones)
+{
+    thaw(st(mem));
+    st(mem)->bend = semitones;
+}
 
 } // namespace
 
 extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     AMYX_DSP_API_VERSION,
     amyx_mi_name,
-    "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); 48 kHz native, "
-    "forced_48k at 44.1 kHz; latency 16 frames",
+    "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); runs at the host's "
+    "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010100u,   // 1.1: API v6 parts; per-voice RNG streams (polyphony 2/4 string models: new noise)
+    0x010200u,   // 1.2: note filter / string LFOs at the chunk rate (were 1.5x fast), the host's
+                 // sample rate (44.1 kHz no longer retuned), swaps by frames; 1.1: API v6 parts,
+                 // per-voice RNG streams
     AMYX_DSP_CAT_MODFX,
     0,
     P_N,
@@ -866,4 +1109,6 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     num_parts,
     process_part,
     process_mix,
+    (uint32_t)kSwapFrames,   // API v7: swaps by frames (any host block size)
+    is_silent,
 };

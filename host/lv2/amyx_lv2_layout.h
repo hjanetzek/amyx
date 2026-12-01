@@ -18,7 +18,11 @@
  *   8. "latency": control output (lv2:reportsLatency), if latency > 0
  *   9. "cv_in_1", "cv_in_2": CV inputs, "cv_out_1", "cv_out_2": CV outputs (volts, -10..+10),
  *      every bundle (the board's two CV ins and outs; group "CV")
- *  10. with cv_params (AMYX_LV2_CV_PARAMS, generator --cv-params): one control input per
+ *  10. "late" input params: input params that come after an output param in the descriptor (a
+ *      plugin's outputs are its last params, so these are params appended in a later version,
+ *      e.g. modal_res 1.2 note_mode): one control input each, in param order -- here, so every
+ *      port of an older version keeps its index
+ *  11. with cv_params (AMYX_LV2_CV_PARAMS, generator --cv-params): one control input per
  *      board-CV-only param (amyx_lv2_board_only, e.g. macro_osc cv1_dest/cv2_dest), in param
  *      order -- appended here, not at their descriptor position, so every other index is the
  *      same with and without them
@@ -91,9 +95,15 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv
     memset(L, 0, sizeof *L);
     L->route_param = -1;
     uint32_t k = 0;
+    uint32_t first_out = p->num_params;   /* input params after the first output: "late" (group 10) */
+    for (uint32_t i = 0; i < p->num_params; i++)
+        if (p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) {
+            first_out = i;
+            break;
+        }
     for (uint32_t i = 0; i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++) {
         L->param_port[i] = -1;
-        if (p->params[i].flags & AMYX_DSP_PARAM_OUTPUT)
+        if ((p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) || i > first_out)
             continue;
         if (!strcmp(p->params[i].name, "route")) {
             L->route_param = (int32_t)i;
@@ -129,6 +139,10 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv
     L->cv_in[1] = (int32_t)k++;
     L->cv_out[0] = (int32_t)k++;
     L->cv_out[1] = (int32_t)k++;
+    for (uint32_t i = first_out + 1; i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
+        if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
+            !amyx_lv2_board_only(&p->params[i]))
+            L->param_port[i] = (int32_t)k++;
     for (uint32_t i = 0; cv_params && i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
         if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
             amyx_lv2_board_only(&p->params[i]))

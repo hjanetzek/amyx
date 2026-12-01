@@ -17,11 +17,14 @@
 
 extern "C" {
 extern const char amyx_mi_name[];
+#ifdef AMYX_MI_PREFIXED
 extern uint8_t amyx_mi_state_start[], amyx_mi_state_end[], amyx_mi_snap[];
+#endif
 }
 
 namespace amyx_mi {
 
+#ifdef AMYX_MI_PREFIXED   // mi.cmake: per-instance prefixed objects with a state snapshot
 static inline void state_restore()
 {
     const uint32_t kMagic = 0x534e4150u;   // in the snapshot's first word (the state's sentinel)
@@ -36,6 +39,13 @@ static inline void state_restore()
         memset(amyx_mi_state_start, 0, 4);
     }
 }
+#else
+// unprefixed builds (a host compiling the MI code once, without logue_prefix.py/objcopy): nothing
+// to restore. modal_res keeps all its state in mem (its RNG streams included) and needs nothing;
+// macro_osc's noise sources draw from stmlib's global Random, which then just continues across
+// instances and reloads (not reproducible per load, otherwise the same).
+static inline void state_restore() {}
+#endif
 
 // MI code is written for 48 kHz. At 44.1 kHz it runs 8.8 % slow (time constants, filters) and
 // is retuned by this many semitones (12 * log2(48000 / 44100); a constant, not log2f: libm may
