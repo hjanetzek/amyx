@@ -41,6 +41,22 @@ FLAGS = ("-mlongcalls -O2 -ffunction-sections -fdata-sections -fno-jump-tables -
          "-Wall -Wextra -Wno-unused-parameter -Wdouble-promotion -gdwarf-4").split()
 CFLAGS = ["-std=gnu17"]
 CXXFLAGS = ["-std=gnu++2b", "-fno-exceptions", "-fno-rtti"]
+# per-plugin FP flags: tulip/amyboard/dsp/fp_modes.txt (as fp_modes.cmake; --fp-mode overrides)
+FP_FLAGS = {"strict": ["-ffp-contract=off", "-fno-fast-math", "-fno-unsafe-math-optimizations"],
+            "contract": ["-ffp-contract=fast", "-fno-fast-math", "-fno-unsafe-math-optimizations"],
+            "fast": ["-ffast-math", "-fno-finite-math-only", "-ffp-contract=fast"]}
+
+
+def fp_mode(dsp, name, force):
+    if force in FP_FLAGS:
+        return force
+    modes = {}
+    with open(os.path.join(dsp, "fp_modes.txt")) as f:
+        for line in f:
+            t = line.split("#", 1)[0].split()
+            if len(t) == 2:
+                modes[t[0]] = t[1]
+    return modes.get(name, modes["default"])
 
 SOFT_DOUBLE = re.compile(r"^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)df3?$|^__(extendsfdf2|truncdfsf2|"
                          r"fixdfsi|fixunsdfsi|fixdfdi|fixunsdfdi|floatsidf|floatunsidf|floatdidf|floatundidf)$")
@@ -186,6 +202,8 @@ def main():
     ap.add_argument("--out", default="/tmp/amyx-esp-lint")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--logue", help="esp_logue cross-build dir: lint the logue.list instances")
+    ap.add_argument("--fp-mode", default="table", choices=["table", "strict", "contract", "fast"],
+                    help="FP flags: fp_modes.txt per plugin (table) or one mode for all")
     a = ap.parse_args()
     dsp = os.path.abspath(a.dsp)
     if a.logue:
@@ -203,10 +221,12 @@ def main():
             print("%-14s missing directory %s" % (name, d))
             continue
         objs = []
+        mode = fp_mode(dsp, name, a.fp_mode)
+        fpf = FP_FLAGS[mode]
         for src in sorted(glob.glob(os.path.join(d, "*.c")) + glob.glob(os.path.join(d, "*.cpp")) + glob.glob(os.path.join(d, "*.cc"))):
             obj = os.path.join(a.out, name + "_" + os.path.basename(src) + ".o")
             cxx = not src.endswith(".c")
-            cmd = [gxx if cxx else gcc] + FLAGS + (CXXFLAGS if cxx else CFLAGS) + ["-I", dsp, "-I", d, "-c", src, "-o", obj]
+            cmd = [gxx if cxx else gcc] + FLAGS + (CXXFLAGS if cxx else CFLAGS) + fpf + ["-I", dsp, "-I", d, "-c", src, "-o", obj]
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 print("%-14s COMPILE FAIL\n%s" % (name, r.stderr))
@@ -239,16 +259,16 @@ def main():
                 findings.append((sev, c, f, sym, inproc))
         for sym, sec, size, _ in gm:
             findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
-        if fma and "-ffp-contract=off" not in FLAGS + sys.argv:
-            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        if fma and mode == "strict":   # a strict plugin must not contract (bit-exact host parity)
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s in a strict build" % fma, False))
         if any(x[0] == "FAIL" for x in findings):
             verdict = "FAIL"
             total_fail += 1
         elif findings:
             verdict = "WARN"
         rows.append((name, verdict, sizes, proc))
-        print("\n%-14s %-4s  code %5d B  rodata %5d B  data %d B  bss %d B  process=%s (%d functions reachable)" %
-              (name, verdict, sizes["text"], sizes["rodata"], sizes["data"], sizes["bss"], proc or "?", len(reach)))
+        print("\n%-14s %-4s  code %5d B  rodata %5d B  data %d B  bss %d B  process=%s (%d functions reachable)  fp=%s (%d madd/msub)" %
+              (name, verdict, sizes["text"], sizes["rodata"], sizes["data"], sizes["bss"], proc or "?", len(reach), mode, fma))
         for sev, c, f, sym, inproc in findings:
             print("  %-4s %-14s %-22s -> %-16s %s" % (sev, c, f, sym, "IN process() call graph" if inproc else ""))
     print("\nsummary:")
@@ -319,8 +339,10 @@ def logue_main(a):
             else:
                 findings.append(("FAIL", "mutable global", sym, "%s %d B" % (sec, size), False))
         fma = sum(len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", o]))) for o in objs)
-        if fma:
-            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        mode = fp_mode(a.dsp, unit, a.fp_mode)
+        findings.append(("info", "fp", mode, "%d madd.s/msub.s" % fma, False))
+        if fma and mode == "strict":
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s in a strict build" % fma, False))
         rows.append((inst, report(inst, findings, sizes, proc, reach,
                                   "  [instance state %d B (+ the same as snapshot)]" % inst_state), sizes))
     # MI-based plugins: the instance object holds the glue too; process from its descriptor
@@ -344,8 +366,10 @@ def logue_main(a):
             inst_state += size
             findings.append(("info", "inst-state", sym, "%s %d B" % (sec, size), False))
         fma = len(re.findall(r"\b(madd|msub)\.s\b", run([tool("objdump"), "-d", io])))
-        if fma:
-            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s" % fma, False))
+        mode = fp_mode(a.dsp, unit, a.fp_mode)
+        findings.append(("info", "fp", mode, "%d madd.s/msub.s" % fma, False))
+        if fma and mode == "strict":
+            findings.append(("WARN", "fma-contract", "*", "%d madd.s/msub.s in a strict build" % fma, False))
         rows.append((inst, report(inst, findings, sizes, proc, reach,
                                   "  [instance state %d B (+ the same as snapshot)]" % inst_state), sizes))
     print("\nsummary:")

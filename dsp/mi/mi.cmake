@@ -14,6 +14,7 @@
 # (resources.cc, stmlib units.cc) are compiled once, unprefixed.
 cmake_minimum_required(VERSION 3.16)
 set(AMYX_MI_DIR ${CMAKE_CURRENT_LIST_DIR})
+include(${CMAKE_CURRENT_LIST_DIR}/../fp_modes.cmake)
 
 function(amyx_mi_build)
   # IRAM: all units' code -> .iram1.*; IRAM_UNITS <name...>: only these units (e.g. modal_res,
@@ -32,13 +33,12 @@ function(amyx_mi_build)
   set(dsp ${AMYX_MI_DIR}/..)
   set(prefix_py ${AMYX_MI_DIR}/../logue/tools/logue_prefix.py)
   set(bdir ${CMAKE_CURRENT_BINARY_DIR}/amyx_mi)
-  # as the MI module makefiles (-O2, sections) + strict FP; TEST: the desktop build of the
-  # modules (no flash user data); no exceptions/RTTI/static destructors
-  if(NOT DEFINED AMYX_DSP_FP_FLAGS)   # the FP mode (strict: bit-exact host/ESP parity)
-    set(AMYX_DSP_FP_FLAGS -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
-  endif()
-  set(mi_flags -O2 ${AMYX_DSP_FP_FLAGS} -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
+  # as the MI module makefiles (-O2, sections); TEST: the desktop build of the modules (no flash
+  # user data); no exceptions/RTTI/static destructors. The FP flags come last, per unit, from
+  # ../fp_modes.txt (fp_modes.cmake; the const tables: its "shared" mode)
+  set(mi_flags -O2 -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
                -fno-use-cxa-atexit -fno-threadsafe-statics -DTEST -include cstdio -w ${M_EXTRA_FLAGS})
+  amyx_fp_unit_flags(shared fp_shared)
   set(extra "")
   if(M_SNAP_PSRAM)
     list(APPEND extra --snap-section .ext_ram.bss.lgu_snap_)
@@ -99,13 +99,14 @@ function(amyx_mi_build)
     foreach(s ${shared})
       if(NOT s IN_LIST shared_done)
         list(APPEND shared_done ${s})
-        set_source_files_properties(${s} PROPERTIES INCLUDE_DIRECTORIES "${incs}" COMPILE_OPTIONS "${mi_flags}")
+        set_source_files_properties(${s} PROPERTIES INCLUDE_DIRECTORIES "${incs}" COMPILE_OPTIONS "${mi_flags};${fp_shared}")
         target_sources(${M_TARGET} PRIVATE ${s})
       endif()
     endforeach()
     add_library(amyx_mi_u_${name} OBJECT ${AMYX_MI_DIR}/${glue} ${inst})
     target_include_directories(amyx_mi_u_${name} PRIVATE ${incs})
-    target_compile_options(amyx_mi_u_${name} PRIVATE ${mi_flags})
+    amyx_fp_unit_flags(${name} fp_unit)
+    target_compile_options(amyx_mi_u_${name} PRIVATE ${mi_flags} ${fp_unit})
     set_target_properties(amyx_mi_u_${name} PROPERTIES CXX_STANDARD 17)
     set(all ${ub}/${name}_all.o)
     set(cmds COMMAND ${CMAKE_LINKER} -r -o ${all} $<TARGET_OBJECTS:amyx_mi_u_${name}>)
@@ -133,7 +134,7 @@ function(amyx_mi_build)
     set_source_files_properties(${iobjs} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
     target_sources(${M_TARGET} PRIVATE ${iobjs})
     list(APPEND objs ${iobjs})
-    message(STATUS "mi plugin ${name} (${family}) x${ninst}")
+    message(STATUS "mi plugin ${name} (${family}) x${ninst}, FP: ${fp_unit}")
   endforeach()
   if(M_OUT_DESCRIPTORS)
     set(${M_OUT_DESCRIPTORS} ${descs} PARENT_SCOPE)

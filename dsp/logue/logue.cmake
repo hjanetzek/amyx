@@ -27,6 +27,7 @@
 # The const runtime tables (websim LUTs, wavetables) and the adapter are compiled once, unprefixed.
 cmake_minimum_required(VERSION 3.16)
 set(AMYX_LOGUE_DIR ${CMAKE_CURRENT_LIST_DIR})
+include(${CMAKE_CURRENT_LIST_DIR}/../fp_modes.cmake)
 
 function(amyx_logue_build)
   cmake_parse_arguments(L "IRAM;SNAP_PSRAM" "TARGET;LIST;SRC;OUT_DESCRIPTORS;OUT_OBJECTS" "EXTRA_FLAGS;STATE_PSRAM_UNITS" ${ARGN})
@@ -52,11 +53,10 @@ function(amyx_logue_build)
   set(inc ${AMYX_LOGUE_DIR}/shim ${AMYX_LOGUE_DIR} ${dsp} ${sdk}/platform/nts-1_mkii/common ${bdir}/runtime)
   # -fsingle-precision-constant, -fno-use-cxa-atexit: as the logue SDK's own unit Makefiles
   # (units are written for them: e.g. pluck's 2 * M_PI / x would be soft double otherwise);
-  # -ffp-contract=off: bit-exact host/ESP parity (strict FP, as the firmware's plugins)
-  if(NOT DEFINED AMYX_DSP_FP_FLAGS)   # the FP mode (strict: bit-exact host/ESP parity)
-    set(AMYX_DSP_FP_FLAGS -ffp-contract=off)
-  endif()
-  set(unit_flags -O2 ${AMYX_DSP_FP_FLAGS} -fsingle-precision-constant -ffunction-sections -fdata-sections -w -include stddef.h)
+  # The FP flags come last, from ../fp_modes.txt (fp_modes.cmake): per unit for the unit sources
+  # and its glue, the "shared" mode for the runtime tables and the adapter
+  set(unit_flags -O2 -fsingle-precision-constant -ffunction-sections -fdata-sections -w -include stddef.h)
+  amyx_fp_unit_flags(shared fp_shared)
   set(cxx_flags -fno-exceptions -fno-rtti -fno-use-cxa-atexit)
 
   # shared runtime (once)
@@ -86,9 +86,9 @@ function(amyx_logue_build)
     endif()
   endforeach()
   set_source_files_properties(${rt_shared} PROPERTIES
-    INCLUDE_DIRECTORIES "${inc}" COMPILE_OPTIONS "${unit_flags};${L_EXTRA_FLAGS}")
+    INCLUDE_DIRECTORIES "${inc}" COMPILE_OPTIONS "${unit_flags};${L_EXTRA_FLAGS};${fp_shared}")
   set_source_files_properties(${AMYX_LOGUE_DIR}/logue_adapter.c PROPERTIES INCLUDE_DIRECTORIES "${inc}"
-    COMPILE_OPTIONS "-std=c99;-O2;${AMYX_DSP_FP_FLAGS};-ffunction-sections;-fdata-sections;-Wall;-Wextra;-Wdouble-promotion;${L_EXTRA_FLAGS}")
+    COMPILE_OPTIONS "-std=c99;-O2;-ffunction-sections;-fdata-sections;-Wall;-Wextra;-Wdouble-promotion;${L_EXTRA_FLAGS};${fp_shared}")
   target_sources(${L_TARGET} PRIVATE ${rt_shared} ${AMYX_LOGUE_DIR}/logue_adapter.c)
   target_include_directories(${L_TARGET} PRIVATE ${AMYX_LOGUE_DIR} ${sdk}/platform/nts-1_mkii/common)
 
@@ -175,18 +175,19 @@ function(amyx_logue_build)
     string(REPLACE "\n" ";" d "${d}")
     list(APPEND descs ${d})
     file(GLOB glue ${ub}/glue/logue_${name}_*.c)
+    amyx_fp_unit_flags(${name} fp_unit)
     set_source_files_properties(${glue} PROPERTIES INCLUDE_DIRECTORIES "${inc}"
-      COMPILE_OPTIONS "-std=c99;-O2;-ffunction-sections;-fdata-sections;${L_EXTRA_FLAGS}")
+      COMPILE_OPTIONS "-std=c99;-O2;-ffunction-sections;-fdata-sections;${L_EXTRA_FLAGS};${fp_unit}")
     target_sources(${L_TARGET} PRIVATE ${glue})
     file(READ ${ub}/probe.json pj)
-    message(STATUS "logue unit ${name} x${ninst}: ${pj}")
+    message(STATUS "logue unit ${name} x${ninst} (FP: ${fp_unit}): ${pj}")
 
     # --- target build: unit sources -> ld -r -> per-instance prefixed objects
     # the runtime's osc_api/fx_api (noise state) go into every instance; first, so their static
     # objects are constructed before the unit's (the unit's constructors may call osc_white())
     add_library(amyx_logue_u_${name} OBJECT ${rt_inst} ${usrcs})
     target_include_directories(amyx_logue_u_${name} PRIVATE ${uinc})
-    target_compile_options(amyx_logue_u_${name} PRIVATE ${unit_flags} ${L_EXTRA_FLAGS} $<$<COMPILE_LANGUAGE:CXX>:${cxx_flags}>)
+    target_compile_options(amyx_logue_u_${name} PRIVATE ${unit_flags} ${L_EXTRA_FLAGS} $<$<COMPILE_LANGUAGE:CXX>:${cxx_flags}> ${fp_unit})
     set_target_properties(amyx_logue_u_${name} PROPERTIES CXX_STANDARD 17)
     set(all ${ub}/${name}_all.o)
     set(iobjs "")

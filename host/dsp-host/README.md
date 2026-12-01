@@ -47,19 +47,53 @@ tanks, `mem` and `fast_mem`), `gain` (the firmware agent's test plugin).
 
 ### FP modes and the deviation metric
 
-`-DAMYX_DSP_FP_MODE=strict|contract|fast` selects the floating-point flags of all DSP code: the
-plugins, the MI and logue builds, the adapters, and the harness. The firmware has the same knob,
-in `tulip/amyboard-native`.
-- `strict` (the default): `-ffp-contract=off -fno-fast-math`, bit-exact between board and host.
-- `contract`: `-ffp-contract=fast`, which on the ESP fuses into `madd.s`/`msub.s`. On x86 the
-  host adds `-mfma` (`AMYX_DSP_FP_HOST_FMA`), because x86 otherwise has nothing to fuse into.
-- `fast`: `-ffast-math -fno-finite-math-only`. Finite math must stay off: the hosts use NaN for
-  "cv_out not set" and test it with `isnan`, in the firmware's slot host, `SlotHost` and the LV2
-  wrapper. The plugins themselves test for NaN or infinity nowhere, and neither do the
-  Rings/Plaits/stmlib or logue sources. On x86, linking with `-ffast-math` also enables
-  FTZ/DAZ, which the ESP32-S3 lacks.
+Every plugin is compiled in its own FP mode, from the table `tulip/amyboard/dsp/fp_modes.txt`.
+Both builds read it through `tulip/amyboard/dsp/fp_modes.cmake`, which `mi.cmake` and
+`logue.cmake` include. Each table line is `<unit> strict|contract|fast`:
+- the unit name is a plugins.list directory, an mi.list name or a logue.list name, and covers
+  all of its instances (`waves` covers waves_0 and waves_1);
+- `default` sets the mode of plugins not listed;
+- `shared` sets the mode of code shared between plugins: the slot hosts, the harness, the logue
+  adapter and runtime tables, the MI const tables, the kernels.
 
-Non-strict builds aren't bit-exact. They exist to measure the deviation:
+The table is from the board measurement (CPU mean vs strict, every valid configuration inaudible):
+- **fast:** biquad_eq, macro_osc, modal_res, pluck, revfx_tmpl;
+- **contract:** am_reverb (fast is slower there), waves, delfx_*, gain, the default and the
+  shared code.
+
+The modes:
+- `strict`: `-ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations`.
+- `contract`: `-ffp-contract=fast -fno-fast-math -fno-unsafe-math-optimizations`. On the ESP it
+  fuses into `madd.s`/`msub.s`.
+- `fast`: `-ffast-math -fno-finite-math-only -ffp-contract=fast`. Finite math must stay off: the
+  hosts use NaN for "cv_out not set" and test it with `isnan`, in the firmware's slot host,
+  `SlotHost` and the LV2 wrapper. The plugins themselves test for NaN or infinity nowhere, and
+  neither do the Rings/Plaits/stmlib or logue sources. `-ffast-math` appears only in compile
+  options, never at link time, so no binary links crtfastmath: the host process's FTZ/DAZ is left
+  alone (matters for LV2 hosts; the ESP32-S3 has no FTZ either).
+
+Each set is complete: it sets or clears contraction, fast-math and unsafe-math explicitly. It
+goes in as target or source options, after `CMAKE_<LANG>_FLAGS` and after the shared set, so the
+plugin's own mode wins over packagers' CFLAGS (`-O3 -ffast-math`) and over the shared default.
+
+`-DAMYX_DSP_FP_MODE=table|strict|contract|fast` is the global override; the default is `table`.
+`strict` forces every unit strict. That is what host↔board parity tests need on both sides
+(`compare`, `D T` against `amyx-dsp trender`, `compare-osc`), with the firmware built the same
+way. ctest's bit-exactness checks work in every mode, because both sides of each check use the
+same objects: block size, split on/off, LV2 vs `amyx-dsp`. A table build matches a table firmware
+only within the metric below, not bit for bit (x86 and Xtensa contract different expressions,
+and libm differs anyway).
+
+x86: contraction needs `-mfma`, which `AMYX_DSP_FP_HOST_FMA` adds:
+- **ON** for the dev harness, so it contracts like the ESP's `madd.s`.
+- **OFF by default with `AMYX_LV2_ONLY`.** Packaged x86_64 LV2 bundles must run on the x86_64
+  baseline, which has no FMA; contraction is then a no-op there.
+- aarch64 contracts into its own `fmadd`/`fmla` without a flag; armv7 does with VFPv4/NEON
+  (`-mfpu=neon-vfpv4`, a packager's choice).
+- Don't turn it on for distribution packages: a binary built with `-mfma` dies with SIGILL on
+  CPUs without FMA.
+
+Deviation tools (how the table was chosen; rerun them when adding a plugin to it):
 - `amyx-dsp render --all --out DIR/` renders every plugin's profile stimulus (the typical and
   stress phases, with deterministic input) to float WAVs.
 - `amyx-dsp diff REFDIR TESTDIR` prints one row per plugin; `diff REF.wav TEST.wav` prints the
@@ -72,6 +106,12 @@ Non-strict builds aren't bit-exact. They exist to measure the deviation:
   `--out` file matches what `amyx-test dsp capture PLUGIN BLOCKS ... --out` reads back, so
   `amyx-dsp diff host.wav board.wav` compares the two directly. `trender fp [N]` is the twin of
   `D T fp`, the libm/FPU hashes. Keep it in step with `test_cmd()` in `dsp_host_ctl.c`.
+  **Don't run `D T <plugin>` while a slot of the same instance plugin is loaded** (e.g.
+  `modal_res_0`, `macro_osc_0`, `waves_1`). The MI and logue builds make the plugin's globals
+  per instance *name* (stmlib's `Random` state, the logue unit's singleton state, the boot
+  snapshot), not per `mem`. D T's scratch instance therefore shares them with the live slot, and
+  its init's `state_restore()` overwrites the slot's. Both renders are then wrong. trender runs
+  in a fresh process and doesn't have this problem.
 
 compare details that matter for the metric:
 - **Alignment:** the stream marker on USB OUT 1/2 normally reaches the capture unchanged (the dry

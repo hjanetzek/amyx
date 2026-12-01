@@ -24,35 +24,37 @@ include(GNUInstallDirs)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tulip/amyboard/dsp)
 get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
-# -ffp-contract=off: no fused multiply-add contraction, so host (x86, aarch64) and ESP (Xtensa madd.s)
-# round the same way; the firmware must use it for the plugins too (bit-exact parity, see README)
-# Packagers' CFLAGS (e.g. -O3 -funsafe-math-optimizations / -ffast-math) must not reach the DSP code:
-# they break host/board/LV2 bit-exactness. Target options come after CMAKE_<LANG>_FLAGS, so these win.
-# AMYX_DSP_FP_MODE (as the firmware's, tulip/amyboard-native): strict (default: bit-exact with the
-# board) | contract (-ffp-contract=fast; x86 adds -mfma, else there is nothing to fuse) | fast
-# (-ffast-math -fno-finite-math-only: cv_out uses NaN for "not set"; note: linking with -ffast-math
-# sets FTZ/DAZ on x86, which the ESP32-S3 doesn't have). Sets AMYX_DSP_FP_FLAGS, which mi.cmake and
-# logue.cmake use too. Non-strict modes are for measuring the deviation (amyx-dsp diff), not parity.
-set(AMYX_DSP_FP_MODE strict CACHE STRING "FP flags of the DSP code: strict | contract | fast")
-option(AMYX_DSP_FP_HOST_FMA "contract/fast on x86: -mfma (hardware FMA, as the ESP's madd.s)" ON)
-if(AMYX_DSP_FP_MODE STREQUAL "strict")
-  set(AMYX_DSP_FP_FLAGS -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations)
-elseif(AMYX_DSP_FP_MODE STREQUAL "contract")
-  set(AMYX_DSP_FP_FLAGS -ffp-contract=fast -fno-fast-math)
-elseif(AMYX_DSP_FP_MODE STREQUAL "fast")
-  set(AMYX_DSP_FP_FLAGS -ffast-math -fno-finite-math-only)
+# FP flags: per plugin from tulip/amyboard/dsp/fp_modes.txt (fp_modes.cmake, shared with the
+# firmware), the harness/slot host/adapter/kernels in the table's "shared" mode.
+# AMYX_DSP_FP_MODE: table (default) | strict | contract | fast. strict forces everything strict
+# (-ffp-contract=off -fno-fast-math): bit-exact with a strict board build (compare, D T,
+# trender); a table build matches a table firmware only within the metric (amyx-dsp diff).
+# Packagers' CFLAGS (e.g. -O3 -ffast-math) must not reach the DSP code: every DSP target gets its
+# complete FP flag set as target/source options, which come after CMAKE_<LANG>_FLAGS, so they win.
+# AMYX_DSP_FP_HOST_FMA (x86 only): -mfma with contract/fast, else contraction has nothing to fuse
+# into on x86. ON for the dev harness (closer to the ESP's madd.s); OFF with AMYX_LV2_ONLY, so
+# packaged x86_64 LV2 bundles run on the x86_64 baseline (contraction is then a no-op there;
+# aarch64 and armv7 VFPv4 contract into their own FMA instructions without a flag).
+set(AMYX_DSP_FP_MODE table CACHE STRING "FP flags of the DSP code: table (fp_modes.txt) | strict | contract | fast")
+set_property(CACHE AMYX_DSP_FP_MODE PROPERTY STRINGS table strict contract fast)
+if(AMYX_LV2_ONLY)
+  set(_fma_default OFF)
 else()
-  message(FATAL_ERROR "AMYX_DSP_FP_MODE=${AMYX_DSP_FP_MODE}: strict | contract | fast")
+  set(_fma_default ON)
 endif()
-if(NOT AMYX_DSP_FP_MODE STREQUAL "strict" AND AMYX_DSP_FP_HOST_FMA AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-  list(APPEND AMYX_DSP_FP_FLAGS -mfma)
-endif()
+option(AMYX_DSP_FP_HOST_FMA "contract/fast on x86: -mfma (hardware FMA, as the ESP's madd.s)" ${_fma_default})
+unset(AMYX_DSP_FP_FLAGS)   # (legacy single-mode variable of fp_modes.cmake: not used here)
+include(${DSP_DIR}/fp_modes.cmake)
+amyx_fp_unit_flags(shared AMYX_DSP_FP_SHARED)
+amyx_fp_mode(shared _m)
+message(STATUS "amyx-dsp: FP mode ${AMYX_DSP_FP_MODE}; shared code: ${_m} (${AMYX_DSP_FP_SHARED})")
 if(NOT AMYX_DSP_FP_MODE STREQUAL "strict")
-  message(STATUS "amyx-dsp: FP mode ${AMYX_DSP_FP_MODE} (${AMYX_DSP_FP_FLAGS}): not bit-exact with the board's strict build")
+  message(STATUS "amyx-dsp: not bit-exact with a strict board build (-DAMYX_DSP_FP_MODE=strict for parity tests)")
 endif()
-set(AMYX_FP_STRICT ${AMYX_DSP_FP_FLAGS})   # (historical name)
-add_compile_options(${AMYX_FP_STRICT})   # every target below, incl. MI/logue glue and units
-set(PLUGIN_FLAGS -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror ${AMYX_FP_STRICT})
+set(AMYX_FP_STRICT ${AMYX_DSP_FP_SHARED})   # (historical name: the shared code's flags)
+add_compile_options(${AMYX_FP_STRICT})   # every target below; plugin targets add their own set after it
+set(PLUGIN_WARN -std=c99 -Wall -Wextra -Wdouble-promotion -Wfloat-conversion -Werror)
+set(PLUGIN_FLAGS ${PLUGIN_WARN} ${AMYX_FP_STRICT})   # (the kernels: shared mode)
 if(AMYX_DSP_SANITIZE)
   set(SAN -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 endif()
@@ -82,7 +84,9 @@ foreach(p ${AMYX_DSP_PLUGINS})
   file(GLOB _src CONFIGURE_DEPENDS ${DSP_DIR}/plugins/${p}/*.c ${DSP_DIR}/plugins/${p}/*.cpp ${DSP_DIR}/plugins/${p}/*.cc)
   add_library(amyx_dsp_p_${p} OBJECT ${_src})
   target_include_directories(amyx_dsp_p_${p} PRIVATE ${DSP_DIR} ${DSP_DIR}/plugins/${p})
-  target_compile_options(amyx_dsp_p_${p} PRIVATE $<$<COMPILE_LANGUAGE:C>:${PLUGIN_FLAGS}> -fPIC ${SAN})
+  amyx_fp_unit_flags(${p} _fp)
+  message(STATUS "amyx-dsp plugin ${p}: FP ${_fp}")
+  target_compile_options(amyx_dsp_p_${p} PRIVATE $<$<COMPILE_LANGUAGE:C>:${PLUGIN_WARN}> ${_fp} -fPIC ${SAN})
   list(APPEND _plugin_objs $<TARGET_OBJECTS:amyx_dsp_p_${p}>)
   string(APPEND _decl "extern const amyx_dsp_plugin_t amyx_dsp_plugin_${p};\n")
   string(APPEND _tab "    &amyx_dsp_plugin_${p},\n")
@@ -99,7 +103,7 @@ foreach(p ${AMYX_DSP_PLUGINS})
   # counters resolve against the harness executable (--dynamic-list src/count_exports.list)
   add_library(amyx_dsp_cnt_${p} MODULE ${_shim} ${_src})
   target_include_directories(amyx_dsp_cnt_${p} PRIVATE ${DSP_DIR} ${DSP_DIR}/plugins/${p})
-  target_compile_options(amyx_dsp_cnt_${p} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/count_shim.h)
+  target_compile_options(amyx_dsp_cnt_${p} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/count_shim.h ${_fp})
   target_link_options(amyx_dsp_cnt_${p} PRIVATE "-Wl,--defsym=amyx_dsp_plugin=amyx_dsp_plugin_${p}")
   target_link_libraries(amyx_dsp_cnt_${p} PRIVATE m)
   set_target_properties(amyx_dsp_cnt_${p} PROPERTIES PREFIX "")
@@ -220,8 +224,9 @@ if(AMYX_DSP_LOGUE_SDK)
     # -include stddef.h: SDK utils (buffer_ops.h) use size_t without including it; arm-none-eabi
     # headers happen to provide it
     # unit flags as logue.cmake (the static/firmware build): see there
-    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w ${AMYX_FP_STRICT} -fsingle-precision-constant -include stddef.h
-                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-use-cxa-atexit> ${SAN})
+    amyx_fp_unit_flags(${un} _fp)   # (not in the table: its default)
+    target_compile_options(logue_${un} PRIVATE -O2 -fPIC -w -fsingle-precision-constant -include stddef.h
+                           $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-use-cxa-atexit> ${_fp} ${SAN})
     target_link_options(logue_${un} PRIVATE -Wl,--no-undefined -Wl,--no-warn-rwx-segments ${SAN})
     target_link_libraries(logue_${un} PRIVATE m)
     list(APPEND AMYX_DSP_LOGUE_TARGETS logue_${un})

@@ -1,0 +1,34 @@
+# fp_modes.txt -- the floating-point mode of each DSP plugin. Read by the host harness
+# (tools/amyboard-usbif/dsp-host) and the native firmware (tulip/amyboard-native), through
+# fp_modes.cmake in this directory.
+#
+# Format: one "<name> <mode>" per line; '#' starts a comment; blank lines are ignored.
+#   <name>     the plugin's unit name: a plugins.list directory (biquad_eq), an mi.list name
+#              (macro_osc) or a logue.list name (waves). It covers all instances (waves_0/waves_1).
+#   <mode>     strict   -ffp-contract=off -fno-fast-math -fno-unsafe-math-optimizations
+#              contract -ffp-contract=fast (ESP: madd.s/msub.s; x86: needs -mfma, see fp_modes.cmake)
+#              fast     -ffast-math -fno-finite-math-only -ffp-contract=fast
+#   default    the mode of plugins not listed here (new plugins)
+#   shared     the code shared between plugins: the slot hosts, the logue adapter and runtime
+#              tables, the MI const tables, the harness kernels
+# The global override AMYX_DSP_FP_MODE=strict|contract|fast forces one mode on everything
+# (strict: bit-exact host/board parity for compare, D T and trender); table (the default) uses
+# this file.
+#
+# Measured on the board (ESP32-S3 at 48 kHz/32, CPU mean vs strict; compare --metric against host
+# strict, Dec 2026). Every valid configuration was inaudible (null or spectral) in both modes, so
+# each plugin gets the faster of the two. Where they are equal, contract wins as the milder mode.
+default        contract
+shared         contract
+
+biquad_eq      fast       # fast -13.3 %, contract -7.5 %
+macro_osc      fast       # fast -19.8 %, contract -7.7 %
+modal_res      fast       # fast -12.2 %, contract -9.3 %
+pluck          fast       # fast -16.3 %, contract -13.5 %
+revfx_tmpl     fast       # fast ahead of contract (a small unit)
+
+am_reverb      contract   # contract -7.9 %, fast +1.4 % (slower than strict)
+waves          contract   # contract -15.6/-18.2 % (waves_0/1), fast -9.6/-8.1 %
+delfx_simple   contract   # equal: the milder mode
+delfx_filter   contract   # equal: the milder mode
+gain           contract

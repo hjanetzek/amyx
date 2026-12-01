@@ -33,6 +33,12 @@ cmake -S tools/amyboard-usbif -B build-lv2 -DAMYX_LV2_ONLY=ON && cmake --build b
 DESTDIR=$pkgdir cmake --install build-lv2 --prefix /usr
 ```
 
+FP flags: each plugin builds in its mode from `tulip/amyboard/dsp/fp_modes.txt` (fast or
+contract), as on the board, and the packager's CFLAGS can't override it. On x86_64 an
+`AMYX_LV2_ONLY` build doesn't add `-mfma` (`AMYX_DSP_FP_HOST_FMA=OFF`), so the bundles run on
+the x86_64 baseline. aarch64 contracts without a flag. `-DAMYX_DSP_FP_MODE=strict` gives the
+bit-exact strict build. Details: dsp-host/README.md, "FP modes".
+
 `-DAMYX_DSP_LV2_PLUGINS="biquad_eq;am_reverb;macro_osc_0;modal_res_0"` selects the plugins. Use registry
 names; an instance suffix such as `_0` is dropped from the bundle name.
 

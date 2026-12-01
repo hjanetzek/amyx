@@ -937,13 +937,13 @@ static int test_cmd(const char *t, char *out, size_t outlen) {
         if (!tcap) { snprintf(out, outlen, "error: T cap: no PSRAM for %lu blocks", (unsigned long)blocks); return -1; }
     }
     if (split && (p->api_version < 6 || !p->num_parts)) { snprintf(out, outlen, "error: '%s' has no v6 parts", name); return -1; }
-    if (p->flags & AMYX_DSP_FLAG_SINGLETON) {
-        for (int j = 0; j < DSP_SLOTS; j++)
-            if (dsp_slot[j].state != SL_EMPTY && dsp_slot[j].pl == p) {
-                snprintf(out, outlen, "error: '%s' is single-instance and loaded in slot %d", name, j);
-                return -1;
-            }
-    }
+    // a scratch instance shares the plugin's globals (logue singletons; MI statics are per plugin
+    // name, and init() restores them from the boot snapshot): never next to a live slot of it
+    for (int j = 0; j < DSP_SLOTS; j++)
+        if (dsp_slot[j].state != SL_EMPTY && dsp_slot[j].pl == p) {
+            snprintf(out, outlen, "error: '%s' is loaded in slot %d (a test render would overwrite its globals)", name, j);
+            return -1;
+        }
     amyx_dsp_mem_req_t req = p->mem_req ? p->mem_req(DSP_SR, DSP_B) : (amyx_dsp_mem_req_t){ 0, 0 };
     void *mem = heap_caps_aligned_calloc(16, 1, req.mem ? req.mem : 16, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     void *fast = req.fast_mem ? heap_caps_aligned_calloc(16, 1, req.fast_mem, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
