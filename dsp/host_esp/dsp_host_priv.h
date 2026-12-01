@@ -133,6 +133,9 @@ typedef struct {
     // meters (D G meters=1): in L/R, out L/R peaks (linear), held ~0.5 s then falling ~20 dB/s;
     // written by the executing thread, read by control
     float mtr[4];
+    uint32_t silent_skips;      // API v7 is_silent: blocks whose process() was skipped
+    uint32_t silent_no[4];      // why not: events, cv_in, an input bus, the plugin
+    uint8_t silent_this;        // split slots: the block-start check said silent (run_slot skips)
     uint16_t mtr_hold[4];
     int64_t stream0_y;          // frames_reset when USB OUT stream frame 0 was (or would have been) the
                                 // slot's input (exact compare Y; -1 = unknown / no stream since load)

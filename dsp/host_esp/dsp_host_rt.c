@@ -315,6 +315,25 @@ static uint32_t sp_wait_pending(dsp_slot_t *s) {
     return w;
 }
 
+// API v7 is_silent: process() may be skipped for this block when the plugin says so (asked on the
+// executing thread right before the block), nothing was drained or is pending, and every input bus
+// it reads plus cv_in is exactly zero. The plugin guarantees out[] and its state stay unchanged.
+static bool silent_ok(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t qt_before) {
+    const amyx_dsp_plugin_t *p = s->pl;
+    if (p->api_version < 7 || !p->is_silent) return false;
+    if (s->qt != qt_before || __atomic_load_n(&s->qh, __ATOMIC_ACQUIRE) != s->qt) { s->silent_no[0]++; return false; }
+    if (io->cv_in[0] != 0.0f || io->cv_in[1] != 0.0f) { s->silent_no[1]++; return false; }
+    uint32_t m = p->bus_in;   // 0 = undeclared: all busses; AMYX_DSP_BUS_NONE: none
+    if (!m) m = 0x7FFFFFFFu;
+    for (int b = 0; b < AMYX_DSP_NUM_IN; b++) {
+        if (m & AMYX_DSP_BUS(b))
+            for (uint32_t i = 0; i < DSP_B; i++)
+                if (io->in[b][i] != 0.0f) { s->silent_no[2]++; return false; }
+    }
+    if (!p->is_silent(s->mem, DSP_B)) { s->silent_no[3]++; return false; }
+    return true;
+}
+
 // D O bgsync=1 (debug): the executing thread runs background() to completion before the block, as
 // the host emulation does (the dsp_bg task skips the slot then). No bg_hold juggling: in bgsync mode
 // the dsp_bg task never enters the slot, so nothing can be busy.
@@ -329,8 +348,13 @@ static void sp_post(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t seq) {
     sp_ctx_t *c = &s->sp->ctx;
     if (s->sp->reset) sp_stats_reset(s);
     sp_wait_pending(s);
+    uint32_t qt0 = s->qt;
     drain(s, io->frame);
     bg_sync_run(s);
+    if (s->fade == 1.0f && !s->bypass && !s->autob && s->state == SL_ACTIVE && silent_ok(s, io, qt0)) {
+        s->silent_this = 1;   // nothing posted; run_slot skips the block (unless events arrive meanwhile)
+        return;
+    }
     c->io = *io;
     __atomic_store_n(&c->arm, seq, __ATOMIC_RELEASE);
     c->t_post = esp_timer_get_time();
@@ -471,7 +495,10 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
     s->fade = f1;
     bool posted = s->v6 && s->sp->posted;
     if (s->v6 && !posted) sp_wait_pending(s);   // ordering rule (serial after a late part)
+    uint32_t qt0 = s->qt;
     if (!posted) drain(s, io->frame);
+    bool pre_silent = s->silent_this;
+    s->silent_this = 0;
     if (f0 == 0.0f && f1 == 0.0f) {
         // fully bypassed: no processing
         if (posted) {   // posted before the bypass took effect: complete, discard
@@ -510,7 +537,13 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
         mtr_update(s, 1, blk_peak(mr));
     }
     uint32_t c0 = esp_cpu_get_cycle_count();
-    if (posted) sp_finish(s, io, blk & 0xFFFFFF);
+    bool skip = false;
+    if (!posted && !fading) {   // is_silent: the split check ran at the block start (pre_silent)
+        if (pre_silent) skip = s->qt == qt0;   // no events arrived since
+        else skip = silent_ok(s, io, qt0);
+    }
+    if (skip) s->silent_skips++;
+    else if (posted) sp_finish(s, io, blk & 0xFFFFFF);
     else s->pl->process(s->mem, io);   // also split=off / serial: process() == the split path
     uint32_t dc = esp_cpu_get_cycle_count() - c0;
     if (fading) {

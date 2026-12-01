@@ -324,7 +324,9 @@ static uint32_t measure(dsp_slot_t *s) {
     // background() here (control task) is safe; a tick every 4 blocks keeps core 0's I2C fed.
     if (s->pl->background) {
         memset(in, 0, sizeof(in));
-        for (uint32_t b = 0; b < s->pl->swap_blocks + 4; b++) {
+        uint32_t wb = s->pl->api_version >= 7 && s->pl->swap_frames ? (s->pl->swap_frames + DSP_B - 1) / DSP_B
+                                                                    : s->pl->swap_blocks;
+        for (uint32_t b = 0; b < wb + 4; b++) {
             for (int g = 0; g < 64 && s->pl->background(s->mem); g++) {
                 if ((g & 3) == 3) vTaskDelay(1);
             }
@@ -478,6 +480,9 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->last = s->max = s->overs = s->consec = s->misses = s->autocount = 0;
     s->h_reset = 1;
     s->frames_load = s->frames_reset = 0;
+    s->silent_skips = 0;
+    memset(s->silent_no, 0, sizeof(s->silent_no));
+    s->silent_this = 0;
     s->stream0_y = -1;
     s->marker_y = -1;
     s->ym_pending = 0;
@@ -1142,6 +1147,8 @@ static void slot_text(int i, char *out, size_t outlen) {
            (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
            (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
            (unsigned long)sw, (unsigned long)late, s->measure);
+    APPEND(",silent=%lu,silent_no=%lu/%lu/%lu/%lu", (unsigned long)s->silent_skips, (unsigned long)s->silent_no[0],
+           (unsigned long)s->silent_no[1], (unsigned long)s->silent_no[2], (unsigned long)s->silent_no[3]);
     APPEND(",frames_load=%llu,frames_reset=%llu,reset_at=%lld,stream0_y=%lld,marker_y=%lld,reset_frame=%lld,s0_frame=%lld",
            (unsigned long long)frames_snap.load[i], (unsigned long long)frames_snap.reset[i], (long long)s->reset_at,
            (long long)s->stream0_y, (long long)s->marker_y, (long long)s->reset_frame, (long long)s->s0_slot_frame);
