@@ -770,7 +770,8 @@ without a display (no video subsystem).
 - Results: 10-min 4-ch soak clean, restart 6/6; six logue units + EQ at 54%; logue units native (waves 439.97 Hz; pluck no longer 147 cents flat as at 44.1k).
 - Quality through the analog loop: **48k THD+N −63.5 dB / noise −91.9 dBFS vs 44.1k −63.6 / −91.0**, so no visible jitter sidebands.
 - **48 kHz is the default** (user decision); 44.1k stays as a build option, byte-identical to before.
-- **Open:** S/PDIF out unverified at 48k; a DAC-only measurement via the Scarlett (optional); runtime switching of both rates via one UAC2 clock (optional). |
+- **S/PDIF out verified at 48k (2026-12-01):** the DIT mirrors the DAC; a Scarlett 18i20 locks to it (clock source S/PDIF, Sync Locked), level exact (-12 dBFS tone), THD+N -84 dB, idle data noise about -90 dBFS RMS (to check: dither or a routed input), one phase step 1.1 s after playback start (likely the USB OUT start adjustment, not S/PDIF).
+- **Open:** a DAC-only measurement via the Scarlett (optional); runtime switching of both rates via one UAC2 clock (optional). |
 | **4f. MI-based plugins: macro oscillator (Plaits) and modal resonator (Rings)** ✅ (2026-11-29; modal_res headroom pending) | Native `amyx_dsp` plugins from Mutable Instruments' MIT code (pichenettes/eurorack + stmlib), fetched at pinned commits like the logue sources (NOTICE, not vendored), with no MI trademarks in plugin names (e.g. `macro_osc`, `modal_res`). They use the full I/O that logue can't offer:
 - **Plaits:** all models and params; V/oct via notes; timbre/morph/FM modulation from CV in 1/2 or MIDI; trigger/level from note-on/velocity; main/aux → DAC L/R or USB IN.
 - **Rings:** structure/brightness/damping/position/frequency/model/polyphony; exciter from ADC or USB OUT; strum from notes/triggers; odd/even → stereo.
