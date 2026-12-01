@@ -22,7 +22,7 @@ extern "C" {
 #define AMYX_DSP_API_VERSION 7u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
                                   // 4: background; 5: get_param, bus masks, param groups, latency;
                                   // 6: voice-parallel parts (num_parts, process_part, process_mix)
-                                  // 7: swap_frames, is_silent
+                                  // 7: swap_frames, is_silent, bus_in_now
 // Hosts must accept api_version 2..7 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
@@ -31,7 +31,7 @@ extern "C" {
 //           `get_param`, `bus_in`, `bus_out`, `latency` appended to the descriptor
 //   5 -> 6: `max_parts`, `part_channels`, `part_extra_frames`, `num_parts`, `process_part`,
 //           `process_mix` appended to the descriptor
-//   6 -> 7: `swap_frames`, `is_silent` appended to the descriptor
+//   6 -> 7: `swap_frames`, `is_silent`, `bus_in_now` appended to the descriptor
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -295,6 +295,12 @@ typedef struct amyx_dsp_plugin {
     //   background swap is never silent, so skipped frames don't affect swap timing.
     //   NULL = never skipped.
     int (*is_silent)(void *mem, uint32_t n);
+    // bus_in_now(mem): the busses the plugin reads with its current settings (the bus_in bit
+    //   layout; a subset of bus_in), e.g. modal_res: only the exciter it is set to (ADC L, USB OUT
+    //   3+4, or none for the internal exciter). A pure query on the process() thread, called by hosts
+    //   that skip (is_silent) to decide which inputs must be zero, right before the block. Busses
+    //   outside it must not affect the output. NULL = bus_in.
+    uint32_t (*bus_in_now)(void *mem);
 } amyx_dsp_plugin_t;
 
 #define AMYX_DSP_MAX_PARTS 8

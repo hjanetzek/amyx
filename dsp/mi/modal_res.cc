@@ -882,6 +882,15 @@ int is_silent(void *mem, uint32_t n)
            (int)s->p[P_ROUTE] == 0;   // insert / USB IN routes overwrite their bus: never silent
 }
 
+// API v7: the busses the current exciter setting reads (bus_in: all three)
+uint32_t bus_in_now(void *mem)
+{
+    int exc = (int)st(mem)->p[P_EXCITER];
+    return exc == 0 ? AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L)
+           : exc == 1 ? AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_4)
+                      : 0u;   // internal exciter: no input
+}
+
 void thaw(St *s)   // any event or control call
 {
     s->quiescent.store(false, std::memory_order_relaxed);
@@ -1111,4 +1120,5 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     process_mix,
     (uint32_t)kSwapFrames,   // API v7: swaps by frames (any host block size)
     is_silent,
+    bus_in_now,
 };

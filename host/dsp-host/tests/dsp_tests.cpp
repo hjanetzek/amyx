@@ -570,6 +570,81 @@ static void test_no_cv_in(const std::vector<const amyx_dsp_plugin_t *> &list)
     }
 }
 
+// API v7 bus_in_now: busses outside what the plugin says it reads now don't affect its output
+// (noise on them vs silence), for each value of every stepped param that changes bus_in_now
+// (modal_res: exciter ADC L / USB 3+4 / internal), with music on the busses it does read
+static void test_bus_in_now(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *p : list) {
+        if (p->api_version < 7 || !p->bus_in_now)
+            continue;
+        for (uint32_t pi = 0; pi < p->num_params; pi++) {
+            const amyx_dsp_param_t &q = p->params[pi];
+            if (!(q.flags & AMYX_DSP_PARAM_STEPPED) || (q.flags & AMYX_DSP_PARAM_OUTPUT) || q.max - q.min > 16)
+                continue;
+            // only params that change the answer
+            Inst probe;
+            inst_init(probe, p);
+            std::vector<uint32_t> ans;
+            for (int v = (int)q.min; v <= (int)q.max; v++) {
+                p->set_param(probe.mem.data(), pi, (float)v);
+                ans.push_back(p->bus_in_now(probe.mem.data()));
+            }
+            bool varies = false;
+            for (auto a : ans)
+                varies |= a != ans[0];
+            if (!varies)
+                continue;
+            for (int v = (int)q.min; v <= (int)q.max; v++) {
+                std::vector<float> out[2];
+                uint32_t mask = 0;
+                for (int noisy = 0; noisy < 2; noisy++) {
+                    Inst x;
+                    inst_init(x, p);
+                    p->set_param(x.mem.data(), pi, (float)v);
+                    inst_bg(x);
+                    mask = p->bus_in_now(x.mem.data()) & ~AMYX_DSP_BUS_NONE;
+                    uint32_t rng = 4242u;
+                    for (int b = 0; b < 600; b++) {
+                        if (b % 150 == 0 && p->note_on)
+                            p->note_on(x.mem.data(), (uint8_t)(48 + b / 150 * 5), 0.8f);
+                        static float in[AMYX_DSP_NUM_IN][32], o[AMYX_DSP_NUM_OUT][32];
+                        for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+                            for (int i = 0; i < 32; i++) {
+                                rng = rng * 1664525u + 1013904223u;
+                                float noise = (float)((int32_t)rng >> 8) * (0.3f / 8388608.0f);
+                                in[k][i] = (mask & (1u << k)) ? 0.5f * sig_music((size_t)b * 32 + (size_t)i, k)
+                                                              : (noisy ? noise : 0.0f);
+                            }
+                        memset(o, 0, sizeof o);
+                        amyx_dsp_io_t io;
+                        memset(&io, 0, sizeof io);
+                        for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+                            io.in[k] = in[k];
+                        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                            io.out[k] = o[k];
+                        io.cv_out[0] = io.cv_out[1] = NAN;
+                        io.n = 32;
+                        io.frame = (uint64_t)b * 32;
+                        p->process(x.mem.data(), &io);
+                        if (p->background)
+                            inst_bg(x);
+                        for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                            out[noisy].insert(out[noisy].end(), o[k], o[k] + 32);
+                    }
+                }
+                size_t diff = 0;
+                for (size_t i = 0; i < out[0].size(); i++)
+                    diff += memcmp(&out[0][i], &out[1][i], 4) != 0;
+                char d[160];
+                snprintf(d, sizeof d, "%s=%d (bus_in_now 0x%x): %zu differing samples with noise on the other busses",
+                         q.name, v, mask, diff);
+                check(diff == 0, p->name, "bus_in_now: undeclared busses don't affect the output (API v7)", d);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<const amyx_dsp_plugin_t *> list;
@@ -606,6 +681,7 @@ int main(int argc, char **argv)
     test_mi(list);
     test_is_silent(list);
     test_no_cv_in(list);
+    test_bus_in_now(list);
     for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
         test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);
