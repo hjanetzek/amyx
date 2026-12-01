@@ -232,7 +232,7 @@ if(AMYX_DSP_REALTIME)
   if(NOT TARGET amyx)
     message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from tools/amyboard-usbif (or -DAMYX_DSP_REALTIME=OFF)")
   endif()
-  add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp src/metric.cpp)
+  add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp src/metric.cpp src/trender.cpp)
   target_include_directories(amyx-dsp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2)
   # profiles/ and the stimulus scripts (4g); overridable with --dsp-dir
   target_compile_definitions(amyx-dsp PRIVATE AMYX_DSP_DIR="${DSP_DIR}")

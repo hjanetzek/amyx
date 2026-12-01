@@ -10,6 +10,7 @@
 #include "profile.hpp"
 #include "lv2gen.hpp"
 #include "metric.hpp"
+#include "trender.hpp"
 #include "schedule.hpp"
 #include "slot_host.hpp"
 #include "wav.hpp"
@@ -90,6 +91,8 @@ static void usage()
         "  bench    --stimulus [-p P...] [--calib F]      the profile stimulus on the host, next to the board profile\n"
         "  render   -p P... | --all  --out FILE|DIR [--seconds S]   the profile stimulus rendered to WAV (deterministic)\n"
         "  diff     REF.wav TEST.wav [-v]                  deviation metrics: null residual, 1/3-oct bands, loudness, centroid, sanity\n"
+        "  trender  PLUGIN [BLOCKS] [split=1] [notes=P] [PARAM=V...] [--out F.wav] | trender fp [N]   the board's D T\n"
+        "           test render on the host (same hashes; --out = what `amyx-test dsp capture` reads back)\n"
         "  lv2      --out DIR [--no-cv-params] [PLUGIN...]  LV2 bundle TTL (4h); binaries: the lv2_<name> targets\n"
         "  check    [PLUGIN...] [--calib esp_cycles.txt]   pass/warn/fail report: stability, block size,\n"
         "           denormals, settle profile, libm calls per block, worst block, ESP estimate\n"
@@ -918,6 +921,11 @@ static size_t cmp_pre() { return g_sr * 3 / 10; }
 static size_t cmp_marker() { return g_sr / 10; }
 const float kCmpMarkerAmp = 0.5f;
 static long g_marker_lag = -1;
+// the marker's response onset in the capture when the chain filters it (-1: plain or not found);
+// first sample above kCmpOnsetThr (3 S16 LSB) on either channel
+static long g_marker_onset = -1;
+const float kCmpOnsetThr = 3.0f / 32768.0f;
+const int kCmpPresetSettleMs = 800;   // after a preset: parameter transitions done before the reset
 
 static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector<float> &dl, std::vector<float> &dr)
 {
@@ -937,7 +945,7 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
     bool use34 = im[0] == AMYX_DSP_IN_USB_3;
     amyx::AudioSettings saved = ctl.audio();
     std::vector<int> loaded;
-    bool ok = true;
+    bool ok = true, preset_settle = false;
     try {
         ctl.audio_set("mix=usb_only;ch34=off");
         ctl.dsp_options("cap=dac");
@@ -968,6 +976,19 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                     if (pr == sl.p->preset_name(k))
                         idx = (int)k;
                 ctl.dsp_preset((int)i, idx >= 0 ? idx : atoi(pr.c_str()));
+                // the host applies the preset right after init, then the --set values; the board's
+                // D K is an event some blocks after the load (the init options came first): re-send
+                // the --set values after it (host order), and let parameter smoothing settle before
+                // the reset (preset_settle below), so the state at the reset doesn't depend on when
+                // the preset landed
+                for (auto &st : o.sets) {
+                    std::string sn, pa;
+                    size_t eq = st.second.find('=');
+                    split_slot_param(st.second.substr(0, eq), &sn, &pa);
+                    if (probe.find_slot(sn) == (int)i)
+                        ctl.dsp_set((int)i, pa, strtod(st.second.c_str() + eq + 1, nullptr));
+                }
+                preset_settle = true;
             }
             printf("board slot %zu: %s\n", i, r.c_str());
         }
@@ -1002,6 +1023,8 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                         capr.push_back((float)in[2 * i + 1] / 32768.0f);
                     }
                 });
+        if (preset_settle)   // smoothing (e.g. biquad_eq: 20 ms one-pole, snaps after ~0.25 s)
+            std::this_thread::sleep_for(std::chrono::milliseconds(kCmpPresetSettleMs));
         for (int sl : loaded)
             ctl.dsp_reset(sl);   // defined state (tails, LFOs) right before the signal, as the host's init
         ctl.dsp_reset_stats();
@@ -1057,12 +1080,21 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
         dr = capr;
         // the marker: the first capture sample near kCmpMarkerAmp (the plugin is silent before the
         // signal; the dry route passes the marker unchanged)
+        // it must be the capture's first non-silent sample: a plugin on the dry route (an insert EQ)
+        // filters it, and a search for ~kCmpMarkerAmp anywhere would then hit the signal. Otherwise
+        // its onset is kept (g_marker_onset) and placed against the host's own marker response
         g_marker_lag = -1;
+        g_marker_onset = -1;
         for (size_t i = 0; i < dl.size() && i < pre + (size_t)g_sr; i++)
-            if (fabsf(dl[i] - kCmpMarkerAmp) < 0.01f && fabsf(dr[i] - kCmpMarkerAmp) < 0.01f) {
-                g_marker_lag = (long)pre + (long)i - (long)mk;
-                printf("marker at capture frame %zu: stream -> capture offset %ld, signal lag %ld\n", i,
-                       (long)i - (long)mk, g_marker_lag);
+            if (std::max(fabsf(dl[i]), fabsf(dr[i])) > kCmpOnsetThr) {
+                if (fabsf(dl[i] - kCmpMarkerAmp) < 0.01f && fabsf(dr[i] - kCmpMarkerAmp) < 0.01f) {
+                    g_marker_lag = (long)pre + (long)i - (long)mk;
+                    printf("marker at capture frame %zu: stream -> capture offset %ld, signal lag %ld\n", i,
+                           (long)i - (long)mk, g_marker_lag);
+                } else {
+                    g_marker_onset = (long)i;
+                    printf("marker filtered by the chain: response onset at capture frame %zu (placed against the host's)\n", i);
+                }
                 break;
             }
         printf("captured %zu frames from the board (cap=dac)\n", dl.size());
@@ -1131,8 +1163,9 @@ static int cmd_compare(const Opts &o)
     // busses (USB OUT 1/2, or 3/4 for fx)
     // reset_at >= 0: reset() every slot at that frame (as the board's D Z before the signal), so
     // free-running state (oscillator phases, LFOs, swap timing) matches when X/Y are exact
+    // keep: output frames kept before the signal (from preroll - keep)
     auto run_host = [&](uint32_t n, size_t preroll, std::vector<float> &l, std::vector<float> &r, long reset_at = -1,
-                        long marker_at = -1) {
+                        long marker_at = -1, size_t keep = 0) {
         SlotHost h((float)g_sr, n);
         add_plugins(h, o);
         Schedule sc;
@@ -1158,8 +1191,8 @@ static int cmd_compare(const Opts &o)
                 op[k] = ob[(size_t)k].data() + pos;
             h.process_block(ip, op, (uint32_t)std::min<size_t>(n, tot - pos));
         }
-        l.assign(ob[AMYX_DSP_OUT_DAC_L].begin() + (long)preroll, ob[AMYX_DSP_OUT_DAC_L].end());
-        r.assign(ob[AMYX_DSP_OUT_DAC_R].begin() + (long)preroll, ob[AMYX_DSP_OUT_DAC_R].end());
+        l.assign(ob[AMYX_DSP_OUT_DAC_L].begin() + (long)(preroll - keep), ob[AMYX_DSP_OUT_DAC_L].end());
+        r.assign(ob[AMYX_DSP_OUT_DAC_R].begin() + (long)(preroll - keep), ob[AMYX_DSP_OUT_DAC_R].end());
         for (auto &x : l) x = q16(x);
         for (auto &x : r) x = q16(x);
     };
@@ -1213,6 +1246,18 @@ static int cmd_compare(const Opts &o)
         std::vector<float> l, r;
         const long pre = (long)cmp_pre();
         run_host(o.n, (size_t)(bfx + bfy + pre), l, r, bfx, o.self_test ? -1 : bfx + bfy + (long)cmp_marker());
+        if (g_marker_lag < 0 && g_marker_onset >= 0 && !o.self_test) {
+            // the filtered marker: the host's response onset from the stream start (same chain, same
+            // X/Y; output kept from the stream's frame 0) -> signal lag = pre + board onset - host onset
+            std::vector<float> ml, mr;
+            run_host(o.n, (size_t)(bfx + bfy + pre), ml, mr, bfx, bfx + bfy + (long)cmp_marker(), (size_t)pre);
+            for (size_t i = 0; i < ml.size() && i < (size_t)pre; i++)
+                if (std::max(fabsf(ml[i]), fabsf(mr[i])) > kCmpOnsetThr) {
+                    g_marker_lag = pre + g_marker_onset - (long)i;
+                    printf("  host marker response onset at stream frame %zu: signal lag %ld\n", i, g_marker_lag);
+                    break;
+                }
+        }
         long bl = g_marker_lag >= 0 && !o.self_test ? g_marker_lag : best_lag2(mono(l, r), mono(dl, dr));
         if (getenv("AMYX_CMP_LAG"))   // debug: force the lag
             bl = atol(getenv("AMYX_CMP_LAG"));
@@ -1690,6 +1735,12 @@ int main(int argc, char **argv)
         }
         if (cmd == "diff")
             return cmd_diff(o.pos, o.verbose);
+        if (cmd == "trender") {
+            std::vector<std::string> a = o.plugins;   // -p PLUGIN also works
+            for (auto &x : o.pos)
+                a.push_back(x);
+            return cmd_trender(a, o.out.empty() ? o.out_profile : o.out);
+        }
         if (cmd == "profile" || (cmd == "bench" && o.stimulus) || cmd == "render") {
             ProfileOpts po;
             po.plugins = o.plugins;

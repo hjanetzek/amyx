@@ -66,6 +66,24 @@ Non-strict builds aren't bit-exact. They exist to measure the deviation:
   full report.
 - `compare --metric` computes the same metrics for board against host strict, on compare's
   sample-aligned capture.
+- `amyx-dsp trender PLUGIN BLOCKS [split=1] [notes=P] [PARAM=V...] [--out F.wav]` is the host
+  twin of the board's `D T` test render: the same scratch instance, input, note pattern,
+  synchronous `background()` and FNV-1a hashes, so its reply equals the board's. The
+  `--out` file matches what `amyx-test dsp capture PLUGIN BLOCKS ... --out` reads back, so
+  `amyx-dsp diff host.wav board.wav` compares the two directly. `trender fp [N]` is the twin of
+  `D T fp`, the libm/FPU hashes. Keep it in step with `test_cmd()` in `dsp_host_ctl.c`.
+
+compare details that matter for the metric:
+- **Alignment:** the stream marker on USB OUT 1/2 normally reaches the capture unchanged (the dry
+  route). An insert on the DAC filters it, e.g. `biquad_eq`. compare then takes the marker
+  response's onset (the first sample above 3 LSB) and places it against the host's own response
+  to the marker.
+- **Presets:** the board applies a `-p name:preset` (D K) some blocks after the load. compare
+  re-sends the slot's `--set` values after it, so the order matches the host (preset, then sets),
+  and waits 0.8 s before the reset, so parameter smoothing has settled.
+- **Strict residual:** the remaining strict difference for `biquad_eq:smile`/`telephone` is a
+  sparse 1-LSB rounding residual, which is "inaudible (null)". It comes from libm (glibc vs
+  newlib, in the coefficient design's `powf`/`sinf`/`cosf`), not from the protocol.
 
 The metrics:
 - **Null residual:** peak and RMS of test − ref in dBFS, and its RMS relative to the signal.
