@@ -50,7 +50,11 @@ static volatile uint32_t snap_req, snap_ack;
 // USB OUT stream position (exact compare Y): the bus frame / stream index of the first data block
 static bool s0_known;
 static uint64_t s0_frame;
-static uint32_t s0_idx, last_idx, last_got;
+uint32_t s0_idx;
+int32_t usb_out_marker = -1;
+static uint64_t ym_frame;   // bus frame of the block holding the marker
+static uint32_t ym_off;     // its offset in that block   // debug: stream index of the first USB OUT 1 sample == 0.5 (compare's marker)
+static uint32_t last_idx, last_got;
 static uint32_t st_pads, st_pad_frames, st_pad_first, st_skips, st_skip_frames, st_skip_first;
 static dsp_frames_snap_t snap;
 static float cv_last_out[2] = { NAN, NAN };
@@ -441,6 +445,10 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
             }
         __atomic_store_n(&s->bg_hold, 0, __ATOMIC_SEQ_CST);
     }
+    if (s->ym_pending && io->frame == ym_frame) {   // anchored on the marker sample itself
+        s->marker_y = (int64_t)s->frames_reset + ym_off;
+        s->ym_pending = 0;
+    }
     if (s->y_pending && io->frame == s0_frame) {
         s->stream0_y = (int64_t)s->frames_reset - (int64_t)s0_idx;
         s->s0_slot_frame = (int64_t)io->frame;
@@ -579,9 +587,10 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     uint32_t pos_got, pos_idx = usb_audio_out_pos(&pos_got);
     if (alt && !usb_alt_last) {   // a new playback stream
         usb_out_frames = 0;
+        usb_out_marker = -1;
         s0_known = false;
         st_pads = st_pad_frames = st_pad_first = st_skips = st_skip_frames = st_skip_first = 0;
-        for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].stream0_y = -1;
+        for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].stream0_y = dsp_slot[i].marker_y = -1;
     }
     usb_alt_last = alt;
     usb_out_frames += got_out;
@@ -602,6 +611,16 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
             st_pads++;
             st_pad_frames += DSP_B - pos_got;
         }
+        if (usb_out_marker < 0)
+            for (uint32_t i = 0; i < pos_got; i++)
+                if (bin[AMYX_DSP_IN_USB_1][i] == 0.5f) {
+                    usb_out_marker = (int32_t)(pos_idx + i);
+                    ym_frame = frame_ctr;
+                    ym_off = i;
+                    for (int q = 0; q < DSP_SLOTS; q++)
+                        if (dsp_slot[q].state == SL_ACTIVE) dsp_slot[q].ym_pending = 1;
+                    break;
+                }
         last_idx = pos_idx;
         last_got = pos_got;
     } else if (alt && s0_known) {   // streaming, but no data this block

@@ -211,6 +211,9 @@ static volatile uint32_t out_gen;   // bumped on every OUT stream start (consume
 // trims, drop-alls and overrun-dropped packets are accounted for by the ring indices themselves)
 static volatile uint32_t out_head_base;
 static uint32_t out_pop_idx, out_pop_got;
+// stream-start diagnostics (since the last OUT stream start): frames dropped by the consumer's
+// gen resync, trimmed to the prefill, dropped by ring overruns; packets before the first pop
+static uint32_t sd_dropall, sd_trim, sd_overrun, sd_pkts, sd_first_pop_seen;
 static volatile uint32_t in_gen;    // bumped on every IN stream start (ISR resyncs)
 static int32_t in_last_fn = -1;     // USB frame of the previous IN/OUT completion (ISR)
 static int32_t out_last_fn = -1;
@@ -577,12 +580,14 @@ bool amyx_iso_xfer_isr(uint8_t rhport, uint8_t ep_addr, uint8_t const *data, uin
         usb_audio_trace_t *t = trace_pre(0, fn, &DWC2_DOEPCTL(AMYX_EP_AUDIO_OUT & 0x0F), inc);
 
         count_out_packet(len);
+        if (!sd_first_pop_seen) sd_pkts++;
         uint8_t fb = out_frame_bytes;
         uint32_t frames = len / fb;
         if (frames) {
             if (OUT_RING_N - ring_fill(&out_ri) < frames) {
                 stats.out_overruns++;
                 stats.out_dropped_frames += frames;
+                sd_overrun += frames;
             } else if (fb == 8) {
                 ring_write64(out_ring, OUT_RING_N, &out_ri, data, frames);
             } else {
@@ -671,6 +676,7 @@ static uint32_t out_consume_block(void) {
     if (!out_isr_active) {
         out_playing = false;
         if (ring_fill(&out_ri)) {
+            sd_dropall += ring_fill(&out_ri);
             ring_drop_all(&out_ri);
         }
         stats.out_ring_fill = 0;
@@ -678,6 +684,7 @@ static uint32_t out_consume_block(void) {
     }
     if (out_seen_gen != out_gen) {
         out_seen_gen = out_gen;
+        sd_dropall += ring_fill(&out_ri);
         ring_drop_all(&out_ri);
         out_playing = false;
     }
@@ -696,6 +703,7 @@ static uint32_t out_consume_block(void) {
         if (excess) {
             __atomic_store_n(&out_ri.tail, out_ri.tail + excess, __ATOMIC_RELEASE);
             stats.out_trim_frames += excess;
+            if (!sd_first_pop_seen) sd_trim += excess;
             fill = cfg.out_prefill;
         }
         out_playing = true;
@@ -710,6 +718,7 @@ static uint32_t out_consume_block(void) {
     uint32_t got = fill < BLOCK_FRAMES ? fill : BLOCK_FRAMES;
     out_pop_idx = out_ri.tail - out_head_base;
     out_pop_got = got;
+    if (got) sd_first_pop_seen = 1;
     ring_read64(out_ring, OUT_RING_N, &out_ri, frame4_buf, got);
     stats.out_played_frames += got;
     if (got < BLOCK_FRAMES) {
@@ -866,6 +875,10 @@ uint32_t usb_audio_block_usb(const uint32_t **ch12, const uint32_t **ch34) {
 uint32_t usb_audio_out_pos(uint32_t *got) {
     *got = out_pop_got;
     return out_pop_idx;
+}
+
+void usb_audio_stream_diag(uint32_t d[5]) {
+    d[0] = sd_dropall; d[1] = sd_trim; d[2] = sd_overrun; d[3] = sd_pkts; d[4] = out_head_base;
 }
 
 uint8_t usb_audio_alt_out(void) {
@@ -1037,6 +1050,7 @@ static void set_stream(uint8_t itf, uint8_t alt) {
             out_last_fn = -1;
             DWC2_GINTSTS = GINTSTS_INCOMPISOOUT;
             out_head_base = out_ri.head;
+            sd_dropall = sd_trim = sd_overrun = sd_pkts = sd_first_pop_seen = 0;
             out_gen++;
             out_isr_active = true;
             portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);

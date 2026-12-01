@@ -127,6 +127,8 @@ typedef struct {
     uint64_t frames_load, frames_reset;
     int64_t reset_frame;        // io->frame (bus frame) of the block where the last reset was applied
     int64_t s0_slot_frame;      // io->frame of the block in which stream0_y was taken
+    int64_t marker_y;           // frames_reset when the first USB OUT 1 sample == 0.5 (compare's marker) was the input
+    volatile uint8_t ym_pending;
     int64_t reset_at;           // frames_load when the last reset() was applied (exact compare X; -1 none)
     int64_t stream0_y;          // frames_reset when USB OUT stream frame 0 was (or would have been) the
                                 // slot's input (exact compare Y; -1 = unknown / no stream since load)

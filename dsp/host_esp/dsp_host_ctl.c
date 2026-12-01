@@ -479,6 +479,8 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->h_reset = 1;
     s->frames_load = s->frames_reset = 0;
     s->stream0_y = -1;
+    s->marker_y = -1;
+    s->ym_pending = 0;
     s->reset_at = -1;
     s->y_pending = 0;
     s->h_miss = 0;
@@ -816,6 +818,22 @@ static int slot_arg(const char **t, char *out, size_t outlen) {
     return (int)k;
 }
 
+// per-plugin FP modes (generated amyx_dsp_fp.c from fp_modes.txt): unit = name without "_<n>"
+extern const char *const amyx_dsp_fp_global, *const amyx_dsp_fp_default, *const amyx_dsp_fp_shared;
+extern const char *const amyx_dsp_fp_units[][2];
+static const char *plugin_fp_mode(const char *name) {
+    size_t l = strlen(name), u = l;
+    while (u > 0 && name[u - 1] >= '0' && name[u - 1] <= '9') u--;
+    if (u < l && u > 0 && name[u - 1] == '_') u--;   // instance suffix
+    else u = l;
+    for (int i = 0; amyx_dsp_fp_units[i][0]; i++)
+        if (strlen(amyx_dsp_fp_units[i][0]) == u && !strncmp(amyx_dsp_fp_units[i][0], name, u))
+            return amyx_dsp_fp_units[i][1];
+    for (uint32_t i = 0; i < N_BUILTINS; i++)   // built-ins (burn): compiled with the slot host
+        if (!strcmp(builtins[i]->name, name)) return amyx_dsp_fp_shared;
+    return amyx_dsp_fp_default;
+}
+
 static dsp_frames_snap_t frames_snap;   // D S: sampled once per request
 static int opt_int(const char *t, const char *key, int def);
 static int test_cmd(const char *t, char *out, size_t outlen);
@@ -1067,9 +1085,9 @@ static void slot_text(int i, char *out, size_t outlen) {
            (unsigned long)s->pl->swap_blocks, (unsigned long)s->bg_calls,
            (unsigned long)(s->bg_calls ? s->bg_cycles / s->bg_calls : 0), (unsigned long)s->bg_max,
            (unsigned long)sw, (unsigned long)late, s->measure);
-    APPEND(",frames_load=%llu,frames_reset=%llu,reset_at=%lld,stream0_y=%lld,reset_frame=%lld,s0_frame=%lld",
+    APPEND(",frames_load=%llu,frames_reset=%llu,reset_at=%lld,stream0_y=%lld,marker_y=%lld,reset_frame=%lld,s0_frame=%lld",
            (unsigned long long)frames_snap.load[i], (unsigned long long)frames_snap.reset[i], (long long)s->reset_at,
-           (long long)s->stream0_y, (long long)s->reset_frame, (long long)s->s0_slot_frame);
+           (long long)s->stream0_y, (long long)s->marker_y, (long long)s->reset_frame, (long long)s->s0_slot_frame);
     dsp_split_t *sp = s->v6 ? s->sp : NULL;
     if (sp) {   // split slots (4i): est = core 1's share (critical path), est0 = core 0's
         uint32_t nb = sp->n ? sp->n : 1;
@@ -1130,6 +1148,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                     if (p->bus_in || p->bus_out) APPEND(":bus=%lx/%lx", (unsigned long)p->bus_in, (unsigned long)p->bus_out);
                     if (p->latency) APPEND(":lat=%lu", (unsigned long)p->latency);
                 }
+                APPEND(":fp=%s", plugin_fp_mode(p->name));
                 if (pr)   // :prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block;
                 {         //  sp99 = the admission value: the stress-phase p99, or p99 when the profile has none)
                     APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
@@ -1140,10 +1159,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                                (unsigned long)pr->part_sp99, (unsigned long)pr->mix, (unsigned long)pr->mix_sp99);
                 }
             }
-#ifndef AMYX_DSP_FP_MODE_STR
-#define AMYX_DSP_FP_MODE_STR "strict"
-#endif
-            APPEND(";fp=%s", AMYX_DSP_FP_MODE_STR);   // the DSP code's FP mode (AMYX_DSP_FP_MODE)
+            APPEND(";fp=%s", amyx_dsp_fp_global);   // the build's AMYX_DSP_FP_MODE (table | strict | contract | fast)
             APPEND(";profiles=%s;wdelay=%d(%s)", amyx_dsp_profile_file[0] ? amyx_dsp_profile_file : "none",
                    dsp_worker_depth, dsp_wdelay_manual ? "manual" : "profile");
             APPEND(";slots=%d;block=%d;budget=%lu;mem=%u;mem_free=%u;fast=%u;fast_free=%u;psram=%d", DSP_SLOTS, DSP_B,
@@ -1196,6 +1212,12 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 slot_text(i, b, sizeof(b));
                 APPEND("%s%s", i ? ";" : "", b);
             }
+            { uint32_t d[5]; usb_audio_stream_diag(d);
+              extern uint32_t s0_idx;
+              extern int32_t usb_out_marker;
+              APPEND(";s0_idx=%lu;usb_out_marker=%ld", (unsigned long)s0_idx, (long)usb_out_marker);
+              APPEND(";usb_out_start=%lu:%lu:%lu:%lu:%lu", (unsigned long)d[0], (unsigned long)d[1], (unsigned long)d[2],
+                     (unsigned long)d[3], (unsigned long)d[4]); }
             APPEND(";worker_drops=%lu;worker_skips=%lu;worker_drop_frame=%llu;worker_skip_frame=%llu", (unsigned long)dsp_worker_drops,
                    (unsigned long)dsp_worker_skips, (unsigned long long)dsp_worker_drop_frame,
                    (unsigned long long)dsp_worker_skip_frame);

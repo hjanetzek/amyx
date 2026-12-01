@@ -186,6 +186,7 @@ uint8_t usb_audio_alt_out(void);   // the playback AS interface's alt setting (0
 // This block's USB OUT data: the stream index (frames since the OUT stream start) of its first
 // frame, and the frames taken (*got; the rest of the block is silence)
 uint32_t usb_audio_out_pos(uint32_t *got);
+void usb_audio_stream_diag(uint32_t d[5]);   // debug: dropall, trim, overrun frames, packets before the first pop, head base
 const uint32_t *usb_audio_block_in_frames(void);
 void usb_audio_set_in_hold(bool hold);
 void usb_audio_block_in_push(const uint32_t *frames);

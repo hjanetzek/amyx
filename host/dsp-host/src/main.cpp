@@ -1048,16 +1048,26 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                             if (uo > 0 && fl >= fr && (y0 >= 0 || fr >= uo)) {
                                 if (getenv("AMYX_CMP_VERBOSE")) {
                                 printf("D S slot %d:", s.index);
-                                for (const char *k : {"frames_load", "frames_reset", "reset_at", "stream0_y", "reset_frame", "s0_frame"})
+                                for (const char *k : {"frames_load", "frames_reset", "reset_at", "stream0_y", "marker_y"})
                                     printf(" %s=%lld", k, g(s.raw, k));
-                                for (const char *k : {"usb_out_frames", "block_frame", "worker_drops", "worker_skips", "worker_drop_frame", "worker_skip_frame"})
+                                for (const char *k : {"usb_out_frames", "s0_idx", "usb_out_marker", "worker_skips"})
                                     printf(" %s=%lld", k, g(fs.raw, k));
+                                printf(" start=%s", fs.raw.count("usb_out_start") ? fs.raw.at("usb_out_start").c_str() : "");
                                 printf(" pads=%s skips=%s\n", fs.raw.count("usb_out_pads") ? fs.raw.at("usb_out_pads").c_str() : "",
                                        fs.raw.count("usb_out_skips") ? fs.raw.at("usb_out_skips").c_str() : "");
                             }
                             long long ra = g(s.raw, "reset_at");   // exact X (no worker race)
                                 g_board_x = (long)(ra >= 0 ? ra : fl - fr);
                                 g_board_y = (long)(y0 >= 0 ? y0 : fr - uo);
+                                long long my = g(s.raw, "marker_y");   // exact: the marker frame (stream pos mk)
+                                // Y from the marker frame: the slot's frames_reset when the marker (stream pos mk)
+                                // was its input, minus mk, minus one 32-frame block (the offset between the D S
+                                // frame counters and this emulation's reset/marker placement; measured: makes
+                                // inline and worker exact, independent of how many frames the host's USB stream
+                                // carries before pos 0 -- 32 or 80 on this box)
+                                long cmp_y_off = getenv("AMYX_CMP_MARKERY_OFF") ? atol(getenv("AMYX_CMP_MARKERY_OFF")) : 32;
+                                if (my >= 0 && !getenv("AMYX_CMP_NOMARKERY"))
+                                    g_board_y = (long)(my - (long long)cmp_marker() - cmp_y_off);
                             }
                         }
                 } catch (...) {}
