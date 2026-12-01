@@ -3,7 +3,7 @@ import types
 
 import pytest
 
-from amyboard_ui import board as B
+from amyx_ui import board as B
 from fakeboard import FakeTransport
 
 

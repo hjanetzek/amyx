@@ -1,4 +1,4 @@
-// amyx_play -- template for a C++ program driving the AMYboard USB expander through libamyx.
+// amyx_play -- template for a C++ program driving the AMYboard (amyx firmware) through libamyx.
 //
 // Opens the first board (or the one given by serial/card id), plays a 440 Hz sine on OUT 1/2
 // and a 660 Hz sine on OUT 3/4 (the 4-channel alt setting; with the board's default ch34=amy

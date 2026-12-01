@@ -9,7 +9,7 @@ ApplicationWindow {
     id: win
     required property var app
     width: 1000; height: 640; visible: true
-    title: "AMYboard widgets"
+    title: "amyx widgets"
 
     header: ToolBar {
         RowLayout {

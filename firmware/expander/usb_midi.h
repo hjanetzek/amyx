@@ -1,14 +1,13 @@
-// usb_midi.h -- AMYboard USB expander mode: 3-cable USB-MIDI (Phase 2).
+// usb_midi.h -- amyx: 3-cable USB-MIDI (Phase 2).
 //
-// Only used when built with -DAMYBOARD_EXPANDER=1 (AMYBOARD_USB_EXPANDER).
 // Plain C (ESP-IDF).
 //
-//   cable 0 "AMYboard Synth": host <-> AMY (and the SysEx control channel)
+//   cable 0 "AMYboard Synth": the SysEx control channel (and notes forwarded to DSP slots)
 //   cable 1 "AMYboard DIN":   host <-> TRS MIDI jacks (UART1), thru
 //   cable 2 "AMYboard CV":    host <-> MIDI<->CV engine (cv_midi.c)
 
-#ifndef AMYBOARD_USB_MIDI_H
-#define AMYBOARD_USB_MIDI_H
+#ifndef AMYX_USB_MIDI_H
+#define AMYX_USB_MIDI_H
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -71,4 +70,4 @@ uint32_t usb_midi_send_stream(uint8_t cable, const uint8_t *bytes, uint32_t len)
 // loops them back.
 void cv_midi_rx_packet(const uint8_t packet[4]);
 
-#endif // AMYBOARD_USB_MIDI_H
+#endif // AMYX_USB_MIDI_H

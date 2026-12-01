@@ -12,7 +12,7 @@ import pytest
 if not os.environ.get("AMYX_UI_BOARD"):
     pytest.skip("set AMYX_UI_BOARD=1 to run against the board", allow_module_level=True)
 
-from amyboard_ui.board import BoardBackend  # noqa: E402
+from amyx_ui.board import BoardBackend  # noqa: E402
 
 USBIF = Path(__file__).resolve().parents[2]
 

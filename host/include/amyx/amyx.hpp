@@ -1,6 +1,6 @@
-// libamyx -- host library for the AMYboard USB expander (docs/plan.md §4).
+// libamyx -- the amyx host library for the AMYboard (docs/plan.md §4).
 //
-// The AMYboard in expander mode (caf0:4019) is a class-compliant USB device: UAC2 audio
+// The AMYboard with the amyx firmware (caf0:4019) is a class-compliant USB device: UAC2 audio
 // (playback 2 or 4 ch, capture 2 ch, S16_LE, 44100 Hz fixed, implicit feedback), USB-MIDI with
 // three cables (Synth, DIN, CV) and a CDC REPL (development only; libamyx never uses it). This
 // header is the umbrella: discovery here, audio in <amyx/audio.hpp>, MIDI in <amyx/midi.hpp>,

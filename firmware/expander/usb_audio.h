@@ -1,7 +1,5 @@
-// usb_audio.h -- AMYboard USB expander mode: UAC2 audio function.
+// usb_audio.h -- amyx: UAC2 audio function.
 //
-// Only used in the expander builds (amyx_port.h: -DAMYBOARD_EXPANDER=1, or the
-// native firmware with -DAMYX_NATIVE=1).
 // Shared between the descriptor (amyx_usb_desc.h / main/usb_glue.c), the class callbacks
 // (usb_audio.c) and the control channel (usb_midi.c).
 //
@@ -10,8 +8,8 @@
 // PCM9211 I2S input -> ring -> USB IN. The I2S clock is the master; the IN
 // packet size is steered from the IN ring level, and the host mirrors it on OUT.
 
-#ifndef AMYBOARD_USB_AUDIO_H
-#define AMYBOARD_USB_AUDIO_H
+#ifndef AMYX_USB_AUDIO_H
+#define AMYX_USB_AUDIO_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -192,4 +190,4 @@ void usb_audio_set_in_hold(bool hold);
 void usb_audio_block_in_push(const uint32_t *frames);
 void usb_audio_block_out_external(void);
 
-#endif // AMYBOARD_USB_AUDIO_H
+#endif // AMYX_USB_AUDIO_H

@@ -1,4 +1,4 @@
-// amyx-dsp -- host harness for AMYboard DSP slot plugins (amyx_dsp.h). See ../README.md.
+// amyx-dsp -- host harness for amyx DSP slot plugins (amyx_dsp.h). See ../README.md.
 //
 //   amyx-dsp list                                   registered plugins and their parameters
 //   amyx-dsp offline  -i in.wav -o out.wav -p PLUGIN... [options]
@@ -78,7 +78,7 @@ struct Opts {
 static void usage()
 {
     fprintf(stderr,
-        "amyx-dsp: host harness for AMYboard DSP slot plugins (amyx_dsp.h API v%u)\n"
+        "amyx-dsp: host harness for amyx DSP slot plugins (amyx_dsp.h API v%u)\n"
         "  list                                   plugins (static registry + .so), params, presets\n"
         "  offline  -i in.wav -o out.wav -p P [-p P...]   WAV -> slot chain -> WAV\n"
         "  realtime -p P... [--device amyboard|<RtAudio name substring>] [--midi-in amyboard|<port>]\n"

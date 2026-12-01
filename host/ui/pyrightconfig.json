@@ -1,5 +1,5 @@
 {
-  "include": ["amyboard_ui"],
+  "include": ["amyx_ui"],
   "extraPaths": ["../../../zynwidgets"],
   "pythonVersion": "3.11",
   "typeCheckingMode": "basic"

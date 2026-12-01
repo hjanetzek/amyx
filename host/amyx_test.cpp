@@ -1,4 +1,4 @@
-// amyx-test -- test and control tool for the AMYboard USB expander, a thin client of libamyx
+// amyx-test -- test and control tool for amyx (the AMYboard with the amyx firmware), a thin client of libamyx
 // (docs/plan.md §4.2, docs/usb_interface.md). Run without arguments for usage.
 #include <amyx/amyx.hpp>
 
@@ -1881,7 +1881,7 @@ static int cmd_monitor(Args &a)
 static void usage()
 {
     fprintf(stderr,
-        "amyx-test (libamyx %s): AMYboard USB expander test and control tool\n"
+        "amyx-test (libamyx %s): amyx test and control tool (AMYboard)\n"
         "common options: --board SERIAL|ID|INDEX  --midi auto|seq|rawmidi  --timeout MS\n"
         "  list      [--all] [--no-query] [--rtaudio]        boards, PCM, MIDI ports, firmware\n"
         "  info                                              firmware info (SysEx I)\n"

@@ -1,4 +1,4 @@
-# What could run in the native AMYboard firmware's DSP hook (besides AMY)
+# What could run in the amyx firmware's DSP hook (notes from the tulipcc phase)
 
 Research notes, 2026-11-29. Context: `firmware/` (Phase 4b part 1) runs
 TinyUSB UAC2 (4 OUT / 2 IN, S16), the stereo PCM9211 ADC and the PCM5101A DAC, 3 USB-MIDI

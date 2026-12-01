@@ -779,7 +779,7 @@ int cmd_profile(const ProfileOpts &o)
         char date[32];
         strftime(date, sizeof date, "%Y-%m-%d", localtime(&now));
         std::vector<std::string> hdr = {
-            "# AMYboard DSP plugin cost profile (docs/plan.md 4g): " + std::to_string(rate) + " Hz, block " +
+            "# amyx DSP plugin cost profile (AMYboard, ESP32-S3) (docs/plan.md 4g): " + std::to_string(rate) + " Hz, block " +
                 std::to_string(block) + " x " + std::to_string(dma) + " DMA, budget " + std::to_string((long)budget) +
                 " cycles/block (240 MHz)",
             "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "

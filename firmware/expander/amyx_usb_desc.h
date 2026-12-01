@@ -2,8 +2,8 @@
 // pieces for the firmware, byte-identical with the earlier tulipcc dev build's (hosts see
 // the same device).
 // Include after tusb.h, usb_audio.h and usb_midi.h.
-#ifndef AMYBOARD_AMYX_USB_DESC_H
-#define AMYBOARD_AMYX_USB_DESC_H
+#ifndef AMYX_AMYX_USB_DESC_H
+#define AMYX_AMYX_USB_DESC_H
 
 #define AMYX_STEREO (AUDIO_CHANNEL_CONFIG_FRONT_LEFT | AUDIO_CHANNEL_CONFIG_FRONT_RIGHT)
 // 4-ch OUT cluster as quad (FL FR BL BR = 0x33), so Linux doesn't map it as 3.1.
@@ -101,4 +101,4 @@ _Static_assert(AMYX_EP_SIZE == CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX && AMYX_EP_OUT4
     TUD_MIDI_DESC_EP(0x80 | (ep), epsize, AMYX_MIDI_CABLES), \
     TUD_MIDI_JACKID_OUT_EMB(1), TUD_MIDI_JACKID_OUT_EMB(2), TUD_MIDI_JACKID_OUT_EMB(3)
 
-#endif // AMYBOARD_AMYX_USB_DESC_H
+#endif // AMYX_AMYX_USB_DESC_H

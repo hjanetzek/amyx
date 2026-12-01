@@ -13,7 +13,7 @@
  * implicit-feedback IN EP was never iso-allocated nor assigned to ep_in and
  * nothing was ever transmitted.
  *
- * Changes vs upstream (all marked "AMYBOARD:"):
+ * Changes vs upstream (all marked "AMYX:"):
  *   - include "class/audio/audio_device.h" (file no longer lives next to it)
  *   - AUDIOD_IS_IN_DATA_EP(): IN data EP = usage 0 (data) OR 2 (implicit fb),
  *     used in audiod_open() (iso alloc + flow-control interval scan) and in
@@ -84,9 +84,9 @@
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
 
-#include "class/audio/audio_device.h" // AMYBOARD: was "audio_device.h"
+#include "class/audio/audio_device.h" // AMYX: was "audio_device.h"
 
-// AMYBOARD: an IN data endpoint is a pure data EP (usage 0) or a data EP that
+// AMYX: an IN data endpoint is a pure data EP (usage 0) or a data EP that
 // also serves as implicit feedback for the OUT stream (usage 2).
 #define AUDIOD_IS_IN_DATA_EP(_usage) ((_usage) == 0 || (_usage) == 2)
 
@@ -772,7 +772,7 @@ static bool audiod_rx_done_cb(uint8_t rhport, audiod_function_t* audio, uint16_t
 
 #if USE_LINEAR_BUFFER_RX
   // Data currently is in linear buffer, copy into EP OUT FIFO
-  // AMYBOARD: a zero-length iso OUT packet is legal (e.g. an implicit-feedback
+  // AMYX: a zero-length iso OUT packet is legal (e.g. an implicit-feedback
   // host mirroring a missed/empty IN packet); upstream's TU_VERIFY on the
   // 0-byte write returned before re-arming the EP, killing the OUT stream.
   if (n_bytes_received) {
@@ -1717,7 +1717,7 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
               }
   #endif
               // Data EP
-              // AMYBOARD: also accept implicit-feedback IN data EPs (usage 2)
+              // AMYX: also accept implicit-feedback IN data EPs (usage 2)
               if (desc_ep->bmAttributes.usage == 0 ||
                   (desc_ep->bmAttributes.usage == 2 && tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN))
               {
@@ -1777,7 +1777,7 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
             tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) p_desc;
             if (desc_ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS)
             {
-              if (AUDIOD_IS_IN_DATA_EP(desc_ep->bmAttributes.usage)) // AMYBOARD: was usage == 0
+              if (AUDIOD_IS_IN_DATA_EP(desc_ep->bmAttributes.usage)) // AMYX: was usage == 0
               {
                 if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN)
                 {
@@ -1982,7 +1982,7 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const * 
           usbd_edpt_clear_stall(rhport, ep_addr);
 
 #if CFG_TUD_AUDIO_ENABLE_EP_IN
-          if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN && AUDIOD_IS_IN_DATA_EP(desc_ep->bmAttributes.usage))   // Check if usage is data EP -- AMYBOARD: or implicit-fb data EP
+          if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN && AUDIOD_IS_IN_DATA_EP(desc_ep->bmAttributes.usage))   // Check if usage is data EP -- AMYX: or implicit-fb data EP
           {
             // Save address
             audio->ep_in = ep_addr;

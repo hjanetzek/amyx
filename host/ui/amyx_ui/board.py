@@ -1,4 +1,4 @@
-"""The board backend: AMYboard DSP slots over SysEx (docs/usb_interface.md §5b).
+"""The board backend: amyx DSP slots on the AMYboard over SysEx (docs/usb_interface.md §5b).
 
 BoardBackend owns one transport and one worker thread; every round trip runs there, so the
 ParamModel calls (get/set/monitors/note) never block the GUI:
@@ -139,7 +139,7 @@ class BoardBackend(Backend):
         self.rate = float(info.get("rate") or hg.get("rate") or 48000)   # I rate= (native), else D H
         self.block = int(self.list_globals.get("block", hg.get("block", 32)) or 32)
         self.status = {"total": None, "worker": None}
-        self._thread = threading.Thread(target=self._run, name="amyboard-board", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="amyx-board", daemon=True)
         self._thread.start()
 
     # ---- Backend
@@ -321,7 +321,7 @@ class BoardModel(BaseParamModel):
 
     def __init__(self, backend, slot, plugin, spec, ports, bundle_dir, chan, load_reply=""):
         base = base_name(plugin)
-        super().__init__(URI_BASE + base, f"AMYboard {spec.name or plugin} (slot {slot})", ports,
+        super().__init__(URI_BASE + base, f"{spec.name or plugin} (AMYboard slot {slot})", ports,
                          bundle_dir=bundle_dir, midi_chan=chan, rate=backend.rate)
         self.backend, self.slot, self.plugin, self.spec = backend, slot, plugin, spec
         self.load_reply = load_reply

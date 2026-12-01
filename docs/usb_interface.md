@@ -1,4 +1,4 @@
-# AMYboard as a USB audio/MIDI/CV interface (amyx firmware)
+# amyx: the AMYboard as a USB audio/MIDI/CV interface
 
 With the amyx firmware (`firmware/`) the AMYboard is a class-compliant USB device for a Linux
 host. A phone, an ODROID or a Raspberry Pi can then use it as:
@@ -9,6 +9,10 @@ host. A phone, an ODROID or a Raspberry Pi can then use it as:
   converter for the two CV outs and two CV ins;
 - a **DSP host**: up to 8 plugin slots (`dsp/`, the amyx_dsp ABI) on both cores;
 - a board that's **configured over MIDI SysEx**, with no REPL needed.
+
+It enumerates as an AMYboard (USB product "AMYboard", ALSA card `AMYboard`, MIDI ports
+"AMYboard Synth/DIN/CV"): the names describe the hardware, so existing udev/WirePlumber rules and
+host code keep working.
 
 The host needs no driver. Linux's `snd-usb-audio` binds the audio and MIDI functions. The
 reference host stack is RtAudio + RtMidi on ALSA, wrapped by **libamyx** and its tool
@@ -30,7 +34,7 @@ cd firmware
 idf.py -B build build                                                  # 32 x 4, 48 kHz
 idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build  # other block sizes
 esptool --chip esp32s3 -p /dev/ttyACM0 --before no-reset --after hard-reset \
-    write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyboard_native.bin
+    write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyx.bin
 ```
 
 - The app goes to `ota_0`. **Keep the stock AMYboard firmware in `ota_1` as a recovery image**
@@ -54,7 +58,7 @@ DTR/RTS sequence, or SysEx `B0`. The CDC port is a console: ESP log output, and 
 `info`, `stats [reset]`, `audio [k=v;...]`, `log <0..5>`, `reboot`, `bootloader`.
 Firmware specifics (compared with the earlier development build):
 
-- `I` reports `fw=amyboard-native ...;caps=rid,cv_in_cal,dsp;synth=none`.
+- `I` reports `fw=amyx ...;caps=rid,cv_in_cal,dsp;synth=none`.
 - DSP slots (§5b), with octal PSRAM for their memory.
 - `A`: only `mix=usb_only`; `ch34=amy` and the AMY mix modes are refused.
 - `M`: reports `din_to_synth=0;amy_to_din=0`; setting is refused (no synth). TRS MIDI in goes
@@ -362,7 +366,7 @@ request in flight per board.
 
 | cmd | args | reply |
 |---|---|---|
-| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` (native: `fw=amyboard-native ...;caps=rid,cv_in_cal,dsp;synth=none`) |
+| `I` | | `fw=amyboard-expander v5.4.1;date=...;mode=expander;part=ota_0;block=64;dma=4;cables=3;caps=rid,midi_route,cv_in_cal` (amyx: `fw=amyx ...;caps=rid,cv_in_cal,dsp;synth=none`; the example before it is the earlier tulipcc dev build's) |
 | `S` | `R` = also reset the counters | `alt=1/1;out_ring=min-max;out_under=;out_over=;in_ring=min-max;in_under=;in_over=;corr=<ppm>;rx=a/b/c;tx=a/b/c;din_rx=;din_tx=;drop=synth/tx;c0_ignored=;missed=out/in;incomplete=out/in;late=out/in;corr_range=min/max;in_avg=;i2s_late=;i2s_period_max=<us>;i2s_lost=` (native with DSP slots also `;dsp=<slot>:..|..;dsp_total=;dsp_worker=;dsp_miss=;dsp_over=`) (`missed`: USB frames without a packet; `late`: iso re-arms after the next SOF; `i2s_lost`: blocks lost in stalls longer than the DMA queue, rings resynced) |
 | `A` | `[k=v;...]` (§3) | current settings: `mix=..;ch34=..;source=..;prefill=..;in_target=..;alt_out=..;alt_in=..` or `error: bad 'k=v'` |
 | `C` `G` | | the CV config text |

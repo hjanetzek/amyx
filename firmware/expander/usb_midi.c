@@ -1,7 +1,6 @@
-// usb_midi.c -- AMYboard USB expander mode: 3-cable USB-MIDI (Phase 2).
+// usb_midi.c -- amyx: 3-cable USB-MIDI (Phase 2).
 //
-// Built only with -DAMYBOARD_EXPANDER=1. Plain C (ESP-IDF + TinyUSB), no
-// MicroPython APIs.
+// Plain C (ESP-IDF + TinyUSB).
 //
 // Bulk EP servicing off the MicroPython scheduler: like the audio iso EPs, the
 // MIDI bulk EPs (OUT 0x04, IN 0x84) are serviced from the USB ISR

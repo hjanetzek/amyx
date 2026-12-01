@@ -57,7 +57,7 @@ jobs:
         with:
           name: amyx-firmware
           path: |
-            firmware/build/amyboard_native.bin
+            firmware/build/amyx.bin
             firmware/build/ota_data_initial.bin
             firmware/build/partition_table/partition-table.bin
             firmware/build/bootloader/bootloader.bin

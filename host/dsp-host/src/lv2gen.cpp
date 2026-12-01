@@ -101,7 +101,7 @@ static std::string pretty(const std::string &n)
         {"biquad_eq", "Biquad EQ"}, {"am_reverb", "Plate Reverb"}, {"macro_osc", "Macro Oscillator"},
         {"modal_res", "Modal Resonator"}, {"gain", "Gain"}};
     auto it = fixed.find(n);
-    return "AMYboard " + (it != fixed.end() ? it->second : label_of(n));
+    return "AMYX " + (it != fixed.end() ? it->second : label_of(n));
 }
 
 // rdfs:comment per param (4h; a generator side table: LV2/UI text, no descriptor field).
@@ -434,7 +434,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
     if (p->license && !strcmp(p->license, "MIT"))
         f << "    doap:license <http://opensource.org/licenses/mit> ;\n";
-    f << "    doap:maintainer [ foaf:name \"amyx\" ; foaf:homepage <https://github.com/hjanetzek/amyx> ] ;\n";
+    f << "    doap:maintainer [ foaf:name \"AMYX\" ; foaf:homepage <https://github.com/hjanetzek/amyx> ] ;\n";
     f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
     f << "    lv2:requiredFeature urid:map ;\n";
     f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";

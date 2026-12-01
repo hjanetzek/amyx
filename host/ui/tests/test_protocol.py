@@ -1,4 +1,4 @@
-from amyboard_ui import protocol as P
+from amyx_ui import protocol as P
 
 
 def test_plugin_spec():

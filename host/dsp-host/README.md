@@ -1,8 +1,8 @@
-# amyx-dsp: host harness for AMYboard DSP slot plugins
+# amyx-dsp: host harness for amyx DSP slot plugins
 
 A DSP slot plugin is plain C99 (or C++) written against
 [`dsp/amyx_dsp.h`](../../dsp/amyx_dsp.h) (API v7). The same
-source builds into the native AMYboard firmware (ESP32-S3) and into this harness on Linux.
+source builds into the amyx firmware (ESP32-S3) and into this harness on Linux.
 Plugins are written, tested and measured here first.
 
 ```

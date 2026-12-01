@@ -1,7 +1,6 @@
-// usb_audio.c -- AMYboard USB expander mode: UAC2 class callbacks, ISR-level
+// usb_audio.c -- amyx: UAC2 class callbacks, ISR-level
 // iso streaming and the audio path to/from AMY's I2S (Phase 1).
 //
-// Built only with -DAMYBOARD_EXPANDER=1.
 //
 // Data flow (S16_LE stereo, 44.1 kHz):
 //

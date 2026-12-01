@@ -3,7 +3,7 @@ libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: amyx
-Description: AMYboard USB expander host library (discovery, RtAudio audio, MIDI, SysEx control)
+Description: amyx host library for the AMYboard (discovery, RtAudio audio, MIDI, SysEx control)
 Version: @PROJECT_VERSION@
 Requires.private: alsa rtaudio >= 6.0.1 rtmidi >= 6.0
 Libs: -L${libdir} -lamyx

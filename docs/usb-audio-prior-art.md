@@ -1,4 +1,4 @@
-# USB audio device prior art: notes for the AMYboard expander
+# USB audio device prior art: notes for amyx (the AMYboard USB expander)
 
 Research notes for `docs/plan.md` §3.2 / §3.2b (Phase 1 and 1b), collected
 2026-11-28. No hardware was used. TinyUSB facts come from reading hathach/tinyusb

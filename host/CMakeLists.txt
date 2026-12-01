@@ -1,4 +1,4 @@
-# libamyx + amyx-test + examples: host side of the AMYboard USB expander
+# libamyx + amyx-test + examples: the amyx host side (the AMYboard with the amyx firmware)
 # (docs/plan.md §4; docs/usb_interface.md).
 #
 #   cmake -B build [-DAMYX_WITH_SDL=OFF] [-DBUILD_SHARED_LIBS=OFF] && cmake --build build

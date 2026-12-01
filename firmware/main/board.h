@@ -1,4 +1,4 @@
-// board.h -- native AMYboard bring-up (what amyboard.py + AMY's setup do in the dev build).
+// board.h -- amyx firmware: AMYboard bring-up (what tulipcc's amyboard.py + AMY's setup do there).
 #pragma once
 #include <stdint.h>
 #include "esp_err.h"

@@ -1,4 +1,4 @@
-# AMYboard native USB expander firmware (docs/plan.md §3.6, Phase 4b part 1):
+# amyx firmware for the AMYboard (docs/plan.md §3.6, Phase 4b part 1):
 # a plain ESP-IDF (v5.4.1) app. The expander modules are in expander/ (usb_audio.c,
 # usb_midi.c, cv_midi.c, our patched TinyUSB dcd and audio class), the DSP slot host and
 # plugins in ../dsp, TinyUSB 0.17.0 in tinyusb/ (run ./fetch.sh first).
@@ -44,4 +44,4 @@ if(NOT DEFINED SDKCONFIG_DEFAULTS)
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(amyboard_native)
+project(amyx)

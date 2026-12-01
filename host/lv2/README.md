@@ -1,6 +1,6 @@
-# AMYboard DSP plugins as LV2 (4h)
+# amyx DSP plugins as LV2 (4h)
 
-The same plugin code that runs in the AMYboard DSP slots (`dsp/`, API
+The same plugin code that runs in the amyx DSP slots on the AMYboard (`dsp/`, API
 `amyx_dsp.h` v5), as LV2 plugins for desktop hosts and Zynthian (jalv).
 
 - `amyx_lv2.c`: the wrapper, compiled once per plugin together with the plugin's objects.

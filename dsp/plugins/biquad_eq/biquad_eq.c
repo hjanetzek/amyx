@@ -1,4 +1,4 @@
-// biquad_eq -- 4-band parametric EQ for the AMYboard DSP slot (amyx_dsp.h). Plain C99, float
+// biquad_eq -- 4-band parametric EQ for the amyx DSP slot (amyx_dsp.h). Plain C99, float
 // only. Each band: type (peak, low shelf, high shelf, low pass, high pass), freq, gain, Q;
 // defaults: band 1 low shelf 100 Hz, bands 2/3 peak 500/3000 Hz, band 4 high shelf 8 kHz.
 //

@@ -1,4 +1,4 @@
-// dwc2_esp32.h -- native AMYboard firmware override of TinyUSB 0.17's
+// dwc2_esp32.h -- amyx firmware override of TinyUSB 0.17's
 // portable/synopsys/dwc2/dwc2_esp32.h (micropython/lib/tinyusb). Found first
 // on the include path (main/CMakeLists.txt), so the shared usb_dcd_dwc2.c is
 // unchanged. Only difference: the USB interrupt can be IRAM-safe

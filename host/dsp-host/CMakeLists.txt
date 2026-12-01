@@ -1,4 +1,4 @@
-# amyx-dsp: host harness for AMYboard DSP slot plugins (dsp/amyx_dsp.h).
+# amyx-dsp: host harness for amyx DSP slot plugins (dsp/amyx_dsp.h).
 # Included from ../CMakeLists.txt (add_subdirectory), or standalone: cmake -S dsp-host -B build-dsp
 #   -DAMYX_DSP_SANITIZE=ON   ASan + UBSan for plugins, harness and tests
 #   -DAMYX_DSP_REALTIME=OFF  no RtAudio/RtMidi/libamyx (offline, bench, tests only)

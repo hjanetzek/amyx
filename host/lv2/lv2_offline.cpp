@@ -1,4 +1,4 @@
-// lv2_offline.cpp -- a minimal lilv offline host for the AMYboard LV2 bundles (4h): WAV in ->
+// lv2_offline.cpp -- a minimal lilv offline host for the amyx LV2 bundles (4h): WAV in ->
 // one LV2 plugin -> WAV out, with control values and timed MIDI, to check the wrapper against
 // `amyx-dsp offline` (bit-exact at the same block size).
 // SPDX-License-Identifier: MIT

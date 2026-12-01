@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from amyboard_ui import board as B  # noqa: E402
+from amyx_ui import board as B  # noqa: E402
 from fakeboard import FakeTransport  # noqa: E402
 
 
@@ -34,7 +34,7 @@ def pump(app, s):
 def test_shell(qapp, tmp_path, monkeypatch):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlApplicationEngine
-    from amyboard_ui.app import QML_DIR, App
+    from amyx_ui.app import QML_DIR, App
     shell = App(connect_board=False)
     shell.board = B.BoardBackend(FakeTransport(), poll_hz=50, status_period=0.1)
     engine = QQmlApplicationEngine()

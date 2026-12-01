@@ -1,4 +1,4 @@
-// cv_midi.h -- AMYboard USB expander mode: MIDI <-> CV engine (Phase 3).
+// cv_midi.h -- amyx: MIDI <-> CV engine (Phase 3).
 //
 // Plain C (ESP-IDF).
 //
@@ -13,8 +13,8 @@
 //     o0=pitch,ch=1,prio=last,ref=60,bend=2;o1=gate,ch=1,v=5,retrig=1;i0=off;i1=off
 //   See cv_midi.c for all keys.
 
-#ifndef AMYBOARD_CV_MIDI_H
-#define AMYBOARD_CV_MIDI_H
+#ifndef AMYX_CV_MIDI_H
+#define AMYX_CV_MIDI_H
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -34,8 +34,8 @@ typedef struct {
     uint32_t dac_pair_writes;   // 5-byte writes (both channels, auto-increment)
     uint32_t i2c_single_us;     // summed I2C time of the single writes
     uint32_t i2c_pair_us;       // summed I2C time of the pair writes
-    uint32_t user_writes;       // amyboard.cv_out() values (Python) through the writer
-    uint32_t user_conflicts;    // amyboard.cv_out() values dropped: channel owned by cable 2
+    uint32_t user_writes;       // user/plugin CV values (DSP cv_out) through the writer
+    uint32_t user_conflicts;    // user/plugin CV values dropped: channel owned by cable 2
 } cv_midi_stats_t;
 
 void cv_midi_get_stats(cv_midi_stats_t *out);
@@ -63,7 +63,7 @@ void cv_midi_out_volts(uint8_t channel, float volts);
 // the channel is owned by a cable-2 mapping (value dropped and counted).
 bool cv_midi_render_out(uint8_t channel, float volts);
 
-// Python amyboard.cv_out() in expander builds: calibrated, through the writer.
+// User/plugin CV writes (DSP plugins' cv_out): calibrated, through the writer.
 // Returns false (counted in user_conflicts) if a cable-2 mapping owns the channel.
 bool cv_midi_user_out(uint8_t channel, float volts);
 
@@ -78,4 +78,4 @@ void cv_midi_get_in_cal(uint8_t channel, float *gain, float *offset, bool *valid
 // Text control command (SysEx 'C' sub-commands); reply written to out.
 void cv_midi_ctrl(const uint8_t *p, uint32_t n, char *out, size_t outlen);
 
-#endif // AMYBOARD_CV_MIDI_H
+#endif // AMYX_CV_MIDI_H

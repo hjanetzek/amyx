@@ -1,4 +1,5 @@
-// amyx_dsp.h -- the AMYboard "DSP slot" plugin API (plan Phase 4c).
+// amyx_dsp.h -- the amyx "DSP slot" plugin API (plan Phase 4c); hosts: the amyx firmware on the
+// AMYboard, amyx-dsp, the LV2 wrapper.
 //
 // ONE contract, compiled unchanged by
 //   - the native expander firmware (firmware/, ESP32-S3), and
@@ -154,7 +155,7 @@ typedef struct amyx_dsp_plugin {
 
     amyx_dsp_mem_req_t (*mem_req)(float sample_rate, uint32_t max_block);
     // Returns 0 on success. state = mem (the host passes the same pointer back).
-    // Plugins must honour sample_rate (44100 on the AMYboard) -- don't assume 48k.
+    // Plugins must honour sample_rate (48000 or 44100 on the AMYboard) -- don't assume 48k.
     int  (*init)(void *mem, void *fast_mem, float sample_rate, uint32_t max_block);
     void (*process)(void *mem, amyx_dsp_io_t *io);
 
@@ -220,7 +221,7 @@ typedef struct amyx_dsp_plugin {
     // (osc: no audio in) and Zynthian's engine type.
     uint32_t bus_in, bus_out;
     // Algorithmic latency in frames (e.g. 16 for the MI plugins' chunk FIFO); reported, not
-    // compensated by the AMYboard host.
+    // compensated by the board's slot host.
     uint32_t latency;
 
     // ---- API v6: voice-parallel rendering (optional; max_parts = 0 / NULL = not split) ----

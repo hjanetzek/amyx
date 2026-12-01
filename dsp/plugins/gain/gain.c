@@ -1,4 +1,4 @@
-// gain -- trivial test plugin for the AMYboard DSP slot API (amyx_dsp.h):
+// gain -- trivial test plugin for the amyx DSP slot API (amyx_dsp.h):
 // smoothed gain on one output bus pair, in place. Used to bring up the slot
 // host; MIT, no dependencies.
 #include <math.h>

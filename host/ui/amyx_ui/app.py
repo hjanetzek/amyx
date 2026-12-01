@@ -1,7 +1,7 @@
-"""The app shell: AMYboard DSP plugins on the board (SysEx) and as host LV2 instances (jalv,
+"""The app shell: amyx DSP plugins on the AMYboard (SysEx) and as host LV2 instances (jalv,
 zynwidgets.standalone.lv2), one widget page each.
 
-    python3 -m amyboard_ui [--board SEL] [--theme tk|classic|enterprise] [--add PLUGIN[@core=1,measure=1]]...
+    python3 -m amyx_ui [--board SEL] [--theme tk|classic|enterprise] [--add PLUGIN[@core=1,measure=1]]...
                            [--host PLUGIN]... [--jalv PATH]
 
 Each page is the plugin's zynwidgets declaration in a WidgetPage (zynwidgets.standalone) when one
@@ -302,7 +302,7 @@ class App(QObject):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="amyboard_ui")
+    ap = argparse.ArgumentParser(prog="amyx_ui")
     ap.add_argument("--board", default="")
     ap.add_argument("--theme", default="enterprise")
     ap.add_argument("--add", action="append", default=[], help="PLUGIN[@opt=v,...] to load on the board")

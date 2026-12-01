@@ -1,5 +1,5 @@
-// board.c -- native AMYboard bring-up: I2C0, PCM9211, GP8413, TRS MIDI UART.
-// Register lists and pins as in the dev build (amyboard.py init_pcm9211 /
+// board.c -- amyx firmware: AMYboard bring-up: I2C0, PCM9211, GP8413, TRS MIDI UART.
+// Register lists and pins as in tulipcc's dev build (amyboard.py init_pcm9211 /
 // init_gp8413, amy_midi.c esp_init_midi, amy_connector.c amyboard_set_midi_out).
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"

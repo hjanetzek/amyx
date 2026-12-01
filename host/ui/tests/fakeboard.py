@@ -60,7 +60,7 @@ class FakeTransport:
             self.log.append((cmd, args))
             self._block()
             if cmd == "I":
-                return "fw=amyboard-native fake;caps=rid,cv_in_cal,dsp;synth=none"
+                return "fw=amyx fake;caps=rid,cv_in_cal,dsp;synth=none"
             a = args.split()
             op = a[0] if a else ""
             if op == "L":

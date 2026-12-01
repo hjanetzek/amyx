@@ -11,7 +11,7 @@
  * crosses a SOF the frame is lost: measured 13% (capture only) to 24% (duplex)
  * of IN frames and ~25% of OUT frames.
  *
- * Changes vs upstream (all marked "AMYBOARD:"):
+ * Changes vs upstream (all marked "AMYX:"):
  *   - includes use the full "portable/synopsys/dwc2/..." path;
  *   - RX FIFO sized with upstream #3984's formula (calc_device_grxfsiz);
  *   - DWC2_LOCK spinlock around the short register read-modify-write
@@ -60,7 +60,7 @@
 #if CFG_TUD_ENABLED && defined(TUP_USBIP_DWC2)
 
 #include "device/dcd.h"
-#include "portable/synopsys/dwc2/dwc2_type.h" // AMYBOARD: full path
+#include "portable/synopsys/dwc2/dwc2_type.h" // AMYX: full path
 
 // Following symbols must be defined by port header
 // - _dwc2_controller[]: array of controllers
@@ -72,7 +72,7 @@
 #if defined(TUP_USBIP_DWC2_STM32)
   #include "dwc2_stm32.h"
 #elif defined(TUP_USBIP_DWC2_ESP32)
-  #include "portable/synopsys/dwc2/dwc2_esp32.h" // AMYBOARD: full path
+  #include "portable/synopsys/dwc2/dwc2_esp32.h" // AMYX: full path
 #elif TU_CHECK_MCU(OPT_MCU_GD32VF103)
   #include "dwc2_gd32.h"
 #elif TU_CHECK_MCU(OPT_MCU_BCM2711, OPT_MCU_BCM2835, OPT_MCU_BCM2837)
@@ -85,10 +85,10 @@
   #error "Unsupported MCUs"
 #endif
 
-// AMYBOARD: ISR-level iso completion hook, see the header comment.
+// AMYX: ISR-level iso completion hook, see the header comment.
 // data/len: what was received (OUT) or sent (IN). Returns true if consumed.
 
-// AMYBOARD: a spinlock around the DWC2 register read-modify-writes that the
+// AMYX: a spinlock around the DWC2 register read-modify-writes that the
 // USB ISR (which now re-arms the audio EPs itself), tud_task (MicroPython
 // task) and AMY's MIDI output can race on -- on the dual-core S3 possibly from
 // different cores: DIEPEMPMSK, DAINTMSK, GINTMSK, DxEPCTL/DxEPTSIZ in
@@ -160,7 +160,7 @@ static inline uint16_t calc_grxfsiz(uint16_t max_ep_size, uint8_t ep_count) {
   return 15 + 2 * (max_ep_size / 4) + 2 * ep_count;
 }
 
-// AMYBOARD: backport of upstream TinyUSB #3984 (f21f01f9dd, 5c014fda03),
+// AMYX: backport of upstream TinyUSB #3984 (f21f01f9dd, 5c014fda03),
 // calc_device_grxfsiz(): size the RX FIFO by the packets that can actually be
 // pending, i.e. one periodic + one bulk packet, instead of 2x the largest:
 //   GRXFSIZ = 13 + 1 + max(L+1, (P1+1)+(P2+1)) + 2*ep_count      (words)
@@ -207,7 +207,7 @@ TU_ATTR_ALWAYS_INLINE static inline void fifo_flush_rx(dwc2_regs_t* dwc2) {
   while (dwc2->grstctl & GRSTCTL_RXFFLSH_Msk) {}
 }
 
-static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, bool iso) {  // AMYBOARD: + iso
+static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, bool iso) {  // AMYX: + iso
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   uint8_t const ep_count = _dwc2_controller[rhport].ep_count;
   uint8_t const epnum = tu_edpt_number(ep_addr);
@@ -239,7 +239,7 @@ static bool fifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, bo
   // - IN EP 1 gets FIFO 1, IN EP "n" gets FIFO "n".
   if (dir == TUSB_DIR_OUT) {
     // Calculate required size of RX FIFO
-    rx_track(fifo_size, iso);                        // AMYBOARD: #3984 formula
+    rx_track(fifo_size, iso);                        // AMYX: #3984 formula
     uint16_t const sz = calc_device_grxfsiz(ep_count);
 
     // If size_rx needs to be extended check if possible and if so enlarge it
@@ -287,12 +287,12 @@ static void edpt_activate(uint8_t rhport, tusb_desc_endpoint_t const * p_endpoin
                            (xfer->max_size << DOEPCTL_MPSIZ_Pos);
 
   if (dir == TUSB_DIR_OUT) {
-    DWC2_LOCK();  // AMYBOARD
+    DWC2_LOCK();  // AMYX
     dwc2->epout[epnum].doepctl = dxepctl;
     dwc2->daintmsk |= TU_BIT(DAINTMSK_OEPM_Pos + epnum);
     DWC2_UNLOCK();
   } else {
-    DWC2_LOCK();  // AMYBOARD
+    DWC2_LOCK();  // AMYX
     dwc2->epin[epnum].diepctl = dxepctl | (epnum << DIEPCTL_TXFNUM_Pos);
     dwc2->daintmsk |= (1 << (DAINTMSK_IEPM_Pos + epnum));
     DWC2_UNLOCK();
@@ -325,7 +325,7 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
     }
 
     // Flush the FIFO, and wait until we have confirmed it cleared.
-    DWC2_LOCK();  // AMYBOARD: not while the ISR writes this FIFO
+    DWC2_LOCK();  // AMYX: not while the ISR writes this FIFO
     fifo_flush_tx(dwc2, epnum);
     DWC2_UNLOCK();
   } else {
@@ -437,7 +437,7 @@ static void bus_reset(uint8_t rhport) {
   //   overwrite this.
 
   // EP0 out max is 64
-  rx_track_reset();                                  // AMYBOARD
+  rx_track_reset();                                  // AMYX
   dwc2->grxfsiz = calc_device_grxfsiz(ep_count);
 
   // Setup the control endpoint 0
@@ -471,7 +471,7 @@ static void edpt_schedule_packets(uint8_t rhport, uint8_t const epnum, uint8_t c
   }
 
   // IN and OUT endpoint xfers are interrupt-driven, we just schedule them here.
-  DWC2_LOCK();  // AMYBOARD: called from the ISR and from tasks
+  DWC2_LOCK();  // AMYX: called from the ISR and from tasks
   if (dir == TUSB_DIR_IN) {
     dwc2_epin_t* epin = dwc2->epin;
 
@@ -507,7 +507,7 @@ static void edpt_schedule_packets(uint8_t rhport, uint8_t const epnum, uint8_t c
       epout[epnum].doepctl |= (odd_frame_now ? DOEPCTL_SD0PID_SEVNFRM_Msk : DOEPCTL_SODDFRM_Msk);
     }
   }
-  DWC2_UNLOCK();  // AMYBOARD
+  DWC2_UNLOCK();  // AMYX
 }
 
 /*------------------------------------------------------------------*/
@@ -799,7 +799,7 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
 
   _sof_en = en;
 
-  DWC2_LOCK();  // AMYBOARD
+  DWC2_LOCK();  // AMYX
   if (en) {
     dwc2->gintsts = GINTSTS_SOF;
     dwc2->gintmsk |= GINTMSK_SOFM;
@@ -843,7 +843,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
   }
 
   // reset allocated fifo OUT
-  rx_track_reset();                                  // AMYBOARD
+  rx_track_reset();                                  // AMYX
   dwc2->grxfsiz = calc_device_grxfsiz(ep_count);
   // reset allocated fifo IN
   _allocated_fifo_words_tx = 16;
@@ -1135,7 +1135,7 @@ static void handle_epout_irq(uint8_t rhport) {
           // Schedule another packet to be received.
           edpt_schedule_packets(rhport, n, TUSB_DIR_OUT, 1, ep0_pending[TUSB_DIR_OUT]);
         } else if (n != 0 && amyx_iso_xfer_isr(rhport, n, xfer->buffer - xfer->total_len, xfer->total_len)) {
-          // AMYBOARD: consumed (and re-armed) in the ISR
+          // AMYX: consumed (and re-armed) in the ISR
         } else {
           dcd_event_xfer_complete(rhport, n, xfer->total_len, XFER_RESULT_SUCCESS, true);
         }
@@ -1164,14 +1164,14 @@ static void handle_epin_irq(uint8_t rhport) {
           // Schedule another packet to be transmitted.
           edpt_schedule_packets(rhport, n, TUSB_DIR_IN, 1, ep0_pending[TUSB_DIR_IN]);
         } else if (n != 0 && amyx_iso_xfer_isr(rhport, n | TUSB_DIR_IN_MASK, NULL, xfer->total_len)) {
-          // AMYBOARD: consumed (and re-armed) in the ISR
+          // AMYX: consumed (and re-armed) in the ISR
         } else {
           dcd_event_xfer_complete(rhport, n | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
         }
       }
 
       // XFER FIFO empty
-      DWC2_LOCK();  // AMYBOARD: FIFO writes + DIEPEMPMSK RMW vs. tasks on the other core
+      DWC2_LOCK();  // AMYX: FIFO writes + DIEPEMPMSK RMW vs. tasks on the other core
       if ((epin[n].diepint & DIEPINT_TXFE) && (dwc2->diepempmsk & (1 << n))) {
         // diepint's TXFE bit is read-only, software cannot clear it.
         // It will only be cleared by hardware when written bytes is more than
@@ -1208,7 +1208,7 @@ static void handle_epin_irq(uint8_t rhport) {
           dwc2->diepempmsk &= ~(1 << n);
         }
       }
-      DWC2_UNLOCK();  // AMYBOARD
+      DWC2_UNLOCK();  // AMYX
     }
   }
 }
@@ -1281,7 +1281,7 @@ void dcd_int_handler(uint8_t rhport) {
 
     // Disable SOF interrupt if SOF was not explicitly enabled since SOF was used for remote wakeup detection
     if (!_sof_en) {
-      DWC2_LOCK();  // AMYBOARD
+      DWC2_LOCK();  // AMYX
       dwc2->gintmsk &= ~GINTMSK_SOFM;
       DWC2_UNLOCK();
     }
@@ -1294,7 +1294,7 @@ void dcd_int_handler(uint8_t rhport) {
     // RXFLVL bit is read-only
 
     // Mask out RXFLVL while reading data from FIFO
-    DWC2_LOCK();  // AMYBOARD
+    DWC2_LOCK();  // AMYX
     dwc2->gintmsk &= ~GINTMSK_RXFLVLM;
     DWC2_UNLOCK();
 
@@ -1303,7 +1303,7 @@ void dcd_int_handler(uint8_t rhport) {
       handle_rxflvl_irq(rhport);
     } while(dwc2->gintsts & GINTSTS_RXFLVL);
 
-    DWC2_LOCK();  // AMYBOARD
+    DWC2_LOCK();  // AMYX
     dwc2->gintmsk |= GINTMSK_RXFLVLM;
     DWC2_UNLOCK();
   }

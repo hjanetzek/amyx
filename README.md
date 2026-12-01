@@ -18,6 +18,10 @@ host** for Linux, and brings the same DSP plugins to the desktop as LV2.
 - **docs/**: [`usb_interface.md`](docs/usb_interface.md) (the device and its SysEx protocol),
   [`plan.md`](docs/plan.md) (design notes, measurements, history) and background notes.
 
+amyx runs on the AMYboard and enumerates as one: the USB descriptor strings, the ALSA card name
+`AMYboard`, the udev rule and its `/dev/amyboard-*` symlinks and libamyx's discovery all keep the
+board's name, so hosts, udev and WirePlumber rules find it as before.
+
 Linux is the only supported host. amyx started inside tulipcc (the AMYboard's MicroPython
 firmware); the MicroPython/AMY development build of the expander stayed there.
 
@@ -52,7 +56,7 @@ The plugin URIs are `https://github.com/hjanetzek/amyx/dsp/<plugin>`. See
 cd firmware
 ./fetch.sh                                 # TinyUSB 0.17.0 (+ ../dsp/mi/fetch.sh, ../dsp/logue/fetch.sh)
 idf.py -B build build
-esptool --chip esp32s3 -p /dev/ttyACM0 write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyboard_native.bin
+esptool --chip esp32s3 -p /dev/ttyACM0 write-flash 0xd000 build/ota_data_initial.bin 0x10000 build/amyx.bin
 ```
 
 The app goes to `ota_0`; keep the stock AMYboard firmware in `ota_1` as the recovery image

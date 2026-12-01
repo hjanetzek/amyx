@@ -1,4 +1,10 @@
-# AMYboard USB Expander — Development Plan
+# amyx — Development Plan
+
+(amyx is the AMYboard USB expander project. It started inside tulipcc: the sections below keep
+that history, including the MicroPython/AMY development build, `tulip/amyboard` paths and the
+`amyboard-native` firmware name, which are now `firmware/` and `amyx`; see the repository's
+README for the current layout.)
+
 
 Goal: plug an AMYboard into a Linux host and have it show up as an **external
 USB audio + MIDI interface**:

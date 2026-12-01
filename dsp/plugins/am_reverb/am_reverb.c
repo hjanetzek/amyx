@@ -1,5 +1,5 @@
 // am_reverb -- the Clouds/Rings reverb (Griesinger/Dattorro topology) for the
-// AMYboard DSP slot (amyx_dsp.h), ported to plain C99 float and retuned for
+// amyx DSP slot (amyx_dsp.h), ported to plain C99 float and retuned for
 // the host sample rate (44.1 kHz on the AMYboard).
 //
 // SPDX-License-Identifier: MIT

@@ -1,4 +1,4 @@
-// cv_midi.c -- AMYboard USB expander mode: MIDI <-> CV engine (Phase 3).
+// cv_midi.c -- amyx: MIDI <-> CV engine (Phase 3).
 //
 // Plain C (ESP-IDF).
 //
@@ -111,7 +111,7 @@ static int32_t volts_to_code(uint8_t ch, float volts) {
     if (cal[ch].valid && cal[ch].gain > 0.5f && cal[ch].gain < 2.0f) {
         nominal = (volts - cal[ch].offset) / cal[ch].gain;
     }
-    // GP8413 15-bit, output stage: code 0 -> -10 V, 0x7FFF -> +10 V (as amyboard.cv_out()).
+    // GP8413 15-bit, output stage: code 0 -> -10 V, 0x7FFF -> +10 V (as tulipcc's amyboard.cv_out()).
     float c = (nominal + 10.0f) / 20.0f * 32768.0f;
     int32_t code = (int32_t)lrintf(c);
     if (code < 0) code = 0;
@@ -178,7 +178,7 @@ bool cv_midi_render_out(uint8_t channel, float volts) {
     return true;
 }
 
-// Python amyboard.cv_out() in expander builds: through the writer (calibrated),
+// User/plugin CV writes (DSP plugins' cv_out): through the writer (calibrated),
 // never direct I2C. A cable-2 mapping owns the channel and wins.
 bool cv_midi_user_out(uint8_t channel, float volts) {
     if (channel > 1 || in_cal_busy) {
@@ -706,7 +706,7 @@ void cv_midi_get_cal(uint8_t channel, float *gain, float *offset, bool *valid) {
 
 //--------------------------------------------------------------------+
 // CV-in calibration: actual = gain * nominal + offset, per input. nominal is
-// amyboard_support.c's fixed ADS1015 mapping (raw = 20080 + 2003*V). Applied
+// tulipcc's amyboard_support.c fixed ADS1015 mapping (raw = 20080 + 2003*V). Applied
 // in cv_midi_in_correct() at publish time, so cv_input_hook() / the DSP slots' cv_in
 // / AMY / CV-in -> MIDI all see calibrated volts.
 //--------------------------------------------------------------------+

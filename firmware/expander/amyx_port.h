@@ -6,8 +6,8 @@
 //
 // AMYX_ENABLED   the modules are compiled (always 1 here)
 // AMYX_BLOCK_FRAMES / AMYX_DMA_BLOCKS  the I2S block size and DMA depth
-#ifndef AMYBOARD_AMYX_PORT_H
-#define AMYBOARD_AMYX_PORT_H
+#ifndef AMYX_PORT_H
+#define AMYX_PORT_H
 
 #define AMYX_ENABLED 1
 #ifndef AMYX_BLOCK_FRAMES
@@ -16,6 +16,6 @@
 #ifndef AMYX_DMA_BLOCKS
 #define AMYX_DMA_BLOCKS 4
 #endif
-#define AMYX_FW_NAME "amyboard-native"
+#define AMYX_FW_NAME "amyx"
 
-#endif // AMYBOARD_AMYX_PORT_H
+#endif // AMYX_PORT_H
