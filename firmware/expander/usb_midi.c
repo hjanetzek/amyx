@@ -66,7 +66,7 @@
 static usb_midi_stats_t mstats;
 // amy_to_din defaults off in expander mode (user decision 2026-11-28): with the
 // TRS jack used as cable 1 (DIN thru), AMY's own MIDI output would otherwise be
-// mixed into it. tulip.usb_midi(amy_to_din=True) turns it back on.
+// mixed into it (no synth in the amyx firmware: always off).
 static usb_midi_config_t mcfg = { .din_to_synth = false, .amy_to_din = false };
 
 //--------------------------------------------------------------------+
@@ -98,11 +98,7 @@ static inline uint32_t rget(uint32_t *buf, uint32_t n, ridx_t *r) {
 // (plugin init + cost measurement run plugin code here): native builds need more.
 // 8 KB: the measured high-water mark is ~3.8 KB (loads of macro_osc/modal_res/am_reverb,
 // D commands; `D N` reports it), so 2x margin; 12 KB starved internal RAM (4i).
-#if AMYX_HAVE_AMY
-#define USB_MIDI_TASK_STACK 4096
-#else
 #define USB_MIDI_TASK_STACK 8192
-#endif
 static TaskHandle_t midi_task_handle;
 static TaskHandle_t din_task_handle;
 
@@ -357,13 +353,7 @@ static const uint8_t cin_len[16] = { 0, 0, 2, 3, 3, 1, 2, 3, 3, 3, 3, 3, 2, 2, 3
 static uint8_t din_ring[DIN_N];
 static ridx_t din_ri;
 
-#if AMYX_HAVE_AMY
-int __real_uart_write_bytes(uart_port_t uart_num, const void *src, size_t size);
-int __real_uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait);
-#define DIN_WRITE __real_uart_write_bytes     // past the amy_to_din filter below
-#else
 #define DIN_WRITE uart_write_bytes
-#endif
 
 static void din_tx_task(void *arg) {
     (void)arg;
@@ -404,58 +394,6 @@ bool usb_midi_din_rx(const uint8_t *buf, uint32_t n) {
     return mcfg.din_to_synth;
 }
 
-#if AMYX_HAVE_AMY
-// AMY's MIDI task reads the TRS MIDI in through this.
-int __wrap_uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait) {
-    int n = __real_uart_read_bytes(uart_num, buf, length, ticks_to_wait);
-    if (uart_num != DIN_UART || n <= 0) {
-        return n;
-    }
-    return usb_midi_din_rx((const uint8_t *)buf, (uint32_t)n) ? n : 0;
-}
-
-// AMY's MIDI out also writes UART1; optionally keep it off the TRS out.
-int __wrap_uart_write_bytes(uart_port_t uart_num, const void *src, size_t size) {
-    if (uart_num == DIN_UART && !mcfg.amy_to_din) {
-        return (int)size;
-    }
-    return __real_uart_write_bytes(uart_num, src, size);
-}
-
-//--------------------------------------------------------------------+
-// AMY's view of USB-MIDI: cable 0 only (wrapped TinyUSB MIDI API)
-//--------------------------------------------------------------------+
-uint32_t __wrap_tud_midi_n_available(uint8_t itf, uint8_t cable_num) {
-    (void)itf;
-    (void)cable_num;
-    return rfill(&syn_ri) * 4;
-}
-
-bool __wrap_tud_midi_n_packet_read(uint8_t itf, uint8_t packet[4]) {
-    (void)itf;
-    if (rfill(&syn_ri) == 0) {
-        return false;
-    }
-    uint32_t v = rget(syn_ring, SYN_N, &syn_ri);
-    memcpy(packet, &v, 4);
-    return true;
-}
-
-uint32_t __wrap_tud_midi_n_stream_write(uint8_t itf, uint8_t cable_num, uint8_t const *buffer, uint32_t bufsize) {
-    (void)itf;
-    return usb_midi_send_stream(cable_num, buffer, bufsize);
-}
-
-bool __wrap_tud_midi_n_packet_write(uint8_t itf, uint8_t const packet[4]) {
-    (void)itf;
-    return usb_midi_send_packets((const uint8_t (*)[4])packet, 1) == 1;
-}
-
-uint32_t __wrap_tud_midi_n_stream_read(uint8_t itf, uint8_t cable_num, void *buffer, uint32_t bufsize) {
-    (void)itf; (void)cable_num; (void)buffer; (void)bufsize;
-    return 0;   // nobody may read the class FIFO behind our back
-}
-#endif // AMYX_HAVE_AMY
 
 // DSP slot host (native firmware, dsp/host_esp). Weak defaults
 // for builds without it.
@@ -475,19 +413,11 @@ __attribute__((weak)) void amyx_dsp_stats_text(char *out, size_t outlen) {
 }
 
 static void syn_put(uint32_t v) {
-#if AMYX_HAVE_AMY
-    if (rfill(&syn_ri) < SYN_N) {
-        rput(syn_ring, SYN_N, &syn_ri, v);
-    } else {
-        mstats.synth_dropped++;
-    }
-#else
     uint8_t ev[4];
     memcpy(ev, &v, 4);
     if (!amyx_dsp_midi_in(ev)) {
         mstats.synth_ignored++;   // no synth behind cable 0, and no DSP slot took it
     }
-#endif
 }
 
 //--------------------------------------------------------------------+
@@ -532,7 +462,7 @@ static void ctrl_reply(uint8_t cmd, const char *text) {
     usb_midi_send_stream(AMYX_MIDI_CABLE_SYNTH, msg, n);
 }
 
-extern void usb_usj_mode(void);   // tulip/esp32s3/usb.c
+extern void usb_usj_mode(void);   // main/usb_glue.c
 
 // "Reboot to ROM bootloader" is done in two steps: the command only leaves a
 // flag in RTC no-init memory and restarts; usb_init() calls
@@ -593,11 +523,7 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
             snprintf(txt, sizeof(txt), "fw=%s %s;date=%s %s;mode=expander;part=%s;block=%d;dma=%d;cables=%d;rate=%d;caps=%s",
                 AMYX_FW_NAME, d->idf_ver, d->date, d->time, run ? run->label : "?", (int)AMYX_BLOCK_FRAMES,
                 (int)AMYX_DMA_BLOCKS, AMYX_MIDI_CABLES, (int)AMYX_SAMPLE_RATE,
-#if AMYX_HAVE_AMY
-                "rid,midi_route,cv_in_cal"
-#else
                 "rid,cv_in_cal,dsp;synth=none"
-#endif
                 );
             ctrl_reply('I', txt);
             break;
@@ -838,7 +764,6 @@ void usb_midi_set_config(const usb_midi_config_t *c) {
 // "din_to_synth=0|1;amy_to_din=0|1" (either may be omitted; empty = query).
 // Writes the current settings to out; returns -1 (and an "error: ..." text) on a bad key.
 int usb_midi_ctrl(const char *text, char *out, size_t outlen) {
-#if !AMYX_HAVE_AMY
     // No synth: both routes are fixed off. Queries report that; setting is refused.
     if (text[0]) {
         snprintf(out, outlen, "error: unsupported in the native firmware (no synth: TRS in goes to cable 1 only)");
@@ -846,7 +771,6 @@ int usb_midi_ctrl(const char *text, char *out, size_t outlen) {
     }
     snprintf(out, outlen, "din_to_synth=0;amy_to_din=0");
     return 0;
-#endif
     usb_midi_config_t c = mcfg;
     char buf[96];
     strncpy(buf, text, sizeof(buf) - 1);

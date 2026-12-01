@@ -1,10 +1,8 @@
 /*
- * AMYboard USB expander: vendored copy of TinyUSB 0.17.0
- * src/class/audio/audio_device.c (micropython/lib/tinyusb @ 5217cee5).
+ * amyx: patched copy of TinyUSB 0.17.0 src/class/audio/audio_device.c
+ * (hathach/tinyusb @ 5217cee5, fetched by firmware/fetch.sh).
  *
- * Compiled INSTEAD of the upstream file, and only for the expander build
- * (-DAMYBOARD_EXPANDER=1, see esp32_common.cmake). The micropython
- * submodule is left untouched.
+ * Compiled INSTEAD of the upstream file (firmware/main/CMakeLists.txt).
  *
  * Why: the ESP32-S3 DWC2 core has only 4 non-EP0 IN endpoints, and CDC + MIDI
  * already use 3, so the UAC2 function cannot have an explicit feedback EP.

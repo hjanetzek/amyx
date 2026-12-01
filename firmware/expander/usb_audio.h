@@ -2,8 +2,8 @@
 //
 // Only used in the expander builds (amyx_port.h: -DAMYBOARD_EXPANDER=1, or the
 // native firmware with -DAMYX_NATIVE=1).
-// Shared between the descriptor (mp_usbd_descriptor.c), the class callbacks
-// (usb_audio.c) and the Python binding (tulip.usb_audio_stats() in modtulip.c).
+// Shared between the descriptor (amyx_usb_desc.h / main/usb_glue.c), the class callbacks
+// (usb_audio.c) and the control channel (usb_midi.c).
 //
 // S16_LE, 2 channels, 44100 Hz fixed, implicit feedback (see docs/plan.md).
 // Phase 1 audio path: USB OUT -> ring -> mixed into AMY's I2S output (PCM5101A);
@@ -57,7 +57,7 @@
 // External terminal type "Line Connector" (USB Audio Terminal Types 2.0, 0x0603).
 #define AMYX_TERM_TYPE_LINE_CONNECTOR 0x0603
 
-// String descriptor indices beyond the MicroPython built-ins (USBD_STR_MSC = 5).
+// String descriptor indices beyond the base set (USBD_STR_MSC = 5; kept from the dev build).
 #define AMYX_STR_AUDIO          6
 #define AMYX_STR_AUDIO_OUT      7
 #define AMYX_STR_AUDIO_IN       8
@@ -136,7 +136,7 @@ typedef struct {
 
 void usb_audio_get_stats(usb_audio_stats_t *out);
 
-// Runtime configuration (tulip.usb_audio()).
+// Runtime configuration (SysEx 'A').
 #define AMYX_MIX_USB_AMY  0     // DAC = sat(AMY + USB)  (default)
 #define AMYX_MIX_USB_ONLY 1     // DAC = USB
 #define AMYX_MIX_AMY_ONLY 2     // DAC = AMY (USB OUT still consumed, discarded)

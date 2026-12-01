@@ -1,5 +1,5 @@
 // tusb_config.h -- TinyUSB 0.17 configuration of the native AMYboard expander
-// firmware. Same device as the dev build (tulip/amyboard, -DAMYBOARD_EXPANDER=1):
+// firmware. Same device as tulipcc's earlier expander dev build:
 // CDC (console) + UAC2 (4 OUT / 2 IN, implicit feedback) + 3-cable MIDI. The
 // audio values must match the dev build's mpconfigport.h expander section.
 #ifndef AMYX_NATIVE_TUSB_CONFIG_H

@@ -1,6 +1,6 @@
 // cv_midi.c -- AMYboard USB expander mode: MIDI <-> CV engine (Phase 3).
 //
-// Built only with -DAMYBOARD_EXPANDER=1. Plain C (ESP-IDF), no MicroPython APIs.
+// Plain C (ESP-IDF).
 //
 // Contexts:
 //   cv_midi_rx_packet()   usb_midi task (core 0): cable-2 MIDI -> output values
@@ -11,7 +11,7 @@
 //                         ADS1015 pair (every 2 ms in expander mode) -> cable 2
 //   cv_midi_render_out()  AMY render task (external_cv_render): non-blocking now
 //
-// Config text (tulip.cv_midi(), SysEx 'C' 'S'), ';'-separated entries:
+// Config text (SysEx 'C' 'S'), ';'-separated entries:
 //   oN=<src>[,key=val...]   N = 0 (CV out 1) or 1 (CV out 2)
 //     src: off | pitch | gate | velocity | cc | pitchbend | aftertouch | clock
 //     ch=0..16 (0 = omni)   prio=last|low|high   ref=<note at 0 V> (60)
@@ -707,7 +707,7 @@ void cv_midi_get_cal(uint8_t channel, float *gain, float *offset, bool *valid) {
 //--------------------------------------------------------------------+
 // CV-in calibration: actual = gain * nominal + offset, per input. nominal is
 // amyboard_support.c's fixed ADS1015 mapping (raw = 20080 + 2003*V). Applied
-// in cv_midi_in_correct() at publish time, so cv_input_hook() / tulip.cv_in()
+// in cv_midi_in_correct() at publish time, so cv_input_hook() / the DSP slots' cv_in
 // / AMY / CV-in -> MIDI all see calibrated volts.
 //--------------------------------------------------------------------+
 static cal_t in_cal[2] = { { 1, 0, 0 }, { 1, 0, 0 } };

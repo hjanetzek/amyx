@@ -62,20 +62,12 @@
 #include "usb_audio.h"
 #include "usb_midi.h"
 
-#if AMYX_HAVE_AMY
-_Static_assert(AMY_NCHANS == AMYX_N_CHANNELS, "AMY must be stereo");
-_Static_assert(AMY_SAMPLE_RATE == AMYX_SAMPLE_RATE, "AMY must run at 44.1 kHz");
-#endif
 
 #define BLOCK_FRAMES      AMYX_BLOCK_FRAMES
 #define I2S_BLOCK_BYTES   (BLOCK_FRAMES * AMYX_N_CHANNELS * sizeof(int32_t))
 // +64 prefill: in the dev build OUT is taken in the I2S read wrapper, before
 // AMY renders the block (see cfg below). Without AMY there's no render time.
-#if AMYX_HAVE_AMY
-#define OUT_PREFILL_RENDER 64
-#else
 #define OUT_PREFILL_RENDER 0
-#endif
 
 //--------------------------------------------------------------------+
 // DWC2 registers we read directly. Base as in tinyusb
@@ -104,13 +96,8 @@ static inline uint32_t frame_delta(uint32_t a, uint32_t b) {
 static usb_audio_stats_t stats = { .out_pkt_min = 0xFFFF, .out_ring_min = 0xFFFFFFFF, .in_ring_min = 0xFFFFFFFF };
 
 static usb_audio_config_t cfg = {
-#if AMYX_HAVE_AMY
-    .mix = AMYX_MIX_USB_AMY,
-    .ch34 = AMYX_CH34_AMY,
-#else
     .mix = AMYX_MIX_USB_ONLY,
     .ch34 = AMYX_CH34_DRY,
-#endif
     .in_source = AMYX_SRC_ADC,
     // Defaults scale with the AMY block (a pop takes a whole block, a push
     // adds one): at least half a block or ~2 ms (96 frames, two USB packets
@@ -306,12 +293,10 @@ void usb_audio_set_config(const usb_audio_config_t *c) {
     if (n.in_source > AMYX_SRC_SINE) {
         n.in_source = AMYX_SRC_ADC;
     }
-#if !AMYX_HAVE_AMY
     n.mix = AMYX_MIX_USB_ONLY;            // no synth to mix with
     if (n.ch34 == AMYX_CH34_AMY) {
         n.ch34 = AMYX_CH34_DRY;
     }
-#endif
     // A pop takes a whole block, so playout needs at least a block buffered;
     // leave room for a block of jitter on top of the prefill.
     if (n.out_prefill < BLOCK_FRAMES) {
@@ -375,12 +360,10 @@ int usb_audio_ctrl(const char *text, char *out, size_t outlen) {
             snprintf(out, outlen, "error: bad '%s=%s'", k, v);
             return -1;
         }
-#if !AMYX_HAVE_AMY
         if ((!strcmp(k, "mix") && c.mix != AMYX_MIX_USB_ONLY) || (!strcmp(k, "ch34") && c.ch34 == AMYX_CH34_AMY)) {
             snprintf(out, outlen, "error: '%s=%s' needs AMY (native firmware: mix=usb_only, ch34=dry|off)", k, v);
             return -1;
         }
-#endif
     }
     usb_audio_set_config(&c);
     snprintf(out, outlen, "mix=%s;ch34=%s;source=%s;prefill=%u;in_target=%u;alt_out=%u;alt_in=%u",
@@ -663,10 +646,6 @@ static uint32_t dry_buf[BLOCK_FRAMES];        // OUT 1/2 of this block, for the 
 static uint32_t ch34_buf[BLOCK_FRAMES];       // OUT 3/4 of this block
 static uint32_t dry_got;                      // frames of real data in dry_buf/ch34_buf
 static bool in_hold;                          // DSP host pushes the IN block itself
-#if AMYX_HAVE_AMY
-static int16_t amy_ext_buf[BLOCK_FRAMES * AMYX_N_CHANNELS];
-static bool amy_ext_zero = true;              // AMY's external input currently all zeros
-#endif
 static int32_t mix_buf[BLOCK_FRAMES * AMYX_N_CHANNELS];
 
 // Takes up to BLOCK_FRAMES frames from out_ring into frame4_buf, handling
@@ -828,20 +807,6 @@ void usb_audio_block_in(const int32_t *adc, size_t bytes_read, int64_t t0, int64
         dry_buf[i] = (uint32_t)f;
         ch34_buf[i] = (uint32_t)(f >> 32);
     }
-#if AMYX_HAVE_AMY
-    if (cfg.ch34 == AMYX_CH34_AMY && dry_got) {
-        for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
-            amy_ext_buf[2 * i] = (int16_t)(ch34_buf[i] & 0xFFFF);
-            amy_ext_buf[2 * i + 1] = (int16_t)(ch34_buf[i] >> 16);
-        }
-        amy_set_external_input_buffer(amy_ext_buf);   // copied into AMY's block; read by this block's render
-        amy_ext_zero = false;
-    } else if (!amy_ext_zero) {
-        memset(amy_ext_buf, 0, sizeof(amy_ext_buf));
-        amy_set_external_input_buffer(amy_ext_buf);
-        amy_ext_zero = true;
-    }
-#endif
     switch (cfg.in_source) {
         case AMYX_SRC_LOOPBACK:
             memcpy(frame_buf, dry_buf, sizeof(frame_buf));
@@ -952,33 +917,6 @@ const int32_t *usb_audio_block_out(const int32_t *synth) {
     return mix_buf;
 }
 
-#if AMYX_HAVE_AMY
-// Dev build: AMY's fill task does the block loop; its I2S calls are linked
-// through these wrappers (-Wl,--wrap=i2s_channel_read/-Wl,--wrap=i2s_channel_write).
-esp_err_t __real_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t size, size_t *bytes_read, uint32_t timeout_ms);
-esp_err_t __real_i2s_channel_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms);
-
-esp_err_t __wrap_i2s_channel_read(i2s_chan_handle_t handle, void *dest, size_t size, size_t *bytes_read, uint32_t timeout_ms) {
-    int64_t t0 = esp_timer_get_time();
-    esp_err_t r = __real_i2s_channel_read(handle, dest, size, bytes_read, timeout_ms);
-    if (size != I2S_BLOCK_BYTES) {
-        return r;
-    }
-    usb_audio_block_in((const int32_t *)dest, bytes_read ? *bytes_read : size, t0, esp_timer_get_time());
-    return r;
-}
-
-esp_err_t __wrap_i2s_channel_write(i2s_chan_handle_t handle, const void *src, size_t size, size_t *bytes_written, uint32_t timeout_ms) {
-    if (size != I2S_BLOCK_BYTES) {
-        return __real_i2s_channel_write(handle, src, size, bytes_written, timeout_ms);
-    }
-    const int32_t *blk = usb_audio_block_out((const int32_t *)src);
-    int64_t t0 = esp_timer_get_time();
-    esp_err_t r = __real_i2s_channel_write(handle, blk, size, bytes_written, timeout_ms);
-    usb_audio_block_written(bytes_written ? *bytes_written : size, (uint32_t)(esp_timer_get_time() - t0));
-    return r;
-}
-#endif // AMYX_HAVE_AMY
 
 //--------------------------------------------------------------------+
 // Class-specific entity requests (only the clock source has controls)

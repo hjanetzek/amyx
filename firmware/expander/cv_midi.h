@@ -1,6 +1,6 @@
 // cv_midi.h -- AMYboard USB expander mode: MIDI <-> CV engine (Phase 3).
 //
-// Plain C, no MicroPython APIs. Built only with -DAMYBOARD_EXPANDER=1.
+// Plain C (ESP-IDF).
 //
 // - USB-MIDI cable 2 ("AMYboard CV") -> CV out 1/2 (GP8413), per output one of
 //   pitch / gate / velocity / cc / pitchbend / aftertouch / clock.
@@ -8,7 +8,7 @@
 //   cc / pitchbend / note / gate.
 // - One CV writer task owns all GP8413 writes; AMY's external_cv_render path
 //   (set_cv_out / external_map) goes through it too.
-// - Config is a text string, the same for Python (tulip.cv_midi()) and SysEx
+// - Config is a text string, set over SysEx
 //   (F0 00 03 45 'z' 'X' 'C' ...):
 //     o0=pitch,ch=1,prio=last,ref=60,bend=2;o1=gate,ch=1,v=5,retrig=1;i0=off;i1=off
 //   See cv_midi.c for all keys.

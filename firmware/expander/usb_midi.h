@@ -1,7 +1,7 @@
 // usb_midi.h -- AMYboard USB expander mode: 3-cable USB-MIDI (Phase 2).
 //
 // Only used when built with -DAMYBOARD_EXPANDER=1 (AMYBOARD_USB_EXPANDER).
-// Plain C, no MicroPython APIs (Python wrappers live in modtulip.c).
+// Plain C (ESP-IDF).
 //
 //   cable 0 "AMYboard Synth": host <-> AMY (and the SysEx control channel)
 //   cable 1 "AMYboard DIN":   host <-> TRS MIDI jacks (UART1), thru

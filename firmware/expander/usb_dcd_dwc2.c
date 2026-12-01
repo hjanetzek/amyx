@@ -1,10 +1,8 @@
 /*
- * AMYboard USB expander: vendored copy of TinyUSB 0.17.0
- * src/portable/synopsys/dwc2/dcd_dwc2.c (micropython/lib/tinyusb @ 5217cee5).
+ * amyx: patched copy of TinyUSB 0.17.0 src/portable/synopsys/dwc2/dcd_dwc2.c
+ * (hathach/tinyusb @ 5217cee5, fetched by firmware/fetch.sh).
  *
- * Compiled INSTEAD of the upstream file, and only for the expander build
- * (-DAMYBOARD_EXPANDER=1, see esp32_common.cmake). The micropython submodule
- * is left untouched.
+ * Compiled INSTEAD of the upstream file (firmware/main/CMakeLists.txt).
  *
  * Why: DWC2 (slave mode) can only have one transfer armed per iso EP, and
  * dcd arms it for the frame after the one it is armed in. With the stock
@@ -18,7 +16,7 @@
  *   - RX FIFO sized with upstream #3984's formula (calc_device_grxfsiz);
  *   - DWC2_LOCK spinlock around the short register read-modify-write
  *     sequences that the ISR and tasks race on (see below);
- *   - on XFRC of a non-control EP, amyx_iso_xfer_isr() (tulip/amyboard/
+ *   - on XFRC of a non-control EP, amyx_iso_xfer_isr() (expander/
  *     usb_audio.c) is offered the completion first, in the ISR. It returns
  *     true if it consumed it -- it then re-arms the EP itself via
  *     dcd_edpt_xfer() in the same interrupt, i.e. in the same frame -- and no
