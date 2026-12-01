@@ -361,6 +361,14 @@ static uint32_t measure(dsp_slot_t *s) {
     return second + second / 5;   // second worst (one preemption excused) + 20 %
 }
 
+// Admission cost with a profile line: the profile's measured value, deterministic for the same load;
+// this load's noise estimate only as a safety bound -- used when it exceeds the profile by more than
+// 25 % (an unusual configuration the profile didn't cover). Without a profile value: the noise estimate.
+static uint32_t prof_bound(uint32_t prof, uint32_t noise) {
+    if (!prof) return noise;
+    return noise > prof + prof / 4 ? noise : prof;
+}
+
 static uint32_t admitted(int core, int except) {
     uint32_t sum = 0;
     for (int i = 0; i < DSP_SLOTS; i++) {
@@ -527,8 +535,9 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     }
     s->est = measure(s);   // serial (process())
     s->est_noise = s->est;
-    // admission: max(profile sp99 or p99, noise estimate); measure=1 (profiling runs): the noise estimate only
-    if (pr && !meas && dsp_prof_adm(pr) > s->est) s->est = dsp_prof_adm(pr);
+    // admission: the profile's sp99 (or p99), the noise estimate only beyond +25 % (prof_bound);
+    // measure=1 (profiling runs): the noise estimate only
+    if (pr && !meas) s->est = prof_bound(dsp_prof_adm(pr), s->est);
     // worker limit: 85 % with a one-block deadline; with two blocks (wdelay=2, from the
     // profile or manual) the bound is throughput, 100 % of a block on average
     uint32_t wpct = DSP_WORKER_PCT;
@@ -562,14 +571,13 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
         }
         if (sp_n > v6->max_parts) sp_n = v6->max_parts;
         if (pr && pr->split && pr->c0_sp99 && !meas) {
-            // measured split costs: c1 = max(the core-1 critical path as profiled inline with split
-            // = the line's sp99, this load's noise estimate), c0 = max(the profiled core-0 part share
-            // c0_sp99, the noise estimate's share)
-            uint32_t n1 = nmax ? nmax : 1;   // the noise estimate at the load-time params
-            if (n1 > v6->max_parts) n1 = v6->max_parts;
+            // measured split costs: c1 = the core-1 critical path as profiled inline with split (the
+            // line's sp99), c0 = the profiled core-0 part share (c0_sp99); this load's noise estimate
+            // only as a safety bound (prof_bound: beyond +25 %)
+            uint32_t n1 = load_parts;   // the noise estimate at the load-time params
             uint32_t noise1 = noise_mix + (n1 + 1) / 2 * noise_part + DSP_SPLIT_SYNC_CYC, noise0 = n1 / 2 * noise_part;
-            c1 = dsp_prof_adm(pr) > noise1 ? dsp_prof_adm(pr) : noise1;
-            c0 = pr->c0_sp99 > noise0 ? pr->c0_sp99 : noise0;
+            c1 = prof_bound(dsp_prof_adm(pr), noise1);
+            c0 = prof_bound(pr->c0_sp99, noise0);
             show_part = noise_part;
         } else {
             c1 = sp_mix + (sp_n + 1) / 2 * sp_part + DSP_SPLIT_SYNC_CYC;
@@ -580,13 +588,14 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
         if (w0 > DSP_SPLIT_CORE0_PCT) w0 = DSP_SPLIT_CORE0_PCT;
         uint32_t lim0 = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * w0 / 100);
         bool fit1 = admitted(1, i) + c1 <= limit, fit0 = admitted(0, i) + c0 <= lim0;
-        if (fit1 && fit0 && have_task) {
+        bool one = load_parts <= 1;   // one part at these params: nothing to split (serial)
+        if (fit1 && fit0 && have_task && !one) {
             split_adm = true;
             s->est = c1;
             s->est0 = c0;
         } else {
             s->sp->serial_only = 1;
-            snprintf(why, sizeof(why), " split=serial(%s: c1=%.1f%% c0=%.1f%%)", !fit0 ? "core 0 full" : !fit1 ? "core 1 full" : "no part task",
+            snprintf(why, sizeof(why), " split=serial(%s: c1=%.1f%% c0=%.1f%%)", one ? "one part" : !fit0 ? "core 0 full" : !fit1 ? "core 1 full" : "no part task",
                      (double)pct(c1), (double)pct(c0));
         }
         size_t l = strlen(why);
@@ -653,7 +662,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     static const char *const csrc[] = { "default", "profile", "manual", "fallback" };
     snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s%s", i, name, s->core ? 1 : 0,
              csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est), why,
-             meas ? " (noise measurement, measure=1)" : split_adm ? "" : pr && dsp_prof_adm(pr) >= s->est_noise ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : " (noise measurement)",
+             meas ? " (noise measurement, measure=1)" : split_adm ? "" : pr && s->est == dsp_prof_adm(pr) ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : pr ? " (noise measurement: > profile + 25 %)" : " (noise measurement)",
              s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block",
              pr && pr->heavy ? " warning: heavy plugin (see its profile)" : "");
     if (pr && pr->spike) {
@@ -1523,6 +1532,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             }
             if ((p = strstr(t, "bgsync="))) dsp_bg_sync = p[7] == '1';
             if ((p = strstr(t, "silentadc="))) dsp_silent_nobus = p[10] == '0';   // debug: 0 = ignore the ADC busses
+            for (const char *q = strstr(t, "silent="); q; q = strstr(q + 1, "silent="))
+                if (q == t || q[-1] == ' ' || q[-1] == ';') dsp_silent_off = q[7] == '0';   // debug: 0 = never skip
             if ((p = strstr(t, "wdrop="))) dsp_wdrop = p[6] == '1';
             if ((p = strstr(t, "split="))) {   // voice-parallel split (4i): on (also re-arms tripped slots) | off
                 if (!strncmp(p + 6, "on", 2)) {
