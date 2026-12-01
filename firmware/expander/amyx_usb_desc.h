@@ -1,6 +1,6 @@
 // amyx_usb_desc.h -- the expander's UAC2 function and 3-cable MIDI descriptor
 // pieces, shared by the dev build (mp_usbd_descriptor.c) and the native
-// firmware (tulip/amyboard-native), so both enumerate identically.
+// firmware (firmware/), so both enumerate identically.
 // Include after tusb.h, usb_audio.h and usb_midi.h.
 #ifndef AMYBOARD_AMYX_USB_DESC_H
 #define AMYBOARD_AMYX_USB_DESC_H

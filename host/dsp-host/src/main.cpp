@@ -836,7 +836,7 @@ static int cmd_bench(const Opts &o)
         }
     }
     if (ratios.empty())
-        printf("(no --calib: ESP cost not estimated. The firmware measures the same kernels (dsp-host/src/kernels.c)\n"
+        printf("(no --calib: ESP cost not estimated. The firmware measures the same kernels (dsp/kernels/kernels.c)\n"
                " in cycles per block at n=32; put \"<kernel> <cycles>\" lines in a file and pass --calib.)\n");
     return 0;
 }

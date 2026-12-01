@@ -30,7 +30,7 @@
 
 namespace amyx_dsp {
 
-// static registry (generated from tulip/amyboard/dsp/plugins.list)
+// static registry (generated from dsp/plugins.list)
 const std::vector<const amyx_dsp_plugin_t *> &registry();
 const amyx_dsp_plugin_t *find_plugin(const std::string &name);
 // blocks of n frames until a requested background swap has happened: API v7 swap_frames when set,

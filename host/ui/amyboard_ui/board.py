@@ -1,4 +1,4 @@
-"""The board backend: AMYboard DSP slots over SysEx (docs/amyboard/usb_interface.md §5b).
+"""The board backend: AMYboard DSP slots over SysEx (docs/usb_interface.md §5b).
 
 BoardBackend owns one transport and one worker thread; every round trip runs there, so the
 ParamModel calls (get/set/monitors/note) never block the GUI:
@@ -27,7 +27,7 @@ from typing import Any, Optional
 from .model import Backend, BaseParamModel, PortInfo, ports_from_ttl
 from .transport import AmyxTransport
 
-URI_BASE = "https://github.com/hjanetzek/amyboard/dsp/"
+URI_BASE = "https://github.com/hjanetzek/amyx/dsp/"
 _USBIF = Path(__file__).resolve().parents[2]
 
 
@@ -58,7 +58,7 @@ def _group_symbol(name):
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or None
 
 
-# LV2-wrapper ports the board has no param for (tools/amyboard-usbif/lv2/amyx_lv2.c): the
+# LV2-wrapper ports the board has no param for (host/lv2/amyx_lv2.c): the
 # wrapper's own monitors and controls. Board instances keep them (same widgets) and feed them from
 # board state: meters from the per-slot peaks (proposed firmware field), latency from D L lat=,
 # bend_range from the board's global pitch bend range (D O bend=).

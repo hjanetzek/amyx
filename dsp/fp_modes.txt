@@ -1,5 +1,5 @@
 # fp_modes.txt -- the floating-point mode of each DSP plugin. Read by the host harness
-# (tools/amyboard-usbif/dsp-host) and the native firmware (tulip/amyboard-native), through
+# (host/dsp-host) and the native firmware (firmware/), through
 # fp_modes.cmake in this directory.
 #
 # Format: one "<name> <mode>" per line; '#' starts a comment; blank lines are ignored.

@@ -1,11 +1,11 @@
 // logue_unit.cpp -- host-only front end: loads a Korg logue SDK v2 unit built as a host .so
 // (logue_<unit>.so, see ../CMakeLists.txt) at run time and hosts it through the portable
-// adapter tulip/amyboard/dsp/logue/logue_adapter.c -- the same glue the firmware and the
+// adapter dsp/logue/logue_adapter.c -- the same glue the firmware and the
 // static registry use for compiled-in units (logue.list), so `logue:PATH` and the compiled-in
 // <unit>_<k> plugins behave identically.
 //
 // SPDX-License-Identifier: MIT. Compiles against the logue SDK headers (BSD-3-Clause,
-// https://github.com/korginc/logue-sdk), fetched by tulip/amyboard/dsp/logue/fetch.sh.
+// https://github.com/korginc/logue-sdk), fetched by dsp/logue/fetch.sh.
 //
 // What this file adds on top of the adapter: dlopen() of a private copy of the .so per load
 // (logue units are singletons; dlopen() of one path returns one instance), the probe (sample

@@ -1,4 +1,4 @@
-Third-party code used by the logue unit support (tulip/amyboard/dsp/logue)
+Third-party code used by the logue unit support (dsp/logue)
 ==========================================================================
 
 None of it is vendored in this repository: fetch.sh fetches it at pinned commits into src/

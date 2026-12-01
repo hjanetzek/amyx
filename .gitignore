@@ -1,0 +1,15 @@
+# builds
+build*/
+/host/build*/
+/firmware/build*/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+# fetched sources (fetch.sh; not vendored)
+/firmware/tinyusb/
+/dsp/mi/src/
+/dsp/logue/src/
+# tools
+__pycache__/
+.pytest_cache/
+.cache/
+compile_commands.json

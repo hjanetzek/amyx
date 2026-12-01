@@ -1,6 +1,6 @@
 /* amyx_audio.h - open the AMYboard's USB audio through SDL3 (ALSA backend).
  *
- * Implements both device-selection routes of usb-expander-plan.md §4.1
+ * Implements both device-selection routes of docs/plan.md §4.1
  * (route auto = hint first, then enum; see amyx_audio.c for the reason):
  *   enum : pick the SDL-enumerated device whose name matches the card
  *   hint : set SDL_HINT_AUDIO_ALSA_DEFAULT_{PLAYBACK,RECORDING}_DEVICE to

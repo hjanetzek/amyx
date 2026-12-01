@@ -15,10 +15,10 @@ go-ahead. `device-testing` owns the kernel and the switch-over.
   - The kernel needs the ALSA sequencer (`SND_SEQUENCER`, `snd-seq-midi`) for RtMidi.
     Without it, libamyx falls back to rawmidi (`--midi rawmidi`).
 - After tulipcc is pushed: set `_commit` in `nura-builds/aports/base/amyboard-usbif/APKBUILD`
-  to a commit with the CMake build (`tools/amyboard-usbif/CMakeLists.txt`), run
+  to a commit with the CMake build (`host/CMakeLists.txt`), run
   `abuild checksum`, then `tools/vm-deploy.sh -d s3 -b amyboard-usbif`.
 - Before the push, build inside the VM from a checkout:
-  `pmbootstrap build --arch armv7 --force --src=<tulipcc>/tools/amyboard-usbif amyboard-usbif`.
+  `pmbootstrap build --arch armv7 --force --src=<tulipcc>/host/ amyboard-usbif`.
 - Install (only with the user's OK): `apk add`, then `sudo udevadm control --reload`.
 
 ## 2. Baseline (Wi-Fi)

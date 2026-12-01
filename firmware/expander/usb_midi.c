@@ -457,7 +457,7 @@ uint32_t __wrap_tud_midi_n_stream_read(uint8_t itf, uint8_t cable_num, void *buf
 }
 #endif // AMYX_HAVE_AMY
 
-// DSP slot host (native firmware, tulip/amyboard/dsp/host_esp). Weak defaults
+// DSP slot host (native firmware, dsp/host_esp). Weak defaults
 // for builds without it.
 __attribute__((weak)) bool amyx_dsp_midi_in(const uint8_t ev[4]) {
     (void)ev;
@@ -670,7 +670,7 @@ static void ctrl_handle(const uint8_t *p, uint32_t n) {
             cv_midi_ctrl(p + 1, n - 1, txt, sizeof(txt));
             ctrl_reply('C', txt);
             break;
-        case 'D': {  // DSP slot host: 'D' <sub> [args] (tulip/amyboard/dsp/host_esp)
+        case 'D': {  // DSP slot host: 'D' <sub> [args] (dsp/host_esp)
             char t[CTRL_MAX];
             uint32_t k = n - 1 < sizeof(t) - 1 ? n - 1 : sizeof(t) - 1;
             memcpy(t, p + 1, k);

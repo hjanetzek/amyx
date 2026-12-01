@@ -1,5 +1,5 @@
 // libamyx audio: RtAudio on the board's hw: PCM, with the settings measured good on Linux
-// (usb-expander-plan.md §4.1): one output-only and one input-only stream (never RtAudio's
+// (docs/plan.md §4.1): one output-only and one input-only stream (never RtAudio's
 // linked duplex stream, which silently starves playback), S16_LE at the board's native rate
 // exactly (44100, or 48000 with the 48 kHz firmware; anything else is refused: RtAudio would
 // pick the nearest rate, and nothing here resamples), 2 or 4 output channels, 2 input channels,

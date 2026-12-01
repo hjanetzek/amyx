@@ -23,7 +23,7 @@ class TransportTimeout(TransportError):
 
 
 _HERE = Path(__file__).resolve()
-_USBIF = _HERE.parents[2]   # tools/amyboard-usbif
+_USBIF = _HERE.parents[2]   # host/
 
 
 def find_libamyx():
@@ -45,7 +45,7 @@ class AmyxTransport:
         try:
             self._lib = ctypes.CDLL(path)
         except OSError as e:
-            raise TransportError(f"libamyx not loadable ({path}): {e}; build tools/amyboard-usbif or set AMYX_LIB")
+            raise TransportError(f"libamyx not loadable ({path}): {e}; build host/ or set AMYX_LIB")
         L = self._lib
         try:
             L.amyx_ctl_open.restype = ctypes.c_void_p

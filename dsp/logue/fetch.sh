@@ -2,7 +2,7 @@
 # fetch.sh -- fetch the logue SDK and the proven logue units at pinned commits into src/
 # (gitignored; nothing of it is vendored). Re-running is cheap: existing checkouts are only
 # moved to the pinned commit. Licenses: see NOTICE.
-#   tulip/amyboard/dsp/logue/fetch.sh [DESTDIR]     (default: the src/ directory next to this script)
+#   dsp/logue/fetch.sh [DESTDIR]     (default: the src/ directory next to this script)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dest=${1:-$here/src}

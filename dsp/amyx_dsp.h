@@ -1,8 +1,8 @@
 // amyx_dsp.h -- the AMYboard "DSP slot" plugin API (plan Phase 4c).
 //
 // ONE contract, compiled unchanged by
-//   - the native expander firmware (tulip/amyboard-native, ESP32-S3), and
-//   - the host harness (tools/amyboard-usbif, Linux x86_64/aarch64),
+//   - the native expander firmware (firmware/, ESP32-S3), and
+//   - the host harness (host/, Linux x86_64/aarch64),
 // so a plugin is developed and measured on the host, then built into the
 // firmware without source changes. Plain C99, no platform headers, no
 // allocation, no globals with mutable state, float only.
@@ -320,7 +320,7 @@ typedef struct amyx_dsp_plugin {
 // ---- Registration -------------------------------------------------------------
 // Each plugin source defines exactly one descriptor:
 //   const amyx_dsp_plugin_t amyx_dsp_plugin_am_reverb = { ... };
-// and is listed in tulip/amyboard/dsp/plugins.list. Both hosts build a static
+// and is listed in dsp/plugins.list. Both hosts build a static
 // registry from that list (the host harness may additionally dlopen()
 // plugins that export the symbol `amyx_dsp_plugin`).
 

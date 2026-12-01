@@ -6,14 +6,14 @@
 //       category's stimulus, send its stimulus script (params as SysEx, notes/CC/bend as MIDI)
 //       in real time, and read the slot's cycle stats (D H: mean/p99/max cycles per block) and
 //       misses (D S). Derives the defaults (see derive()) and prints a profile line;
-//       --write updates tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt,
+//       --write updates dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt,
 //       --check compares against it (warns at > 15 % on mean/max, > 25 % on p99, which has
 //       ~9 % bucket resolution).
 //   amyx-dsp bench --stimulus -p <plugin>...   the same stimulus on the host: per-block ns,
 //       the ESP estimate (--calib) next to the board profile line, and the board/host ratio
 //       (for the calibration).
 //
-// Stimulus: tulip/amyboard/dsp/profiles/stimulus/<fx|osc|util>.txt (script) + stim_audio().
+// Stimulus: dsp/profiles/stimulus/<fx|osc|util>.txt (script) + stim_audio().
 #include "profile.hpp"
 #include "wav.hpp"
 
@@ -779,7 +779,7 @@ int cmd_profile(const ProfileOpts &o)
         char date[32];
         strftime(date, sizeof date, "%Y-%m-%d", localtime(&now));
         std::vector<std::string> hdr = {
-            "# AMYboard DSP plugin cost profile (usb-expander-plan.md 4g): " + std::to_string(rate) + " Hz, block " +
+            "# AMYboard DSP plugin cost profile (docs/plan.md 4g): " + std::to_string(rate) + " Hz, block " +
                 std::to_string(block) + " x " + std::to_string(dma) + " DMA, budget " + std::to_string((long)budget) +
                 " cycles/block (240 MHz)",
             "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "

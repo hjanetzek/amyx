@@ -319,7 +319,7 @@ static void test_logue_pitch(const std::vector<const amyx_dsp_plugin_t *> &list)
     }
 }
 
-// ---- MI-based plugins (tulip/amyboard/dsp/mi)
+// ---- MI-based plugins (dsp/mi)
 // fundamental of l[s0, s0+N) by autocorrelation in [f*0.8, f*1.25], parabolic refinement
 static double pitch_ac(const std::vector<float> &l, size_t s0, size_t N, double f_exp)
 {

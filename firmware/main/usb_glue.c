@@ -301,7 +301,7 @@ static void console_task(void *arg) {
             usb_midi_reboot_to_rom_bootloader();
         } else if (!strncmp(c, "nvstest", 7)) {
             // nvstest [n]: n forced CV saves (NVS writes) now, even while streaming --
-            // the IRAM ISR test (usb-expander-plan.md 4b part 1, item 7).
+            // the IRAM ISR test (docs/plan.md 4b part 1, item 7).
             int n = c[7] == ' ' ? atoi(c + 8) : 10;
             int64_t worst = 0, sum = 0;
             int err = 0;

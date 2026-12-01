@@ -1,7 +1,7 @@
 # mi.cmake -- compile the MI-based amyx_dsp plugins (mi.list) into a plugin registry, for the
-# Linux host harness and the native ESP32-S3 firmware alike (usb-expander-plan.md 4f).
+# Linux host harness and the native ESP32-S3 firmware alike (docs/plan.md 4f).
 #
-#   include(<repo>/tulip/amyboard/dsp/mi/mi.cmake)
+#   include(<repo>/dsp/mi/mi.cmake)
 #   amyx_mi_build(TARGET <target> [LIST <mi.list>] [SRC <fetch dir>] [IRAM] [SNAP_PSRAM]
 #                 [EXTRA_FLAGS <target flags...>] [OUT_DESCRIPTORS <var>] [OUT_OBJECTS <var>])
 #
@@ -27,7 +27,7 @@ function(amyx_mi_build)
     set(M_SRC ${AMYX_MI_DIR}/src)
   endif()
   if(NOT EXISTS ${M_SRC}/eurorack/plaits/dsp/voice.h OR NOT EXISTS ${M_SRC}/stmlib/stmlib.h)
-    message(FATAL_ERROR "mi: no eurorack/stmlib in ${M_SRC} (run tulip/amyboard/dsp/mi/fetch.sh)")
+    message(FATAL_ERROR "mi: no eurorack/stmlib in ${M_SRC} (run dsp/mi/fetch.sh)")
   endif()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   set(dsp ${AMYX_MI_DIR}/..)

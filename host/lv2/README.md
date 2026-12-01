@@ -1,6 +1,6 @@
 # AMYboard DSP plugins as LV2 (4h)
 
-The same plugin code that runs in the AMYboard DSP slots (`tulip/amyboard/dsp/`, API
+The same plugin code that runs in the AMYboard DSP slots (`dsp/`, API
 `amyx_dsp.h` v5), as LV2 plugins for desktop hosts and Zynthian (jalv).
 
 - `amyx_lv2.c`: the wrapper, compiled once per plugin together with the plugin's objects.
@@ -14,13 +14,13 @@ The same plugin code that runs in the AMYboard DSP slots (`tulip/amyboard/dsp/`,
 
 ## Build
 
-The bundles are part of the dsp-host build (`tools/amyboard-usbif`). They need the `lv2`
+The bundles are part of the dsp-host build (`host/`). They need the `lv2`
 pkg-config package; `lv2_offline` and the test also need `lilv-0` and `sndfile`.
 
 ```
-cmake -B build tools/amyboard-usbif && cmake --build build
+cmake -B build host/ && cmake --build build
 ls build/lv2/            # biquad_eq.lv2  am_reverb.lv2  macro_osc.lv2  modal_res.lv2
-LV2_PATH=$PWD/build/lv2:/usr/lib/lv2 lv2lint https://github.com/hjanetzek/amyboard/dsp/biquad_eq
+LV2_PATH=$PWD/build/lv2:/usr/lib/lv2 lv2lint https://github.com/hjanetzek/amyx/dsp/biquad_eq
 ```
 
 For packaging the plugins alone, `-DAMYX_LV2_ONLY=ON` builds only the generator and the
@@ -29,11 +29,11 @@ RtMidi, ALSA or libamyx, and no tests. It works on the top-level or on `dsp-host
 `cmake --install` puts the bundles in `<prefix>/<libdir>/lv2` (`AMYX_LV2_INSTALL_DIR`):
 
 ```
-cmake -S tools/amyboard-usbif -B build-lv2 -DAMYX_LV2_ONLY=ON && cmake --build build-lv2
+cmake -S host/ -B build-lv2 -DAMYX_LV2_ONLY=ON && cmake --build build-lv2
 DESTDIR=$pkgdir cmake --install build-lv2 --prefix /usr
 ```
 
-FP flags: each plugin builds in its mode from `tulip/amyboard/dsp/fp_modes.txt` (fast or
+FP flags: each plugin builds in its mode from `dsp/fp_modes.txt` (fast or
 contract), as on the board, and the packager's CFLAGS can't override it. On x86_64 an
 `AMYX_LV2_ONLY` build doesn't add `-mfma` (`AMYX_DSP_FP_HOST_FMA=OFF`), so the bundles run on
 the x86_64 baseline. aarch64 contracts without a flag. `-DAMYX_DSP_FP_MODE=strict` gives the
@@ -44,7 +44,7 @@ names; an instance suffix such as `_0` is dropped from the bundle name.
 
 ## URIs
 
-`https://github.com/hjanetzek/amyboard/dsp/<name>`. Port groups are `<uri>#g_<group>` and
+`https://github.com/hjanetzek/amyx/dsp/<name>`. Port groups are `<uri>#g_<group>` and
 presets are `<uri>#preset_<k>`. Port symbols are the param names, which never change.
 
 ## Ports (in index order)
@@ -142,7 +142,7 @@ per period. `test_bitexact.sh` checks this.
 ## biquad_eq response (for widgets)
 
 The band filters are RBJ cookbook biquads in series. The header of
-`tulip/amyboard/dsp/plugins/biquad_eq/biquad_eq.c` states every coefficient exactly. In short:
+`dsp/plugins/biquad_eq/biquad_eq.c` states every coefficient exactly. In short:
 
 - w0 = 2π·f/rate, with f clamped to 0.45·rate.
 - A = 10^(gain/40) and alpha = sin(w0)/(2Q) for every type.

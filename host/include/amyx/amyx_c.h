@@ -1,5 +1,5 @@
 /* amyx_c.h -- a small C API over libamyx's SysEx control client (amyx::Control on the Synth
- * cable), for language bindings (the Python UI, tools/amyboard-usbif/ui, loads it with ctypes).
+ * cable), for language bindings (the Python UI, host/ui, loads it with ctypes).
  * Same protocol and request ids as amyx::Control; several clients may share one board. */
 #ifndef AMYX_C_H
 #define AMYX_C_H

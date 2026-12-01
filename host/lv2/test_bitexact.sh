@@ -6,7 +6,7 @@
 set -eu
 (set -o pipefail) 2>/dev/null && set -o pipefail   # POSIX sh (busybox/dash) safe
 D=$1 H=$2 B=$3 W=$4
-U=https://github.com/hjanetzek/amyboard/dsp
+U=https://github.com/hjanetzek/amyx/dsp
 export LV2_PATH="$B${LV2_PATH:+:$LV2_PATH}"
 mkdir -p "$W"
 cd "$W"

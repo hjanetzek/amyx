@@ -1,5 +1,5 @@
 # libamyx + amyx-test + examples: host side of the AMYboard USB expander
-# (usb-expander-plan.md §4; docs/amyboard/usb_interface.md).
+# (docs/plan.md §4; docs/usb_interface.md).
 #
 #   cmake -B build [-DAMYX_WITH_SDL=OFF] [-DBUILD_SHARED_LIBS=OFF] && cmake --build build
 #   cmake --install build --prefix /usr
@@ -106,7 +106,7 @@ if(Python3_FOUND)
   endif()
 endif()
 
-# --- amyx-dsp: DSP slot plugin harness (dsp-host/, plugins in tulip/amyboard/dsp) ------
+# --- amyx-dsp: DSP slot plugin harness (dsp-host/, plugins in dsp) ------
 option(AMYX_BUILD_DSP "Build the DSP slot harness amyx-dsp and its plugin tests" ON)
 if(AMYX_BUILD_DSP)
   add_subdirectory(dsp-host)

@@ -1,5 +1,5 @@
 # AMYboard (shorepine, USB vendor caf0; expander mode caf0:4019): class-compliant UAC2 +
-# USB-MIDI + CDC-ACM, bound by snd-usb-audio and cdc_acm (usb-expander-plan.md §4.3).
+# USB-MIDI + CDC-ACM, bound by snd-usb-audio and cdc_acm (docs/plan.md §4.3).
 #
 # - group audio, mode 0660, uaccess: the card's PCM/rawmidi/control nodes, the REPL tty and the
 #   raw usbdevfs node for users in "audio" (and the seat's user, where logind/elogind run)

@@ -1,23 +1,23 @@
 # amyx-dsp: host harness for AMYboard DSP slot plugins
 
 A DSP slot plugin is plain C99 (or C++) written against
-[`tulip/amyboard/dsp/amyx_dsp.h`](../../../tulip/amyboard/dsp/amyx_dsp.h) (API v2). The same
+[`dsp/amyx_dsp.h`](../../../dsp/amyx_dsp.h) (API v2). The same
 source builds into the native AMYboard firmware (ESP32-S3) and into this harness on Linux.
 Plugins are written, tested and measured here first.
 
 ```
-cmake -S tools/amyboard-usbif -B build && cmake --build build      # builds dsp-host/ too
+cmake -S host/ -B build && cmake --build build      # builds dsp-host/ too
 ctest --test-dir build                                             # plugin tests (and lints)
 build/dsp-host/amyx-dsp list                                       # registry, params, presets
 build/dsp-host/amyx-dsp check am_reverb                          # pass/warn/fail report
-make -C tools/amyboard-usbif esp-lint                              # ESP32-S3 cross-check (docker)
+make -C host/ esp-lint                              # ESP32-S3 cross-check (docker)
 ```
 
 ## Writing a plugin
 
-1. Make a directory `tulip/amyboard/dsp/plugins/<name>/`. All `*.c/*.cpp/*.cc` files in it are
+1. Make a directory `dsp/plugins/<name>/`. All `*.c/*.cpp/*.cc` files in it are
    compiled, with the directory on the include path. Append `<name>` to
-   `tulip/amyboard/dsp/plugins.list` (append only; `#` starts a comment).
+   `dsp/plugins.list` (append only; `#` starts a comment).
 2. Define exactly one descriptor, `const amyx_dsp_plugin_t amyx_dsp_plugin_<name> = {...}`.
    In C++ it must be `extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_<name> = {...};`:
    a namespace-scope `const` has internal linkage in C++, and the generated registry would not
@@ -47,8 +47,8 @@ tanks, `mem` and `fast_mem`), `gain` (the firmware agent's test plugin).
 
 ### FP modes and the deviation metric
 
-Every plugin is compiled in its own FP mode, from the table `tulip/amyboard/dsp/fp_modes.txt`.
-Both builds read it through `tulip/amyboard/dsp/fp_modes.cmake`, which `mi.cmake` and
+Every plugin is compiled in its own FP mode, from the table `dsp/fp_modes.txt`.
+Both builds read it through `dsp/fp_modes.cmake`, which `mi.cmake` and
 `logue.cmake` include. Each table line is `<unit> strict|contract|fast`:
 - the unit name is a plugins.list directory, an mi.list name or a logue.list name, and covers
   all of its instances (`waves` covers waves_0 and waves_1);
@@ -310,7 +310,7 @@ conditions, then derives their defaults.
   recorded as refused.
 - **Audio:** the runner loads the plugin in slot 0 and streams 4-ch USB audio at the board's
   rate: program material on OUT 1/2, and the category stimulus on OUT 3/4.
-- **Stimulus script:** `tulip/amyboard/dsp/profiles/stimulus/<fx|osc|util>.txt` plays in real
+- **Stimulus script:** `dsp/profiles/stimulus/<fx|osc|util>.txt` plays in real
   time:
   - params are sent as SysEx, coalesced, at most 80/s;
   - notes, CC and bend are sent as MIDI on the Synth cable, forwarded to the slot.
@@ -396,7 +396,7 @@ per-voice streams; voice 0 keeps the global one. As a result:
   from voice 0's stream. That draw was a data race between threads in 1.0.
 
 
-`tulip/amyboard/dsp/mi/` builds two native plugins on Emilie Gillet's MIT eurorack code:
+`dsp/mi/` builds two native plugins on Emilie Gillet's MIT eurorack code:
 `macro_osc` (24 synthesis models) and `modal_res` (6 resonator models, polyphony 1/2/4). The
 sources are fetched by `mi/fetch.sh` at pinned commits into `mi/src/` (gitignored), and
 `mi/NOTICE` has the license. `mi/mi.cmake` (`amyx_mi_build()`) compiles them into the host's
@@ -439,18 +439,18 @@ plugin names are `<name>_<k>`.
 ## Hosting Korg logue SDK v2 units
 
 NTS-1 mkII units (osc, modfx, delfx, revfx; logue SDK v2) run as amyx_dsp plugins through one
-portable adapter, `tulip/amyboard/dsp/logue/logue_adapter.c`. It is plain C99, without
+portable adapter, `dsp/logue/logue_adapter.c`. It is plain C99, without
 allocation or I/O, and it is shared by every build:
 
 - **compiled in** (the firmware and the host's static registry). The units in
-  `tulip/amyboard/dsp/logue/logue.list` are built from source through `logue/logue.cmake`.
+  `dsp/logue/logue.list` are built from source through `logue/logue.cmake`.
   Each instance *k* becomes a normal plugin, `amyx_dsp_plugin_<unit>_<k>`.
 - **loaded at run time** (host only, for prototyping a unit): `-p logue:PATH.so` loads a
   unit .so (`logue/logue_unit.cpp` dlopen()s a private copy and probes it).
 
-The SDK and the units are **not** vendored. `tulip/amyboard/dsp/logue/fetch.sh` fetches them
-at pinned commits into `tulip/amyboard/dsp/logue/src/` (gitignored). Licenses are in
-`tulip/amyboard/dsp/logue/NOTICE`: Korg BSD-3 for the SDK, websim, waves and pluck;
+The SDK and the units are **not** vendored. `dsp/logue/fetch.sh` fetches them
+at pinned commits into `dsp/logue/src/` (gitignored). Licenses are in
+`dsp/logue/NOTICE`: Korg BSD-3 for the SDK, websim, waves and pluck;
 techno-cat MIT for the delfx/revfx templates.
 
 ### Adding a logue unit (both builds)
@@ -458,7 +458,7 @@ techno-cat MIT for the delfx/revfx templates.
 1. Make the sources available. Either add a `fetch` line with a pinned commit to `fetch.sh`,
    or (for a local test) put the unit dir under `logue/src/`. Run `fetch.sh`, and add the
    license to `NOTICE`.
-2. Append a line to `tulip/amyboard/dsp/logue/logue.list`:
+2. Append a line to `dsp/logue/logue.list`:
    `<name> <unit dir relative to src/> <instances>`. For example
    `waves logue-sdk/platform/nts-1_mkii/waves 2` gives `waves_0` and `waves_1`. The unit dir
    is the one with `unit.cc` and `header.c`. All `*.c/*.cc/*.cpp` in it and in its `lib/` are
@@ -480,7 +480,7 @@ techno-cat MIT for the delfx/revfx templates.
 ### How the build works (`logue/logue.cmake`, `amyx_logue_build()`)
 
 ```
-include(<repo>/tulip/amyboard/dsp/logue/logue.cmake)
+include(<repo>/dsp/logue/logue.cmake)
 amyx_logue_build(TARGET <lib> [IRAM] [EXTRA_FLAGS <target flags>]
                  OUT_DESCRIPTORS descs [OUT_OBJECTS objs] [LIST ...] [SRC ...])
 # then add `extern const amyx_dsp_plugin_t <d>;` / `&<d>,` for each d in descs to the registry
@@ -544,7 +544,7 @@ amyx_logue_build(TARGET <lib> [IRAM] [EXTRA_FLAGS <target flags>]
    wavetables and noise) replace the hardware runtime. `osc_api`/`fx_api` are linked before
    the unit, so their static objects are constructed first. The wavetables' `section(".oscapi.r0")`
    attributes are dropped: on the ESP they would be orphan writable sections, i.e. 48 KB of DRAM.
-2. **CMSIS**: `tulip/amyboard/dsp/logue/shim/arm_math.h` (MIT, written from the ARMv7E-M
+2. **CMSIS**: `dsp/logue/shim/arm_math.h` (MIT, written from the ARMv7E-M
    semantics) replaces CMSIS for `utils/cortexm.h`. It has portable C for the scalar and SIMD
    intrinsics (`__SSAT`, `__QADD16`, `__SMMUL`, `__SMLAD`, ...). Barriers are no-ops.
 3. `-include stddef.h`: SDK `utils/buffer_ops.h` uses `size_t` without including it.

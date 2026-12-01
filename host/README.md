@@ -3,14 +3,14 @@
 This directory holds the Linux host software for the AMYboard in **expander mode**
 (`caf0:4019`: UAC2 audio with 2 or 4 out / 2 in, three USB-MIDI cables Synth/DIN/CV, and the
 SysEx control channel). The user documentation is
-[`docs/amyboard/usb_interface.md`](../../docs/amyboard/usb_interface.md); the design and the
-measurements are in `usb-expander-plan.md` §4.
+[`docs/usb_interface.md`](../../docs/usb_interface.md); the design and the
+measurements are in `docs/plan.md` §4.
 
 - **libamyx**: a C++17 library for C++ programs that drive the board (RtAudio + RtMidi on
   ALSA, plus discovery and the SysEx control client).
 - **amyx-test**: the test and control tool, a thin client of libamyx.
 - **dsp-host/**: `amyx-dsp`, the host harness for the DSP slot plugins
-  (`tulip/amyboard/dsp/amyx_dsp.h`): offline WAV, real-time, bench, check and board compare
+  (`dsp/amyx_dsp.h`): offline WAV, real-time, bench, check and board compare
   modes, plugin tests, the ESP cross-check (`make esp-lint`) and the logue SDK unit adapter.
   See [dsp-host/README.md](dsp-host/README.md).
 - **examples/**: `amyx_play.cpp`, the template for an application; `ch34_fx.py`, which runs on

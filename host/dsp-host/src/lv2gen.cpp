@@ -1,5 +1,5 @@
 // lv2gen.cpp -- `amyx-dsp lv2 --out DIR [plugin...]`: the TTL of each plugin's LV2 bundle (4h).
-// The ports follow tools/amyboard-usbif/lv2/amyx_lv2_layout.h, which the wrapper uses too.
+// The ports follow host/lv2/amyx_lv2_layout.h, which the wrapper uses too.
 // Writes DIR/<bundle>.lv2/{manifest.ttl,<bundle>.ttl[,presets.ttl][,models.json]}; the binary
 // <bundle>.so (the wrapper + the plugin) is built by CMake into the same directory.
 // SPDX-License-Identifier: MIT
@@ -24,7 +24,7 @@ extern "C" {
 
 namespace amyx_dsp {
 
-const char *const kLv2UriBase = "https://github.com/hjanetzek/amyboard/dsp/";
+const char *const kLv2UriBase = "https://github.com/hjanetzek/amyx/dsp/";
 
 // the bundle/LV2 name: instance suffixes dropped (macro_osc_0 -> macro_osc)
 std::string lv2_name(const std::string &n)
@@ -434,7 +434,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
     if (p->license && !strcmp(p->license, "MIT"))
         f << "    doap:license <http://opensource.org/licenses/mit> ;\n";
-    f << "    doap:maintainer [ foaf:name \"AMYboard DSP\" ; foaf:homepage <https://github.com/hjanetzek/amyboard> ] ;\n";
+    f << "    doap:maintainer [ foaf:name \"amyx\" ; foaf:homepage <https://github.com/hjanetzek/amyx> ] ;\n";
     f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
     f << "    lv2:requiredFeature urid:map ;\n";
     f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";

@@ -1,7 +1,7 @@
 # logue.cmake -- compile Korg logue SDK v2 units into a plugin registry, for the Linux host
-# harness and the native ESP32-S3 firmware alike (usb-expander-plan.md 4d step 1).
+# harness and the native ESP32-S3 firmware alike (docs/plan.md 4d step 1).
 #
-#   include(<repo>/tulip/amyboard/dsp/logue/logue.cmake)
+#   include(<repo>/dsp/logue/logue.cmake)
 #   amyx_logue_build(TARGET <target>            # gets the instance objects, glue, adapter, runtime
 #                    [LIST <logue.list>]        # default: logue.list next to this file
 #                    [SRC <fetch dir>]          # default: src/ next to this file (fetch.sh)
@@ -39,7 +39,7 @@ function(amyx_logue_build)
   endif()
   set(sdk ${L_SRC}/logue-sdk)
   if(NOT EXISTS ${sdk}/platform/nts-1_mkii/common/runtime.h)
-    message(FATAL_ERROR "logue: no logue SDK in ${L_SRC} (run tulip/amyboard/dsp/logue/fetch.sh)")
+    message(FATAL_ERROR "logue: no logue SDK in ${L_SRC} (run dsp/logue/fetch.sh)")
   endif()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   # host compilers for the probe (in a cross build these are not the target compilers)

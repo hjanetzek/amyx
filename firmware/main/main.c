@@ -1,5 +1,5 @@
 // main.c -- AMYboard native USB expander firmware (no MicroPython, no AMY).
-// usb-expander-plan.md §3.6 / Phase 4b part 1. Boot order:
+// docs/plan.md §3.6 / Phase 4b part 1. Boot order:
 //   NVS -> boot check (ROM bootloader request from SysEx B0 / the 1200-bps
 //   touch, else start the CV writer + CV-in tasks, cv_midi.c) -> I2C0 ->
 //   PCM9211 (crystal clock) -> GP8413 -> TRS MIDI UART -> I2S block loop ->

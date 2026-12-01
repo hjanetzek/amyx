@@ -1,6 +1,6 @@
 # USB audio device prior art: notes for the AMYboard expander
 
-Research notes for `usb-expander-plan.md` §3.2 / §3.2b (Phase 1 and 1b), collected
+Research notes for `docs/plan.md` §3.2 / §3.2b (Phase 1 and 1b), collected
 2026-11-28. No hardware was used. TinyUSB facts come from reading hathach/tinyusb
 master (`40b17972`, 2026-11-27), releases 0.18.0 to 0.21.0, and the PRs and issues
 linked below. FIFO arithmetic is in 32-bit words.

@@ -6,7 +6,7 @@
 //     through link-time wraps of i2s_channel_read/write, AMY reads USB-MIDI
 //     cable 0 through wrapped tud_midi_n_* calls and the TRS MIDI UART through
 //     a wrapped uart_read_bytes.
-//   - the native firmware (tulip/amyboard-native, -DAMYX_NATIVE=1): no
+//   - the native firmware (firmware/, -DAMYX_NATIVE=1): no
 //     MicroPython, no AMY. Its own block loop calls the usb_audio_block_*()
 //     hooks directly, its own UART task feeds usb_midi_din_rx().
 //

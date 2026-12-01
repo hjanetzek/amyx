@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """esp_lint.py -- static ESP32-S3 cross-check of DSP slot plugins (no board needed).
 
-Compiles every plugin with the firmware's xtensa-esp32s3-elf-gcc flags (tulip/amyboard-native,
+Compiles every plugin with the firmware's xtensa-esp32s3-elf-gcc flags (firmware/,
 -O2 -mlongcalls -ffunction-sections ...), then reads the objects with nm/objdump and reports per
 plugin and function:
   soft-double helpers (__adddf3, __muldf3, __extendsfdf2, ...)   FAIL inside process(), else WARN
@@ -15,7 +15,7 @@ plugin and function:
 (relocations of each -ffunction-sections section; static helpers inlined by -O2 count as
 process itself).
 
-Logue units (--logue BUILD: an esp_logue/ cross build of tulip/amyboard/dsp/logue/logue.list,
+Logue units (--logue BUILD: an esp_logue/ cross build of dsp/logue/logue.list,
 the same logue.cmake pipeline as the firmware): per instance <unit>_<k> the prefixed unit object
 + its glue + the adapter are analyzed; process() roots are amyx_logue_process and the instance's
 unit_render (called through a pointer). Mutable globals inside the prefixed instance object are
@@ -24,8 +24,8 @@ the unit's singleton state, private to the instance by construction: whitelisted
 runtime (websim LUTs/wavetables) must have none.
 
 Usage (inside espressif/idf:v5.4.1, see esp_lint.sh):
-  esp_lint.py --dsp tulip/amyboard/dsp [--plugins-list FILE] [--extra DIR...] [--out DIR] [--strict]
-  esp_lint.py --dsp tulip/amyboard/dsp --logue BUILD [--strict]
+  esp_lint.py --dsp dsp [--plugins-list FILE] [--extra DIR...] [--out DIR] [--strict]
+  esp_lint.py --dsp dsp --logue BUILD [--strict]
 Exit status 1 on any FAIL.
 """
 import argparse
@@ -41,7 +41,7 @@ FLAGS = ("-mlongcalls -O2 -ffunction-sections -fdata-sections -fno-jump-tables -
          "-Wall -Wextra -Wno-unused-parameter -Wdouble-promotion -gdwarf-4").split()
 CFLAGS = ["-std=gnu17"]
 CXXFLAGS = ["-std=gnu++2b", "-fno-exceptions", "-fno-rtti"]
-# per-plugin FP flags: tulip/amyboard/dsp/fp_modes.txt (as fp_modes.cmake; --fp-mode overrides)
+# per-plugin FP flags: dsp/fp_modes.txt (as fp_modes.cmake; --fp-mode overrides)
 FP_FLAGS = {"strict": ["-ffp-contract=off", "-fno-fast-math", "-fno-unsafe-math-optimizations"],
             "contract": ["-ffp-contract=fast", "-fno-fast-math", "-fno-unsafe-math-optimizations"],
             "fast": ["-ffast-math", "-fno-finite-math-only", "-ffp-contract=fast"]}

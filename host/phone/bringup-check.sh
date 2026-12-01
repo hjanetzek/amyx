@@ -1,5 +1,5 @@
 #!/bin/sh
-# AMYboard USB expander, phone bring-up check (usb-expander-plan.md §4.4, phase 0b): the
+# AMYboard USB expander, phone bring-up check (docs/plan.md §4.4, phase 0b): the
 # Galaxy S III Neo (s3ve3g, postmarketOS/Nura, MSM8226) as the USB host, the AMYboard
 # (caf0:4019, UAC2 + USB-MIDI + CDC) as the device.
 #

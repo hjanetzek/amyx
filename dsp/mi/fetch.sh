@@ -1,7 +1,7 @@
 #!/bin/sh
 # fetch.sh -- fetch the Mutable Instruments eurorack code (plaits/, rings/) and stmlib at pinned
 # commits into src/ (gitignored; nothing of it is vendored). Licenses: see NOTICE.
-#   tulip/amyboard/dsp/mi/fetch.sh [DESTDIR]     (default: the src/ directory next to this script)
+#   dsp/mi/fetch.sh [DESTDIR]     (default: the src/ directory next to this script)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dest=${1:-$here/src}

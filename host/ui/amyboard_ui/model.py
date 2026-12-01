@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
-_REPO = Path(__file__).resolve().parents[4]   # the tulipcc checkout
+_REPO = Path(__file__).resolve().parents[3]   # the amyx checkout
 
 
 def zynwidgets_candidates():

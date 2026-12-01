@@ -1,8 +1,9 @@
-# AMYboard native USB expander firmware (usb-expander-plan.md §3.6, Phase 4b part 1):
-# a plain ESP-IDF app, no MicroPython, no AMY. Reuses the expander modules from
-# ../amyboard (usb_audio.c, usb_midi.c, cv_midi.c, the vendored TinyUSB dcd and
-# audio class) and TinyUSB 0.17 from ../../micropython/lib/tinyusb as plain sources.
+# AMYboard native USB expander firmware (docs/plan.md §3.6, Phase 4b part 1):
+# a plain ESP-IDF (v5.4.1) app. The expander modules are in expander/ (usb_audio.c,
+# usb_midi.c, cv_midi.c, our patched TinyUSB dcd and audio class), the DSP slot host and
+# plugins in ../dsp, TinyUSB 0.17.0 in tinyusb/ (run ./fetch.sh first).
 #
+#   ./fetch.sh                                     # TinyUSB (and ../dsp/mi, ../dsp/logue if wanted)
 #   idf.py -B build build                          # default block 32 x 4 DMA
 #   idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build
 #
@@ -21,8 +22,8 @@ set(AMYX_USB_IRAM 1 CACHE STRING "USB ISR path in IRAM (ESP_INTR_FLAG_IRAM)")
 set(AMYX_DSP_IRAM 1 CACHE STRING "DSP slot host real-time path and plugins in IRAM")
 # Default on (user decision 2026-11-29): bit-exact host/board plugin parity; costs
 # ~10-20% CPU per float-heavy plugin (biquad_eq +21%, am_reverb +10%). 0 = allow FMA.
-set(AMYX_LOGUE 1 CACHE STRING "compile the logue units of tulip/amyboard/dsp/logue/logue.list (if fetched)")
-set(AMYX_MI 1 CACHE STRING "compile the MI plugins of tulip/amyboard/dsp/mi/mi.list (if fetched)")
+set(AMYX_LOGUE 1 CACHE STRING "compile the logue units of dsp/logue/logue.list (if fetched)")
+set(AMYX_MI 1 CACHE STRING "compile the MI plugins of dsp/mi/mi.list (if fetched)")
 set(AMYX_MI_IRAM 0 CACHE STRING "all MI plugin code in IRAM (macro_osc is ~86 KB)")
 set(AMYX_MI_IRAM_UNITS "" CACHE STRING "MI units whose code goes to IRAM, e.g. modal_res")
 set(AMYX_LOGUE_STATE_PSRAM "" CACHE STRING "logue units whose zero-initialized state goes to PSRAM (.ext_ram.bss; needs sdkconfig.extbss), e.g. pluck")

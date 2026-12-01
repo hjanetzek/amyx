@@ -1,6 +1,6 @@
 # What could run in the native AMYboard firmware's DSP hook (besides AMY)
 
-Research notes, 2026-11-29. Context: `tulip/amyboard-native/` (Phase 4b part 1) runs
+Research notes, 2026-11-29. Context: `firmware/` (Phase 4b part 1) runs
 TinyUSB UAC2 (4 OUT / 2 IN, S16), the stereo PCM9211 ADC and the PCM5101A DAC, 3 USB-MIDI
 cables, 2 CV in and 2 CV out, with **no MicroPython and no AMY**. The audio loop is in
 `main/audio_io.c`: `i2s_channel_read()` → `usb_audio_block_in()` → `usb_audio_block_out(NULL)`

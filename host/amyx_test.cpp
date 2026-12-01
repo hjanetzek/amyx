@@ -1,5 +1,5 @@
 // amyx-test -- test and control tool for the AMYboard USB expander, a thin client of libamyx
-// (usb-expander-plan.md §4.2, docs/amyboard/usb_interface.md). Run without arguments for usage.
+// (docs/plan.md §4.2, docs/usb_interface.md). Run without arguments for usage.
 #include <amyx/amyx.hpp>
 
 #include "amyx_card.h"
@@ -1932,7 +1932,7 @@ static int forward_dsp_profile(int argc, char **argv)
     for (auto &c : cand)
         if (c.find('/') == std::string::npos ? true : access(c.c_str(), X_OK) == 0)
             execvp(c.c_str(), av.data());
-    fprintf(stderr, "amyx-test dsp profile: amyx-dsp not found (build tools/amyboard-usbif with dsp-host)\n");
+    fprintf(stderr, "amyx-test dsp profile: amyx-dsp not found (build host/ with dsp-host)\n");
     return 2;
 }
 

@@ -31,7 +31,7 @@ the host opens the device at 44.1 kHz directly.
 
 ## 1. Hardware facts the design depends on
 
-Taken from `tulip/amyboard/pins.h`, `amyboard_support.c`,
+Taken from `firmware/expander/pins.h`, `amyboard_support.c`,
 `tulip/shared/amy_connector.c`, `docs/amyboard/modular.md` and the v1.4 schematic.
 
 | Block | Part | Interface | Notes |
@@ -169,7 +169,7 @@ could be switched at runtime. That's out of scope for v1.
 - Implement the UAC2 class callbacks: `tud_audio_get_req_entity_cb` and
   `tud_audio_set_req_entity_cb` (clock rate/valid, mute/volume ranges), plus
   `tud_audio_set_itf_cb` and `tud_audio_set_itf_close_EP_cb` (stream start/stop).
-  Put them in a new file, `tulip/amyboard/usb_audio.c`.
+  Put them in a new file, `firmware/expander/usb_audio.c`.
 
 ### 3.2 Audio path
 
@@ -286,7 +286,7 @@ packets.
   (`amy/src/api.c:241`), which feeds oscillators with `wave=AUDIO_EXT0/1`
   (`amy.h:365`). USB OUT 3/4 as an FX send needs no AMY change. Only the OUT 1/2 →
   DAC mix point may need a new hook.
-- Prior art and full notes: `tools/amyboard-usbif/docs/usb-audio-prior-art.md`
+- Prior art and full notes: `docs/usb-audio-prior-art.md`
   (WeebLabs DSPi RP2040 8 ch; esp-iot-solution `usb_device_uac`; TinyUSB PRs
   #3150/#3153/#3984/#4013/#4115/#4234).
 
@@ -306,7 +306,7 @@ packets.
 
 ### 3.4 MIDI ↔ CV engine (cable 2)
 
-New C module, `tulip/amyboard/cv_midi.c`, with a Python config API in
+New C module, `firmware/expander/cv_midi.c`, with a Python config API in
 `amyboard.py`.
 
 **Output (USB cable 2 → CV out 1/2).** Each CV out gets one of these sources:
@@ -514,7 +514,7 @@ backend in `amyx-test`; measurements are in §6.
   The udev rule in §4.3 sets `PULSE_IGNORE=1` / `ACP_IGNORE=1` on the AMYboard so
   PipeWire/Pulse leave it alone. Otherwise the test app reports `EBUSY` clearly.
 
-### 4.2 `amyx-test`: test app (`tools/amyboard-usbif/`, backends rtaudio-alsa / rtaudio-jack / sdl)
+### 4.2 `amyx-test`: test app (`host/`, backends rtaudio-alsa / rtaudio-jack / sdl)
 
 A C/C++ program (alsa-lib, RtAudio, RtMidi, SDL3; plain Makefile with
 `pkg-config sdl3 alsa rtaudio rtmidi`). The backend is chosen with
@@ -545,7 +545,7 @@ subcommands for CI and hwci; an SDL window for interactive use is planned.
 - `amyx-test loopback --seconds N --samples 128|256` — the audio test in §4.6,
   exiting with a nonzero status on failure.
 
-### 4.3 System integration files (`tools/amyboard-usbif/linux/`)
+### 4.3 System integration files (`host/linux/`)
 
 - `99-amyboard.rules` (udev):
   - Stable symlinks (`/dev/amyboard-repl`) and `uaccess` so users get access.
@@ -678,7 +678,7 @@ without a display (no video subsystem).
 | **1. Audio path** ✅ (2026-11-28) | Ring buffers, AMY mix hook (amy PR), feedback loop, stats | Loopback runs clean for 12 h; latency measured and documented. **Done:** USB OUT → line out mixed with AMY (I2S read/write wrapped at link time, no amy change); ADC → IN; PCM9211 crystal is master; IN packets 44/45 steered by ring fill. Results: 1 h soak clean, 10 min stress clean (duplex + MIDI flood + REPL), restart test 20/20, playback-only clean. Latency (6×256 I2S DMA) is about 44 ms playback; that's the next step. |
 | **1b. Multichannel + AMY FX** ✅ (2026-11-28) | §3.2b: 4 OUT / 2 IN (1-packet RX FIFO patch), USB channels as AMY audio-in sources, FX/mix to the DAC | 4 OUT / 2 IN streams clean for 1 h with RtAudio split streams; AMY effects audibly applied to OUT 3/4 via the loopback cable; FIFO budget read back from the registers **Done:**
 - #3984 RX FIFO formula backported: 232/256 words read back from the hardware.
-- OUT alt1 = 2 ch, alt2 = 4 ch (quad 0x33); IN alt1/alt2 = 2 ch (matching implicit FB). OUT 1/2 go dry to the DAC; OUT 3/4 go to AMY `AUDIO_EXT0/1` via `amy_set_external_input_buffer()` (`ch34='amy'|'dry'|'off'`, SysEx `zX A`); example `tools/amyboard-usbif/examples/ch34_fx.py`.
+- OUT alt1 = 2 ch, alt2 = 4 ch (quad 0x33); IN alt1/alt2 = 2 ch (matching implicit FB). OUT 1/2 go dry to the DAC; OUT 3/4 go to AMY `AUDIO_EXT0/1` via `amy_set_external_input_buffer()` (`ch34='amy'|'dry'|'off'`, SysEx `zX A`); example `host/examples/ch34_fx.py`.
 - Prefill raised to 224 at 64×4, because OUT is taken before the render, so playback is about 10.4 ms.
 - Results: restart 6/6, 2↔4 ch alt switching ×40 with no stall, 10-min stress clean, LPF on ch 3/4 proven by spectrum; AMY load 0.25 with the FX patch.
 - **Watch:** the first 1 h soak had 4 discontinuities in one second (t=3488 s) with all device counters at 0; the rerun was clean, cause unexplained.
@@ -696,7 +696,7 @@ without a display (no video subsystem).
 - **User to do:** the meter procedure for ±3 cents (`cv_cal_ref`/`cv_calibrate`). |
 | **4. Host tooling** ✅ (2026-11-28) | Full `amyx-test` (window + headless; RtAudio/RtMidi backends, SDL3 for comparison), `amyx_midi.c`/`amyx_rtaudio.cpp`/`amyx_rtmidi.cpp` reusable by the C++ target app, udev rules, docs | Fresh Linux box with no sound server: plug in, and a C++ program using RtAudio/RtMidi on ALSA opens audio and all 3 MIDI cables with no extra setup **Done:**
 - `libamyx` (C++17, CMake package + pkg-config): discovery by role/serial; `Audio` (RtAudio split, hw:, exactly 44.1k S16, 2/4 ch, checked RT, /proc xruns); `MidiPort` (seq, rawmidi fallback); `Control` (typed SysEx client).
-- `amyx-test` is now a thin client: info/stats/audio/cv/reboot/meter (independent ch 3/4)/loopback/monitor. `examples/amyx_play.cpp` is the C++ app template. `docs/amyboard/usb_interface.md`. nura-builds APKBUILD with -dev/-doc, armv7 VM build + ctest passing.
+- `amyx-test` is now a thin client: info/stats/audio/cv/reboot/meter (independent ch 3/4)/loopback/monitor. `examples/amyx_play.cpp` is the C++ app template. `docs/usb_interface.md`. nura-builds APKBUILD with -dev/-doc, armv7 VM build + ctest passing.
 - Results: 10-min 4-ch meter clean; app round trip 23.3 ms (128×2) / 20.3 ms (64×2); reboot + reconnect 2.8 s.
 - **Open:**
   - ~~USB serial changes between builds~~ (fixed in 5a).
@@ -714,16 +714,16 @@ without a display (no video subsystem).
 - TinyUSB #3293 (dwc2 ZLP OUT reported as a full packet) does not apply: the bug came with the 0.18+ RX refactor (`if (byte_count != 0)` around the short-packet truncation); 0.17's vendored code truncates for bcnt = 0 too.
 - 256-sample assumptions fixed: `amyboard.draw_waveform()`, `self_test.input_rms()` (unpacked a fixed 512 samples), `tulip.amy_set_external_input_buffer()` (fixed 1024 B, expander only). Left: `amy/amy/constants.py` `AMY_BLOCK_SIZE=256` (amy submodule; no on-device user found). |
 | **4b part 1. Native firmware without AMY and MicroPython** ✅ (2026-11-29) | Standalone ESP-IDF app: own I2S (ESP32 slave to the PCM9211), native PCM9211/GP8413 init, own UART MIDI, TinyUSB glue without `mp_usbd` (CDC as console incl. the 1200-bps bootloader touch), the expander modules reused, OUT 3/4 = dry/off, smaller blocks for lower latency, USB ISR in IRAM if feasible; flashed to ota_0 with the stock firmware in ota_1 (B1) | Same test suite as the dev build (restart, 1 h 4-ch soak, stress, MIDI/CV loops, libamyx/amyx-test unchanged), lower playback latency **Done:**
-- `tulip/amyboard-native/`, standalone IDF, sharing `usb_audio`/`usb_midi`/`cv_midi`/the vendored TinyUSB with the dev build via `amyx_port.h` + block hooks; TinyUSB 0.17 from `micropython/lib/tinyusb`.
+- `firmware/`, standalone IDF, sharing `usb_audio`/`usb_midi`/`cv_midi`/the vendored TinyUSB with the dev build via `amyx_port.h` + block hooks; TinyUSB 0.17 from `micropython/lib/tinyusb`.
 - Same caf0:4019 descriptors; CDC console; 1200-bps touch, B0/B1/R work.
 - Default 32×4: device playback 5.8 ms (dev 10.9), analog RTT 17.8 ms; TRS RTT 1.08 ms; reboot reconnect 1.5 s.
 - USB ISR in IRAM: 0 missed frames during NVS writes (flash ISR: 422/384). Audio still drops during flash *erases* (cache off), so `C W` stays refused while streaming.
 - Restart 6/6, 1 h 4-ch soak and 10-min stress clean.
 - Part 2 needs: an AMY render-one-block entry (likely a small amy change), AMY MIDI fed from cable 0, CV/coef hooks, PSRAM, the drums partition, probably 64×3/64×4, boot synth defaults. |
 | **4b part 2. AMY back as a C library: optional, later** (deferred 2026-11-29; the user needs the board as an interface: audio/MIDI/CV + DSP slots) | AMY linked natively (no MicroPython) behind the part 1 block hook; default synth on cable 0; OUT 3/4 into AMY again | Parity with the dev build's AMY features **If picked up:** host AMY as one DSP slot type (render-one-block entry, ≥64-frame blocks, so about 9 ms device playback instead of 5.8 ms; 8 Juno voices + FX ≈ 67% at 64 frames), PSRAM for the drums partition, AMY MIDI from cable 0, `set_cv_out` via the CV writer. Until then, the stock MicroPython+AMY firmware in ota_1 (B1 / `amyx-test reboot other`) covers standalone-synth use. |
-| **4c. DSP slot API** ✅ (2026-11-29) | Shared plain-C plugin ABI `tulip/amyboard/dsp/amyx_dsp.h` (float busses ADC/USB OUT 1–4 → DAC/USB IN 1–2, CV in/out, params, host-provided mem/fast_mem, single-thread contract). Native firmware: slot host between `usb_audio_block_in/out`, core-0 worker option, MIDI/CV→param mapping via SysEx, per-slot cycle budget in `S`, auto-bypass, PSRAM arena. Host harness (tools/amyboard-usbif): the same ABI on Linux for offline WAV, real-time and benchmark runs, so plugins are developed and measured on the host first. First plugins: esp-dsp-style biquad EQ, an MI (stmlib, MIT) reverb as the OUT 3/4 FX send. Research: `tools/amyboard-usbif/docs/esp32-audio-dsp-options.md` | Same plugin source builds for host and ESP unchanged; host and device outputs match (within float tolerance) for a test signal; reverb + EQ at 32×4 within budget, with 0 late blocks in a 10-min soak **Done:**
+| **4c. DSP slot API** ✅ (2026-11-29) | Shared plain-C plugin ABI `dsp/amyx_dsp.h` (float busses ADC/USB OUT 1–4 → DAC/USB IN 1–2, CV in/out, params, host-provided mem/fast_mem, single-thread contract). Native firmware: slot host between `usb_audio_block_in/out`, core-0 worker option, MIDI/CV→param mapping via SysEx, per-slot cycle budget in `S`, auto-bypass, PSRAM arena. Host harness (host/): the same ABI on Linux for offline WAV, real-time and benchmark runs, so plugins are developed and measured on the host first. First plugins: esp-dsp-style biquad EQ, an MI (stmlib, MIT) reverb as the OUT 3/4 FX send. Research: `docs/esp32-audio-dsp-options.md` | Same plugin source builds for host and ESP unchanged; host and device outputs match (within float tolerance) for a test signal; reverb + EQ at 32×4 within budget, with 0 late blocks in a 10-min soak **Done:**
 - **ESP:** `dsp/host_esp/` hosts 4 slots (inline ser/par on core 1, core-0 worker +1 block), with load-time admission (70% / 85%), auto-bypass with crossfade, a PSRAM 1 MB + SRAM 16 KB arena per slot, CC/NRPN/bend/CV → param maps, note/tempo forwarding, SysEx `D` (+ libamyx `dsp_*`, `amyx-test dsp`), `cap=dac` device compare, plugins + RT path in IRAM (flash raises worst blocks, e.g. reverb max 15→26%), and octal PSRAM on.
-- **Host:** `tools/amyboard-usbif/dsp-host` (`amyx-dsp`: list/offline/realtime/bench --calib/check/compare), esp-lint (xtensa cross-build; flags soft-double, libm, 64-bit div, malloc, mutable globals, FMA contraction), settle and cost-over-time checks, and a logue v2 unit adapter (5 NTS-1 mkII units; all hard-code 48 kHz).
+- **Host:** `host/dsp-host` (`amyx-dsp`: list/offline/realtime/bench --calib/check/compare), esp-lint (xtensa cross-build; flags soft-double, libm, 64-bit div, malloc, mutable globals, FMA contraction), settle and cost-over-time checks, and a logue v2 unit adapter (5 NTS-1 mkII units; all hard-code 48 kHz).
 - **Plugins:** gain, biquad_eq, am_reverb (MIT, MI-derived).
 - **Results:**
   - Parity: **bit-exact host ↔ board with `-ffp-contract=off`**. GCC's default FMA contraction caused up to 812 LSB on the reverb.
@@ -733,7 +733,7 @@ without a display (no video subsystem).
   - The host cost estimate is good to about ±35% (calib from on-device kernel cycles).
 - **Open:** a rings resonator, the ESP-side logue port (symbol prefixing), and a struct/multichannel biquad calibration kernel. |
 | **4d step 1. logue units compiled into the firmware** ✅ (2026-11-29) | A portable logue SDK v2 adapter shared by host and ESP. Each unit is compiled from source for Xtensa with a symbol prefix per unit and instance (static solution to logue's singleton globals), registered like any plugin, IRAM-placed. SDK and unit sources are fetched at pinned commits, not vendored. | The 5 host-proven units (waves, pluck, delfx-simple, delfx-filter, revfx-tmpl) run on the board within budget at 32×4, incl. two instances of one unit; host/board parity with strict FP; 48 kHz assumptions handled (retune/flag) **Done:**
-- `tulip/amyboard/dsp/logue/`: a portable C99 adapter + `amyx_logue_build()` (`ld -r` + objcopy per-instance symbol prefix `lgu_<unit>_<k>_`, generated descriptors), `logue.list`, `fetch.sh` (pinned commits, gitignored `src/`), NOTICE.
+- `dsp/logue/`: a portable C99 adapter + `amyx_logue_build()` (`ld -r` + objcopy per-instance symbol prefix `lgu_<unit>_<k>_`, generated descriptors), `logue.list`, `fetch.sh` (pinned commits, gitignored `src/`), NOTICE.
 - Each instance's state is snapshotted at first init and restored at every init, with a per-instance noise reseed, so reloads start from the boot state.
 - Native integration (`AMYX_LOGUE`, IRAM). Slot host: PSRAM arena sized from `mem_req` (6 MB first-fit) + 64 KB SRAM, 8 slots, per-slot MIDI channel filter.
 - Board at 32×4: waves 9%, pluck 9%, delfx_simple 3%, delfx_filter 7.4%, revfx_tmpl 1%; all 6 together 51% mean. **All 6 instances bit-exact host ↔ board**, including two waves at once and pluck reloads; 10-min soak and restart 6/6 clean.
@@ -777,7 +777,7 @@ without a display (no video subsystem).
 - **Rings:** structure/brightness/damping/position/frequency/model/polyphony; exciter from ADC or USB OUT; strum from notes/triggers; odd/even → stereo.
 
 48 kHz native (MI's own rate); sub-block handling for MI's internal block sizes inside our 32-frame blocks; developed host-first with `amyx-dsp` (check, esp-lint, bench). Optional quick comparison: an existing logue port (e.g. eurorack-prologue) through the logue adapter. | Both pass `amyx-dsp check` and esp-lint (no FAIL); board budget at 48k/32 measured (inline or core-0 worker), with a soak clean; host↔board parity bit-exact with strict FP; CV/MIDI modulation and the Rings audio exciter demonstrated on the board **Done:**
-- `tulip/amyboard/dsp/mi/`: eurorack f4cfa76 + stmlib e3bd7c9 (MIT, fetched, NOTICE); `macro_osc` (24 models) and `modal_res` (6 models, poly 1/2/4).
+- `dsp/mi/`: eurorack f4cfa76 + stmlib e3bd7c9 (MIT, fetched, NOTICE); `macro_osc` (24 models) and `modal_res` (6 models, poly 1/2/4).
 - Per-instance pipeline (prefix + boot snapshot); 16-frame chunk FIFO (+0.33 ms); native 48 kHz.
 - CV → timbre/morph and the Rings exciter (ADC, USB 3/4, internal) demonstrated on the board.
 - **Bit-exact host ↔ board** for all macro_osc models tried (ping/gate) and for modal_res poly 1/4 internal exciter. USB 3/4 exciter runs differ only in blocks with worker misses.
@@ -788,14 +788,14 @@ without a display (no video subsystem).
 - The usb_midi task stack is 12 KB (plugin init on load overflowed 4 KB).
 - Host estimates are about 2× low for MI (flash/PSRAM effects). |
 | **4g. Per-plugin cost profiles and defaults** ✅ (2026-11-29) | Measure every plugin under realistic conditions on the board and derive per-plugin defaults instead of relying on the 16-block noise estimate.
-- **Profile table** per build configuration: `tulip/amyboard/dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin, compiled into the firmware registry:
+- **Profile table** per build configuration: `dsp/profiles/esp32s3_<rate>_<block>x<dma>.txt`, one line per plugin, compiled into the firmware registry:
   `<plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]`
 - **Runner** (`amyx-dsp profile <plugin>|--all [--write|--check]`, `amyx-test dsp profile`): plays a 4-ch USB stream and a category stimulus script (fx/osc/util) while the board reports per-slot stats (D H). Each script has a **typical** phase (0–30 s: occasional param tweaks, a preset every 10 s, normal note density) and a **stress** phase (30–60 s: full sweeps, every model, bursts, reset). Profiling loads use `D A … measure=1` (admission ignores the profile). `--write` merges into the file; global options are restored.
 - **Placement policy (option B, user decision):** core/wdelay from the typical-phase p99 (≤ 50 % inline, ≤ 70 % wdelay=1, else wdelay=2), and each placement must also pass admission on the stress p99 `sp99` (inline ≤ 70 %, wdelay=1 ≤ 85 %, wdelay=2 ≤ 100 %). `heavy` if sp99 > 90 % or misses at wdelay=2; `spike` if max > 100 %.
 - **Firmware:** admission = max(sp99 or p99, noise estimate); `D A` without `--core` follows the profile; effective worker wdelay = max over loaded worker slots (auto); `D L` shows the profile. `--check` warns at > 15 % (sp99 25 %) regression.
 - **API v4 background preparation** (`background()`, `swap_blocks`, `swap_stats`): macro_osc (three six-op engine objects, warm-up chunks, swap 32 blocks), modal_res (shadow Part, swap 96 blocks, 32-frame fade); the logue adapter coalesces note-ons per block.
 - **Result v2 (48k/32x4):** every plugin inline except modal_res_0 (worker wdelay=2, heavy). biquad_eq 41/56 %, am_reverb 38/46 %, macro_osc 33/38 % (max 54 %, no spike), pluck max 52 %.
-- **Per-plugin FP modes (2026-12):** `tulip/amyboard/dsp/fp_modes.txt` (read by both builds through `fp_modes.cmake`): fast for biquad_eq, macro_osc, modal_res, pluck, revfx_tmpl; contract for am_reverb, waves, delfx_simple, delfx_filter, gain and the default (new plugins) and shared code. From the board's FP-mode measurement: every valid compare config was inaudible (null/spectral), CPU mean −8 to −20 % vs strict. `AMYX_DSP_FP_MODE=strict` forces strict everywhere for host↔board parity tests (compare, `D T`, `amyx-dsp trender`); the profile table must be re-measured on the table build.
+- **Per-plugin FP modes (2026-12):** `dsp/fp_modes.txt` (read by both builds through `fp_modes.cmake`): fast for biquad_eq, macro_osc, modal_res, pluck, revfx_tmpl; contract for am_reverb, waves, delfx_simple, delfx_filter, gain and the default (new plugins) and shared code. From the board's FP-mode measurement: every valid compare config was inaudible (null/spectral), CPU mean −8 to −20 % vs strict. `AMYX_DSP_FP_MODE=strict` forces strict everywhere for host↔board parity tests (compare, `D T`, `amyx-dsp trender`); the profile table must be re-measured on the table build.
 - **Accepted:** late swaps under overload (modal_res stress: 3–4 of ~30; the bg task can be starved ~0.8 s). A late swap only delays the change; host/board parity differs only then. No CPU guarantee for the bg task (it would cost audio headroom).
 - **Board reset fix:** an overloaded worker starved cv_read_task → I2C timeout → FSM-reset ISR storm → interrupt WDT. The worker yields after 4 ms busy; I2C timeouts are 50 ms.
 - **CV modulation (osc stimulus):** through the real path (CV out 1 → loop cable → CV in 1, `D M src=cv0` maps); typical: a 0.7 Hz sine on a continuous param; stress: CV on the model param (step crossings → background swaps), CV-driven pitch/FM, saw/square/S&H/50 Hz shapes at 500 updates/s. macro_osc: ~260 CV-driven swaps per stress phase, 0 late, max 64 %, stays inline; logue units barely change. Host offline/bench/check model the same CV. | A profile for all 11 plugins at 48k/32x4, written by the runner; loads without `--core` pick the profile defaults; admission and auto-wdelay verified; no resets under overload |
@@ -810,7 +810,7 @@ without a display (no video subsystem).
   - `bus_in`/`bus_out` masks, so each bundle gets the right ports (osc: MIDI in → stereo out; fx: stereo in → stereo out) and Zynthian picks the right engine type;
   - an optional per-param `group` (page name), for `pg:group` pages of up to 4 controls;
   - optionally `latency` (frames).
-- **Wrapper (`tools/amyboard-usbif/lv2/`, shared C source compiled once per plugin with the descriptor linked in):**
+- **Wrapper (`host/lv2/`, shared C source compiled once per plugin with the descriptor linked in):**
   - `instantiate` = `mem_req` + zeroed aligned alloc + `init(rate, max_block)` from the options; chunk host buffers to `max_block`; split at event frames;
   - copy inputs to scratch first (in-place safe), then pre-fill the dry outputs as on the board;
   - control ports → `set_param` on change; MIDI atoms → `note_on/off`, `pitch_bend` (a bend-range port), `midi`; `time:Position` → `tempo`;
@@ -842,7 +842,7 @@ without a display (no video subsystem).
 - **Profiles:** per-part cost lines in the profile table so placement and admission can split the budget. | modal_res at polyphony 4 runs split across both cores in the same block with no added latency, sp99 per core well under the limits, 0 misses in the stress phase; bit-exact host/LV2/board parity; unchanged behaviour for plugins without v6 |
 | **4j. Standalone widget runner (Python Qt/QML) for host and board plugins** | One desktop app that shows the zynwidgets UIs (the same declarations zynthian uses) and controls the AMYboard DSP plugins both as **host LV2 instances** and **on the ESP32 board**. Parameter names = LV2 symbols = the board's SysEx names, so one parameter model serves both.
 - **zynwidgets side (plugin-widgets session, its repo):** an official `zynwidgets.standalone` module: a `ParamModel` spec (get/set by symbol, port info: range/toggle/integer/log/enum labels/groups, monitors, plugin URI, bundle dir) mapped to the duck-typed processor/zctrl/control objects zynwidgets uses (`testing.py` already fakes them); `WidgetPage.qml` (a themed DeclView, QML module `ZynWidgets 1.0`); theme token sets; hooks `zw.set_sample_rate(r)` and a `models.json`/plugin-file resolver; a demo runner; docs. **PySide6, Qt ≥ 6.8**; QML imports QtQuick, QtQuick.Shapes, ZynWidgets only.
-- **Our side (`tools/amyboard-usbif/ui/`):**
+- **Our side (`host/ui/`):**
   - app shell: instance list, add/remove, backend per instance, presets (LV2 psets / board `D K`), a widget page per instance, CPU/status line;
   - **LV2 backend:** one `jalv` per instance (as zynthian) controlled via stdin (set/get controls, presets, monitors), or a small lilv host; meters and `mon_*` from output ports; the sample rate from JACK/PipeWire;
   - **board backend:** SysEx over USB MIDI (libamyx Python bindings or the documented protocol via RtMidi): `D A` load (core/split), `D V` set, `D G`/`D P` values, labels and output params (`model_active`), `D S`/`D H` CPU, `D K` presets; port info from `D P` (or the generated TTL); rate from `I`; models.json from the local tree;
@@ -850,7 +850,7 @@ without a display (no video subsystem).
   - `host.note()` from pad widgets routed to the instance's MIDI (jalv atom / board synth cable).
 - **Order:** spec from plugin-widgets → app shell + board backend against `testing` fakes → LV2 backend → firmware meters → both together on biquad_eq, am_reverb, macro_osc, modal_res. | The four plugins' widgets work in one app, each instance switchable between host LV2 and board, values and monitors (incl. `model_active`, meters) live, presets load; the same declarations run unchanged in zynthian |
 | **4b (overall)** | §3.6: strip MicroPython and the Python layer; standalone ESP-IDF (or AMY Arduino) app with TinyUSB glue, native codec/CV init, SysEx config; port the expander C modules unchanged | Native build passes the same amyx-test playback/soak/stress tests and CV tests as the dev build, with equal or better latency |
-| **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/amyboard/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
+| **5. Hardening/release** | Verify the default-firmware PCM9211 change on hardware (`0x6B = 0x22` at boot, `spdif_in()` switching; commit 313a258f, postponed until the expander work is done); hwci tests, soak tests, v1.5 re-validation (CV calibration), docs in `docs/usb_interface.md`, amyboardweb toggle for the mode | Ships via the normal continuous AMYboard release on `main` |
 
 ---
 

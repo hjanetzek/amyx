@@ -1,4 +1,4 @@
-/* amyx_lv2.c -- runs one amyx_dsp plugin (tulip/amyboard/dsp/amyx_dsp.h) as an LV2 plugin (4h).
+/* amyx_lv2.c -- runs one amyx_dsp plugin (dsp/amyx_dsp.h) as an LV2 plugin (4h).
  * SPDX-License-Identifier: MIT
  *
  * Compiled once per plugin with the plugin's objects linked in:

@@ -1,8 +1,16 @@
-set(AMYX_SHARED ${CMAKE_CURRENT_LIST_DIR}/../../amyboard)
-set(TUSB ${CMAKE_CURRENT_LIST_DIR}/../../../micropython/lib/tinyusb/src)
-set(DSP ${AMYX_SHARED}/dsp)
+set(AMYX_SHARED ${CMAKE_CURRENT_LIST_DIR}/../expander)   # the USB audio/MIDI/CV expander modules
+# TinyUSB 0.17.0 (hathach/tinyusb 5217cee5), fetched by firmware/fetch.sh (TINYUSB_SRC overrides)
+if(DEFINED ENV{TINYUSB_SRC})
+    set(TUSB $ENV{TINYUSB_SRC})
+else()
+    set(TUSB ${CMAKE_CURRENT_LIST_DIR}/../tinyusb/src)
+endif()
+if(NOT EXISTS ${TUSB}/tusb.c)
+    message(FATAL_ERROR "TinyUSB not found in ${TUSB}: run firmware/fetch.sh")
+endif()
+set(DSP ${CMAKE_CURRENT_LIST_DIR}/../../dsp)
 
-# DSP slot plugins (Phase 4c): tulip/amyboard/dsp/plugins.list, one directory
+# DSP slot plugins (Phase 4c): dsp/plugins.list, one directory
 # per line; dir name == <name> of amyx_dsp_plugin_<name>; all *.c/*.cpp/*.cc in
 # the dir are compiled with the dir on the include path. Generates the static
 # registry and (AMYX_DSP_IRAM=1) a linker fragment placing the slot host's
@@ -25,7 +33,7 @@ foreach(l ${dsp_lines})
         list(APPEND dsp_names ${l})
     endif()
 endforeach()
-set(reg "// generated from tulip/amyboard/dsp/plugins.list by main/CMakeLists.txt\n#include \"amyx_dsp.h\"\n")
+set(reg "// generated from dsp/plugins.list by main/CMakeLists.txt\n#include \"amyx_dsp.h\"\n")
 set(arr "")
 set(nreg 0)
 foreach(n ${dsp_names})
@@ -38,7 +46,7 @@ string(APPEND reg "const amyx_dsp_plugin_t *const amyx_dsp_registry[] = { ${arr}
 set(DSP_GEN ${CMAKE_BINARY_DIR}/amyx_dsp_gen)
 file(MAKE_DIRECTORY ${DSP_GEN})
 file(CONFIGURE OUTPUT ${DSP_GEN}/amyx_dsp_registry.c CONTENT "${reg}")
-# logue SDK v2 units (4d step 1): only when fetched (tulip/amyboard/dsp/logue/fetch.sh)
+# logue SDK v2 units (4d step 1): only when fetched (dsp/logue/fetch.sh)
 set(LOGUE ${DSP}/logue)
 set(have_logue 0)
 if(EXISTS ${LOGUE}/src/logue-sdk AND AMYX_LOGUE)
@@ -189,7 +197,7 @@ idf_component_register(
         ${DSP}
         ${DSP}/host_esp
         ${dsp_incs}
-        ${AMYX_SHARED}/../../tools/amyboard-usbif/dsp-host/src
+        ${DSP}/kernels
         ${TUSB}
     REQUIRES esp_psram driver nvs_flash app_update esp_timer esp_app_format usb esp_hw_support esp_rom efuse log
     LDFRAGMENTS linker.lf ${DSP_GEN}/amyx_dsp.lf
@@ -205,7 +213,7 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     CFG_TUSB_MCU=OPT_MCU_ESP32S3
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-variable -Wno-unused-function)
-# FP flags of all DSP code from tulip/amyboard/dsp/fp_modes.txt (fp_modes.cmake, shared with the
+# FP flags of all DSP code from dsp/fp_modes.txt (fp_modes.cmake, shared with the
 # host harness): AMYX_DSP_FP_MODE=table (default) = per plugin from the table; strict|contract|fast
 # = one forced mode (strict: the bit-exact parity build). The plugins get their unit's flags, the
 # slot host and the kernels the "shared" flags (never finite-math-only: cv_out "not set" is NaN).
@@ -289,7 +297,7 @@ if(have_logue AND NOT CMAKE_BUILD_EARLY_EXPANSION)
 endif()
 
 # MI-based plugins (4f): Plaits macro_osc, Rings modal_res; per-instance prefixed copies,
-# only when fetched (tulip/amyboard/dsp/mi/fetch.sh). Not IRAM-placed wholesale (macro_osc
+# only when fetched (dsp/mi/fetch.sh). Not IRAM-placed wholesale (macro_osc
 # code is ~86 KB); AMYX_MI_IRAM=1 passes IRAM to mi.cmake.
 if(EXISTS ${DSP}/mi/src/eurorack AND AMYX_MI AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     include(${DSP}/mi/mi.cmake)

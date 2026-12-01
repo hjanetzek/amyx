@@ -1,5 +1,5 @@
-# ESP32-S3 cycles per call of the reference kernels (dsp-host/src/kernels.c), n = 32.
-# Measured by the native firmware (tulip/amyboard-native 32x4, octal PSRAM on, IRAM copy,
+# ESP32-S3 cycles per call of the reference kernels (dsp/kernels/kernels.c), n = 32.
+# Measured by the native firmware (firmware/ 32x4, octal PSRAM on, IRAM copy,
 # SysEx "D Q"): mean over 500 calls after 16 warm-up calls, random input refilled before
 # each call, interrupts off during the call, state in internal SRAM; run on core 0 while the
 # core-1 audio loop ran. IRAM and flash copies were equal (warm cache). 240 MHz.

@@ -11,7 +11,7 @@
 //   0.0  preset <slot> <index>
 //   3.0  reset [<slot>]
 // Generic forms (expanded by resolve() against the plugin's parameter table / presets; for
-// category stimulus scripts that work with any plugin, tulip/amyboard/dsp/profiles/stimulus):
+// category stimulus scripts that work with any plugin, dsp/profiles/stimulus):
 //   1.0  sweep <slot>.<param|*> <from> <to> <duration>   ramp in normalized units (0 = min,
 //                                                         1 = max); * = every parameter
 //   1.0  steps <slot>.<param|*stepped> <interval>        every integer value min..max in turn

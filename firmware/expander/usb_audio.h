@@ -5,7 +5,7 @@
 // Shared between the descriptor (mp_usbd_descriptor.c), the class callbacks
 // (usb_audio.c) and the Python binding (tulip.usb_audio_stats() in modtulip.c).
 //
-// S16_LE, 2 channels, 44100 Hz fixed, implicit feedback (see usb-expander-plan.md).
+// S16_LE, 2 channels, 44100 Hz fixed, implicit feedback (see docs/plan.md).
 // Phase 1 audio path: USB OUT -> ring -> mixed into AMY's I2S output (PCM5101A);
 // PCM9211 I2S input -> ring -> USB IN. The I2S clock is the master; the IN
 // packet size is steered from the IN ring level, and the host mirrors it on OUT.

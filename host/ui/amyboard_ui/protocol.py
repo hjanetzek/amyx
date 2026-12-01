@@ -1,10 +1,10 @@
-"""Parsers for the board's SysEx replies (docs/amyboard/usb_interface.md, the 'D' DSP slot
+"""Parsers for the board's SysEx replies (docs/usb_interface.md, the 'D' DSP slot
 commands and 'I'). Pure functions over the reply text, so they are unit-tested without a board."""
 
 from dataclasses import dataclass, field
 from typing import Optional
 
-# AMYX_DSP_PARAM_* (tulip/amyboard/dsp/amyx_dsp.h)
+# AMYX_DSP_PARAM_* (dsp/amyx_dsp.h)
 PARAM_LOG, PARAM_STEPPED, PARAM_OUTPUT, PARAM_CV = 1, 2, 4, 8
 
 

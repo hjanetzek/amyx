@@ -8,7 +8,7 @@ Global and weak definitions (functions, objects, C++ COMDAT/inline functions and
 locals, vtables) are renamed, so N instances of a singleton unit don't share state; undefined
 references (libc, libm, libstdc++, the shared logue runtime osc_api/fx_api) stay as they are.
 Local symbols (static functions/objects) need no renaming. --bind SYM=NEW overrides the name of
-one symbol (also an undefined reference): used by tulip/amyboard/dsp/mi for the exported
+one symbol (also an undefined reference): used by dsp/mi for the exported
 descriptor and the per-instance name/state symbols. Writes OUT.o.syms (the mapping).
 atexit/__cxa_atexit references become amyx_logue_no_atexit/_no_cxa_atexit (static destructors never run).
 

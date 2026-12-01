@@ -1,4 +1,4 @@
-Third-party code used by the MI-based plugins (tulip/amyboard/dsp/mi: macro_osc, modal_res)
+Third-party code used by the MI-based plugins (dsp/mi: macro_osc, modal_res)
 ===========================================================================================
 
 None of it is vendored in this repository: fetch.sh fetches it at pinned commits into src/

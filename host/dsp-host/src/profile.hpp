@@ -11,7 +11,7 @@ struct ProfileOpts {
     bool all = false, write = false, check = false, verbose = false;
     double seconds = 0;      // 0 = the stimulus script's length
     std::string out;         // profile file (default: profiles/esp32s3_<rate>_<block>x<dma>.txt)
-    std::string dsp_dir;     // tulip/amyboard/dsp
+    std::string dsp_dir;     // dsp
     std::string script;      // --script: a stimulus script instead of the category's
     std::string rule = "p99";   // max|p99 (AMYX_PROFILE_RULE): the statistic the placement thresholds use
     std::vector<int> configs;

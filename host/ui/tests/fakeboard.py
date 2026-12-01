@@ -1,5 +1,5 @@
 """A fake board for the backend tests: the SysEx replies of the native firmware's DSP slot host
-for two plugins (the formats of docs/amyboard/usb_interface.md, captured from a board), with
+for two plugins (the formats of docs/usb_interface.md, captured from a board), with
 event-queue semantics: D V/K take effect at the next "block" (the next request), so a D V reply
 still shows the old value, as on the board."""
 

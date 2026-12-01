@@ -1,6 +1,6 @@
 // libamyx control client: the expander firmware's SysEx control channel on cable 0 (Synth).
 //
-// Wire format (tulip/amyboard/usb_midi.c): request F0 00 03 45 'z' 'X' <cmd> [ascii args] F7,
+// Wire format (firmware/expander/usb_midi.c): request F0 00 03 45 'z' 'X' <cmd> [ascii args] F7,
 // reply F0 00 03 45 'z' 'X' <cmd> <ascii text> F7 on the same cable ('?' for an unknown
 // command). Optional request id: '@' id_hi id_lo (7 bits each) before <cmd>; the reply then
 // carries the same three bytes. Control always sends an id (random start per object) and matches
@@ -92,7 +92,7 @@ struct CvCalibration {
     std::string text;
 };
 
-// DSP slot host (native firmware, caps "dsp"; SysEx 'D', docs/amyboard/usb_interface.md §5b).
+// DSP slot host (native firmware, caps "dsp"; SysEx 'D', docs/usb_interface.md §5b).
 struct DspParam {
     std::string name, unit;
     double min = 0, max = 0, def = 0;

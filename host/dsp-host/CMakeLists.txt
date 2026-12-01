@@ -1,4 +1,4 @@
-# amyx-dsp: host harness for AMYboard DSP slot plugins (tulip/amyboard/dsp/amyx_dsp.h).
+# amyx-dsp: host harness for AMYboard DSP slot plugins (dsp/amyx_dsp.h).
 # Included from ../CMakeLists.txt (add_subdirectory), or standalone: cmake -S dsp-host -B build-dsp
 #   -DAMYX_DSP_SANITIZE=ON   ASan + UBSan for plugins, harness and tests
 #   -DAMYX_DSP_REALTIME=OFF  no RtAudio/RtMidi/libamyx (offline, bench, tests only)
@@ -22,9 +22,9 @@ include(GNUInstallDirs)
 
 # position-independent everywhere (host only): the plugins also link into LV2 modules (4h)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../tulip/amyboard/dsp)
+set(DSP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../dsp)
 get_filename_component(DSP_DIR ${DSP_DIR} ABSOLUTE)
-# FP flags: per plugin from tulip/amyboard/dsp/fp_modes.txt (fp_modes.cmake, shared with the
+# FP flags: per plugin from dsp/fp_modes.txt (fp_modes.cmake, shared with the
 # firmware), the harness/slot host/adapter/kernels in the table's "shared" mode.
 # AMYX_DSP_FP_MODE: table (default) | strict | contract | fast. strict forces everything strict
 # (-ffp-contract=off -fno-fast-math): bit-exact with a strict board build (compare, D T,
@@ -109,21 +109,21 @@ foreach(p ${AMYX_DSP_PLUGINS})
   set_target_properties(amyx_dsp_cnt_${p} PROPERTIES PREFIX "")
 endforeach()
 add_library(amyx_dsp_host STATIC
-  src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c src/kernels.c
+  src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c ${DSP_DIR}/kernels/kernels.c
   ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
-target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} src)
+target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} ${DSP_DIR}/kernels src)
 target_compile_options(amyx_dsp_host PRIVATE ${SAN})
 if(AMYX_DSP_SANITIZE)
   target_compile_definitions(amyx_dsp_host PRIVATE AMYX_DSP_SANITIZED=1)
 endif()
 target_link_options(amyx_dsp_host PUBLIC ${SAN})
 target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS})
-set_source_files_properties(src/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
+set_source_files_properties(${DSP_DIR}/kernels/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
 
-# --- logue units compiled in (tulip/amyboard/dsp/logue: logue.list, fetch.sh): the same
+# --- logue units compiled in (dsp/logue: logue.list, fetch.sh): the same
 #     pipeline as the native firmware -- portable adapter, per-instance symbol prefix, one
 #     amyx_dsp_plugin_<unit>_<k> per instance in the static registry. ON when fetched.
-set(AMYX_DSP_LOGUE_SRC ${DSP_DIR}/logue/src CACHE PATH "logue fetch dir (tulip/amyboard/dsp/logue/fetch.sh)")
+set(AMYX_DSP_LOGUE_SRC ${DSP_DIR}/logue/src CACHE PATH "logue fetch dir (dsp/logue/fetch.sh)")
 if(EXISTS ${AMYX_DSP_LOGUE_SRC}/logue-sdk/platform/nts-1_mkii/common/runtime.h)
   set(_logue_default ON)
 else()
@@ -143,9 +143,9 @@ if(AMYX_DSP_LOGUE_STATIC)
   endforeach()
   message(STATUS "amyx-dsp logue plugins: ${AMYX_DSP_LOGUE_STATIC_PLUGINS}")
 endif()
-# --- MI-based plugins (tulip/amyboard/dsp/mi: mi.list, fetch.sh): per-instance prefixed copies,
+# --- MI-based plugins (dsp/mi: mi.list, fetch.sh): per-instance prefixed copies,
 #     amyx_dsp_plugin_<name>_<k> in the static registry. ON when fetched.
-set(AMYX_DSP_MI_SRC ${DSP_DIR}/mi/src CACHE PATH "MI fetch dir (tulip/amyboard/dsp/mi/fetch.sh)")
+set(AMYX_DSP_MI_SRC ${DSP_DIR}/mi/src CACHE PATH "MI fetch dir (dsp/mi/fetch.sh)")
 if(EXISTS ${AMYX_DSP_MI_SRC}/eurorack/plaits/dsp/voice.h)
   set(_mi_default ON)
 else()
@@ -170,9 +170,9 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
 
 # --- logue SDK v2 units as run-time loaded host .so (`logue:PATH`, logue/logue_unit.cpp: a
-#     dlopen() front end over the same portable adapter, tulip/amyboard/dsp/logue/logue_adapter.c).
+#     dlopen() front end over the same portable adapter, dsp/logue/logue_adapter.c).
 #     For prototyping a unit without adding it to logue.list. AMYX_DSP_LOGUE_SDK: a logue-sdk
-#     checkout (e.g. tulip/amyboard/dsp/logue/src/logue-sdk after fetch.sh); AMYX_DSP_LOGUE_UNITS:
+#     checkout (e.g. dsp/logue/src/logue-sdk after fetch.sh); AMYX_DSP_LOGUE_UNITS:
 #     unit source dirs (with unit.cc and header.c); each becomes logue_<dir>.so (dir "user" takes
 #     its parent's name), staged and patched by logue/tools/logue_prepare.py like the static build.
 set(AMYX_DSP_LOGUE_SDK "" CACHE PATH "logue-sdk checkout (enables logue:PATH loading)")
@@ -235,7 +235,7 @@ endif()
 
 if(AMYX_DSP_REALTIME)
   if(NOT TARGET amyx)
-    message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from tools/amyboard-usbif (or -DAMYX_DSP_REALTIME=OFF)")
+    message(FATAL_ERROR "amyx-dsp real-time mode needs libamyx: build from host/ (or -DAMYX_DSP_REALTIME=OFF)")
   endif()
   add_executable(amyx-dsp src/main.cpp src/profile.cpp src/lv2gen.cpp src/metric.cpp src/trender.cpp)
   target_include_directories(amyx-dsp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2)
@@ -273,7 +273,7 @@ foreach(t ${AMYX_DSP_LOGUE_TARGETS})
 endforeach()
 endif()   # NOT AMYX_LV2_ONLY
 
-# --- LV2 bundles (4h): one module per plugin = tools/amyboard-usbif/lv2/amyx_lv2.c + the plugin
+# --- LV2 bundles (4h): one module per plugin = host/lv2/amyx_lv2.c + the plugin
 #     (pulled from amyx_dsp_host by its descriptor symbol), in ${CMAKE_BINARY_DIR}/lv2/<name>.lv2/;
 #     the TTL comes from amyx-lv2gen (target lv2), which needs only the core DSP library.
 find_package(PkgConfig QUIET)
@@ -306,13 +306,13 @@ if(LV2_FOUND)
     # instance plugins (<name>_<k>) come from the MI/logue builds: fail loudly if their sources are missing
     if(p MATCHES "_[0-9]+$" AND NOT p IN_LIST AMYX_DSP_MI_PLUGINS AND NOT p IN_LIST AMYX_DSP_LOGUE_STATIC_PLUGINS)
       message(FATAL_ERROR "LV2 plugin '${p}' is not in the registry: MI sources missing (set AMYX_DSP_MI_SRC, "
-                          "see tulip/amyboard/dsp/mi/fetch.sh) or logue units not fetched; or drop it from AMYX_DSP_LV2_PLUGINS")
+                          "see dsp/mi/fetch.sh) or logue units not fetched; or drop it from AMYX_DSP_LV2_PLUGINS")
     endif()
     string(REGEX REPLACE "_[0-9]+$" "" n ${p})
     add_library(lv2_${n} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/amyx_lv2.c)
     target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${LV2_INCLUDE_DIRS})
     target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p} AMYX_LV2_CV_PARAMS=${_lv2_cvp}
-                               "AMYX_LV2_URI=\"https://github.com/hjanetzek/amyboard/dsp/${n}\"")
+                               "AMYX_LV2_URI=\"https://github.com/hjanetzek/amyx/dsp/${n}\"")
     target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 ${AMYX_FP_STRICT} -Wall -Wextra)
     target_link_libraries(lv2_${n} PRIVATE amyx_dsp_host m)
     target_link_options(lv2_${n} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
