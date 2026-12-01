@@ -46,7 +46,7 @@ add_compile_options(-Wall -Wextra)
 # C++ API in include/amyx/*.hpp; the older C APIs (amyx_card.h, amyx_midi.h, amyx_rtaudio.h,
 # amyx_rtmidi.h) are part of the library too and installed under include/amyx/c/.
 add_library(amyx
-  src/discovery.cpp src/audio.cpp src/midi.cpp src/control.cpp
+  src/discovery.cpp src/audio.cpp src/midi.cpp src/control.cpp src/capi.cpp
   amyx_card.c amyx_midi.c amyx_rtaudio.cpp amyx_rtmidi.cpp)
 add_library(amyx::amyx ALIAS amyx)
 target_include_directories(amyx
@@ -95,6 +95,16 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/amyx.pc DESTINATION ${CMAKE_INSTALL_LI
 
 enable_testing()
 add_test(NAME selftest COMMAND amyx-test selftest)
+# the widget runner (ui/, Python): protocol, board backend on a fake board, the app shell offscreen
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest, PySide6" RESULT_VARIABLE _ui_deps
+                  OUTPUT_QUIET ERROR_QUIET)
+  if(_ui_deps EQUAL 0)
+    add_test(NAME ui COMMAND ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/ui/tests)
+    set_tests_properties(ui PROPERTIES ENVIRONMENT "AMYX_LIB=$<TARGET_FILE:amyx>;QT_QPA_PLATFORM=offscreen")
+  endif()
+endif()
 
 # --- amyx-dsp: DSP slot plugin harness (dsp-host/, plugins in tulip/amyboard/dsp) ------
 option(AMYX_BUILD_DSP "Build the DSP slot harness amyx-dsp and its plugin tests" ON)
