@@ -11,6 +11,10 @@ export LV2_PATH="$B${LV2_PATH:+:$LV2_PATH}"
 mkdir -p "$W"
 cd "$W"
 fail=0
+# static TTL checks (presets / defaults only on control inputs)
+if command -v python3 >/dev/null; then
+    python3 "$(dirname "$0")/check_ttl.py" "$B" || fail=1
+fi
 check() {   # label, lv2_offline args...
     label=$1
     shift

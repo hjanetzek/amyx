@@ -450,8 +450,12 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
         s << "        lv2:name \"" << esc(label_of(q.name)) << "\" ;\n";
         if (const char *c = param_comment(n, q.name))
             s << "        rdfs:comment \"" << esc(c) << "\" ;\n";
-        s << "        lv2:default " << fnum(q.def) << " ;\n        lv2:minimum " << fnum(q.min) << " ;\n        lv2:maximum "
-          << fnum(q.max) << " ;\n";
+        // lv2:default only on control inputs: hosts build a plugin's default state from every port's
+        // lv2:default (lilv_state_new_from_world on the plugin URI), and jalv then tries to set
+        // outputs and CV ports as controls ("Preset control `cv_in_1' doesn't exist")
+        if (!out)
+            s << "        lv2:default " << fnum(q.def) << " ;\n";
+        s << "        lv2:minimum " << fnum(q.min) << " ;\n        lv2:maximum " << fnum(q.max) << " ;\n";
         if (q.group && *q.group)
             s << "        pg:group <" << uri << "#" << group_sym(q.group) << "> ;\n";
         if (const char *u = unit_of(q.unit))
@@ -507,7 +511,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     auto meter = [&](int idx, const char *sym, const char *name) {
         simple(idx, std::string("        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index ") + std::to_string(idx) +
                         " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" + name +
-                        "\" ;\n        lv2:default -60.0 ;\n        lv2:minimum -60.0 ;\n        lv2:maximum 6.0 ;\n"
+                        "\" ;\n        lv2:minimum -60.0 ;\n        lv2:maximum 6.0 ;\n"
                         "        units:unit units:db ;\n        pg:group <" + uri + "#g_meters>");
     };
     meter(L.mon_in_l, "mon_in_l", "In L");
@@ -531,7 +535,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                             (out ? std::string(", held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
                                  : std::string("; the plugin sees the mean over each 32-frame block, one block later (the "
                                                "board's CV in ") + std::to_string(c + 1) + ")") +
-                            "\" ;\n        lv2:default 0.0 ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"
+                            "\" ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"   // (no default: see ctl())
                             "        pg:group <" + uri + "#g_cv>");
         }
     for (size_t k = 0; k < ports.size(); k++)
