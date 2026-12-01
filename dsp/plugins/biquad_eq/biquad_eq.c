@@ -307,6 +307,7 @@ static void load_preset(void *mem, uint32_t i)
 
 const amyx_dsp_plugin_t amyx_dsp_plugin_biquad_eq = {
     .api_version = AMYX_DSP_API_VERSION,
+    .flags = AMYX_DSP_FLAG_NO_CV_IN,   // never reads io->cv_in
     .name = "biquad_eq",
     .description = "4-band parametric EQ (peak/shelf/low-/high-pass per band), smoothed",
     .license = "MIT",

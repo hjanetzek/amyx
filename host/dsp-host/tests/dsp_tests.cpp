@@ -523,6 +523,53 @@ static void test_is_silent(const std::vector<const amyx_dsp_plugin_t *> &list)
     }
 }
 
+// AMYX_DSP_FLAG_NO_CV_IN: the plugin really ignores io->cv_in (output bit-identical with random
+// CV vs 0 V, music on every input, a note if it takes notes)
+static void test_no_cv_in(const std::vector<const amyx_dsp_plugin_t *> &list)
+{
+    for (auto *p : list) {
+        if (!(p->flags & AMYX_DSP_FLAG_NO_CV_IN))
+            continue;
+        std::vector<float> out[2];
+        for (int cv = 0; cv < 2; cv++) {
+            Inst x;
+            inst_init(x, p);
+            uint32_t rng = 777u;
+            for (int b = 0; b < 600; b++) {
+                if (b == 0 && p->note_on) {
+                    p->note_on(x.mem.data(), 60, 0.9f);
+                    inst_bg(x);
+                }
+                static float in[AMYX_DSP_NUM_IN][32], o[AMYX_DSP_NUM_OUT][32];
+                for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+                    for (int i = 0; i < 32; i++)
+                        in[k][i] = 0.5f * sig_music((size_t)b * 32 + (size_t)i, k);
+                memset(o, 0, sizeof o);
+                amyx_dsp_io_t io;
+                memset(&io, 0, sizeof io);
+                for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
+                    io.in[k] = in[k];
+                for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                    io.out[k] = o[k];
+                for (int c = 0; c < 2; c++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    io.cv_in[c] = cv ? (float)((int32_t)rng >> 8) * (10.0f / 8388608.0f) : 0.0f;   // +-10 V
+                }
+                io.cv_out[0] = io.cv_out[1] = NAN;
+                io.n = 32;
+                io.frame = (uint64_t)b * 32;
+                p->process(x.mem.data(), &io);
+                for (int k = 0; k < AMYX_DSP_NUM_OUT; k++)
+                    out[cv].insert(out[cv].end(), o[k], o[k] + 32);
+            }
+        }
+        size_t diff = 0;
+        for (size_t i = 0; i < out[0].size(); i++)
+            diff += memcmp(&out[0][i], &out[1][i], 4) != 0;
+        check(diff == 0, p->name, "NO_CV_IN: output independent of io->cv_in", std::to_string(diff) + " differing samples");
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<const amyx_dsp_plugin_t *> list;
@@ -558,6 +605,7 @@ int main(int argc, char **argv)
     test_logue_pitch(list);
     test_mi(list);
     test_is_silent(list);
+    test_no_cv_in(list);
     for (auto *p : list)   // compiled-in logue units (logue_gen.py) are third-party code
         test_plugin(p, third || (p->license && !strncmp(p->license, "see logue/", 10)));
     printf("%s: %d pass, %d warn, %d fail\n", g_rep.fail ? "FAILED" : "passed", g_rep.pass, g_rep.warn, g_rep.fail);

@@ -112,10 +112,14 @@ float stim_audio(uint32_t cat, uint64_t i, int bus, unsigned sr)
 // ------------------------------------------------------------------- profile file
 
 // <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]
-//          [split parts=<n> part=<p99> part_sp99=<p99> mix=<p99> mix_sp99=<p99>]
+//          [split parts=<n> c0=<p99> c0_sp99=<p99> part=<p99> part_sp99=<p99> mix=<p99> mix_sp99=<p99>]
 //   mean/p99: the "typical" phase (placement), sp99: the "stress" phase p99 (admission), max: overall
-//   split (API v6, 4i): the board's per-part and num_parts+mix cycles (D H part=/mix=), typical
-//   and stress phase -- per-core admission
+//   split (API v6, 4i), profiled inline with split: p99/sp99 are the core-1 critical path (D H
+//   h<i> p99: num_parts + core 1's parts + the barrier wait + mix), c0/c0_sp99 the core-0 share
+//   (D H c0=<mean>/<p99>/<max>, the parts core 0 ran per block): admission uses these measured
+//   values (core 1: max(sp99, noise estimate), core 0: c0_sp99), not a per-part formula.
+//   part/mix (D H part=/mix=: the slowest part of any block over the run -- at polyphony 1 the
+//   whole voice -- and num_parts + mix) are informational
 struct ProfileLine {
     std::string plugin;
     double mean = 0, p99 = 0, sp99 = 0, max = 0;   // cycles per block
@@ -125,6 +129,7 @@ struct ProfileLine {
     bool split = false;
     unsigned parts = 0;
     double part = 0, part_sp99 = 0, mix = 0, mix_sp99 = 0;
+    double c0 = 0, c0_sp99 = 0;   // the core-0 share (split, measured)
 };
 
 std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned block, unsigned dma)
@@ -158,6 +163,8 @@ static bool parse_line(const std::string &line, ProfileLine *p)
         else if (k == "part_sp99") p->part_sp99 = atof(v.c_str());
         else if (k == "mix") p->mix = atof(v.c_str());
         else if (k == "mix_sp99") p->mix_sp99 = atof(v.c_str());
+        else if (k == "c0") p->c0 = atof(v.c_str());
+        else if (k == "c0_sp99") p->c0_sp99 = atof(v.c_str());
     }
     if (p->sp99 == 0)
         p->sp99 = p->p99;
@@ -180,12 +187,12 @@ static std::map<std::string, ProfileLine> read_profile(const std::string &path)
 static std::string fmt_line(const ProfileLine &p)
 {
     char b[400];
-    char sp[48] = "", sl[160] = "";
+    char sp[48] = "", sl[200] = "";
     if (p.spike)
         snprintf(sp, sizeof sp, " spike=%.0f spike", p.max);
     if (p.split)
-        snprintf(sl, sizeof sl, " split parts=%u part=%.0f part_sp99=%.0f mix=%.0f mix_sp99=%.0f", p.parts, p.part,
-                 p.part_sp99, p.mix, p.mix_sp99);
+        snprintf(sl, sizeof sl, " split parts=%u c0=%.0f c0_sp99=%.0f part=%.0f part_sp99=%.0f mix=%.0f mix_sp99=%.0f",
+                 p.parts, p.c0, p.c0_sp99, p.part, p.part_sp99, p.mix, p.mix_sp99);
     snprintf(b, sizeof b, "%-16s mean=%.0f p99=%.0f sp99=%.0f max=%.0f core=%d wdelay=%d%s%s%s", p.plugin.c_str(), p.mean,
              p.p99, p.sp99, p.max, p.core, p.wdelay, p.heavy ? " heavy" : "", sp, sl);
     return b;
@@ -241,7 +248,7 @@ struct Cycles {
     unsigned long blocks = 0, misses = 0, overruns = 0, swaps = 0, late = 0, bg_max = 0;
     // API v6 split slots (D H h<i>=...,split=on,part=<p99>,mix=<p99>,...): per part / num_parts+mix
     bool split = false;
-    double part = 0, mix = 0;
+    double part = 0, mix = 0, c0 = 0;   // c0: the core-0 share p99 (D H c0=<mean>/<p99>/<max>)
 };
 
 static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
@@ -272,6 +279,9 @@ static Cycles read_cycles(amyx::Control &ctl, int slot, double budget_fallback)
             c.split = true;
             c.part = atof(kv["part"].c_str());
             c.mix = atof(kv["mix"].c_str());
+            std::string c0 = kv["c0"];   // mean/p99/max
+            size_t a = c0.find('/');
+            c.c0 = a == std::string::npos ? 0.0 : atof(c0.c_str() + a + 1);
         }
     }
     amyx::DspStatus st = ctl.dsp_status();
@@ -589,6 +599,8 @@ static ProfileLine derive(const std::string &name, const std::vector<RunResult> 
             L.part_sp99 = r->stress.split ? r->stress.part : r->typ.part;
             L.mix = r->typ.mix;
             L.mix_sp99 = r->stress.split ? r->stress.mix : r->typ.mix;
+            L.c0 = r->typ.c0;
+            L.c0_sp99 = r->stress.split ? r->stress.c0 : r->typ.c0;
         }
     };
     // a placement must also be admissible with its own stress p99 (the firmware's admission
@@ -773,8 +785,9 @@ int cmd_profile(const ProfileOpts &o)
             "# <plugin> mean=<cyc> p99=<cyc> sp99=<cyc> max=<cyc> core=<0|1> wdelay=<1|2> [heavy] [spike=<cyc> spike]   "
             "(cycles per block; mean/p99: the typical phase -> placement: p99 <= 50 % inline (split v6 plugins: p99 and sp99 <= 70 % inline), <= 70 % worker wdelay=1, "
             "else wdelay=2; sp99: the stress phase p99 -> admission; heavy: sp99 > 90 % or misses at wdelay=2; spike: max "
-            "> 100 % of the block; split: API v6 parts=<max parts> part=<per-part p99> mix=<num_parts+mix p99>, typical "
-            "and stress (_sp99) -> per-core admission)"};
+            "> 100 % of the block; split (API v6, profiled inline with split): p99/sp99 = the core-1 critical path, "
+            "c0=<p99> c0_sp99=<p99> the measured core-0 share -> admission (core 1: sp99, core 0: c0_sp99); "
+            "part=<slowest part of any block> mix=<num_parts+mix>, typical and _sp99: informational)"};
         for (auto &n : o.notes)
             hdr.push_back("# finding: " + n);
         std::string ml = "# measured " + std::string(date) + " by amyx-dsp profile (" + std::to_string(measured.size()) +

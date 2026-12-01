@@ -353,21 +353,24 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
     memcpy(s->sink[1], ir, n * sizeof(float));
     io.out[AMYX_DSP_OUT_USB_IN_1] = s->sink[0];
     io.out[AMYX_DSP_OUT_USB_IN_2] = s->sink[1];
-    if (s->frame % s->max_block == 0 && s->cv_cnt) {   /* a block start: the last block's mean */
+    if (P->flags & AMYX_DSP_FLAG_NO_CV_IN) {   /* the plugin never reads cv_in: no averaging */
+        io.cv_in[0] = io.cv_in[1] = 0.0f;
+    } else if (s->frame % s->max_block == 0 && s->cv_cnt) {   /* a block start: the last block's mean */
         for (int c = 0; c < 2; c++) {
             s->cv_cur[c] = (float)(s->cv_sum[c] / (double)s->cv_cnt);
             s->cv_sum[c] = 0.0;
         }
         s->cv_cnt = 0;
     }
-    for (int c = 0; c < 2; c++) {
+    for (int c = 0; c < 2 && !(P->flags & AMYX_DSP_FLAG_NO_CV_IN); c++) {
         const float *x = s->port[L->cv_in[c]];
         io.cv_in[c] = s->cv_cur[c];
         if (x)   /* unconnected: 0 V */
             for (uint32_t i = 0; i < n; i++)
                 s->cv_sum[c] += (double)x[off + i];
     }
-    s->cv_cnt += n;
+    if (!(P->flags & AMYX_DSP_FLAG_NO_CV_IN))
+        s->cv_cnt += n;
     io.cv_out[0] = io.cv_out[1] = NAN;
     io.n = n;
     io.frame = s->frame;

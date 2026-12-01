@@ -135,6 +135,11 @@ enum amyx_dsp_category {
 // globals, one compiled copy per instance), so one descriptor may be loaded into
 // at most one slot at a time. Hosts refuse a second concurrent load.
 #define AMYX_DSP_FLAG_SINGLETON  (1u << 0)
+// NO_CV_IN: the plugin never reads io->cv_in. A host may then skip it (is_silent, API v7) while
+// its CV inputs carry signal or noise, and needn't compute cv_in for it (the LV2 wrapper skips its
+// CV-in averaging). Host-side CV maps onto the plugin's params are control calls as before (they
+// thaw/process it). Absent (older plugins, 0): the plugin may read io->cv_in.
+#define AMYX_DSP_FLAG_NO_CV_IN   (1u << 1)
 
 typedef struct amyx_dsp_plugin {
     uint32_t api_version;                    // AMYX_DSP_API_VERSION
@@ -283,8 +288,9 @@ typedef struct amyx_dsp_plugin {
     //   A host that skips calls it on the thread that runs process(), right before the block (the
     //   answer depends on the plugin's chunk phase, which only that thread sees consistently);
     //   calls from other threads are informational only. The host
-    //   checks its own side: the busses the plugin reads (bus_in) and cv_in are all zero for the
-    //   block and no event or control call is pending; then it may skip process() for that block.
+    //   checks its own side: the busses the plugin reads (bus_in) and cv_in (not for plugins with
+    //   AMYX_DSP_FLAG_NO_CV_IN) are all zero for the block and no event or control call is pending;
+    //   then it may skip process() for that block.
     //   Any event, control call or nonzero input requires process(). A plugin with a pending
     //   background swap is never silent, so skipped frames don't affect swap timing.
     //   NULL = never skipped.

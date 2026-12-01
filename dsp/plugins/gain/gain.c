@@ -90,6 +90,7 @@ static void gain_midi(void *mem, const uint8_t *m, uint32_t len) {
 
 const amyx_dsp_plugin_t amyx_dsp_plugin_gain = {
     .api_version = AMYX_DSP_API_VERSION,
+    .flags = AMYX_DSP_FLAG_NO_CV_IN,   // never reads io->cv_in
     .name = "gain",
     .description = "Smoothed gain on DAC and/or USB IN (test plugin)",
     .license = "MIT",

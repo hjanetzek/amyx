@@ -1074,7 +1074,7 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
                  // sample rate (44.1 kHz no longer retuned), swaps by frames; 1.1: API v6 parts,
                  // per-voice RNG streams
     AMYX_DSP_CAT_MODFX,
-    0,
+    AMYX_DSP_FLAG_NO_CV_IN,   // exciter/pitch from audio and notes only (CV reaches it through maps)
     P_N,
     kParams,
     mem_req,

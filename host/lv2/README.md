@@ -73,8 +73,11 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
    but it aliases less than a single sample, and it is the same at any host period (a block's
    own mean would be split across two periods). Unconnected CV inputs read 0 V. `io->cv_out`
    is written to the CV outputs and held per block; NaN keeps the last value, and the start
-   is 0 V.
-10. The CV-only params (`AMYX_DSP_PARAM_CV`, for example macro_osc's `cv1_dest`/`cv2_dest`)
+   is 0 V. Plugins that declare `AMYX_DSP_FLAG_NO_CV_IN` (biquad_eq, am_reverb, modal_res,
+   gain) keep the ports for a uniform layout, but the wrapper ignores their CV inputs.
+10. Input params appended in a later plugin version (after its output params, e.g. modal_res
+    1.2's `note_mode`): their control ports come here, so every older port keeps its index.
+11. The CV-only params (`AMYX_DSP_PARAM_CV`, for example macro_osc's `cv1_dest`/`cv2_dest`)
     get control ports here, after the CV ports, when the build has `AMYX_LV2_CV_PARAMS=ON`
     (the default; `amyx-lv2gen --cv-params`). Hosts without CV routing, such as Zynthian,
     build with `-DAMYX_LV2_CV_PARAMS=OFF` (`--no-cv-params`): the params then have no port
