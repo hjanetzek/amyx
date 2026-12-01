@@ -543,10 +543,14 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     // (+ the worker slots, <= the worker limit, capped at 90 %). Core 0 short: serial if it fits.
     char why[128] = "";
     bool split_adm = false;
-    uint32_t sp_part = 0, sp_mix = 0, sp_n = 0, c1 = 0, c0 = 0;
+    uint32_t sp_part = 0, sp_mix = 0, sp_n = 0, c1 = 0, c0 = 0, load_parts = 0, show_part = 0;
+    uint32_t est_serial = s->est;   // the serial estimate (process()), for the worker fallback
     if (s->sp) {
         uint32_t nmax = 0;
         measure_split(s, &sp_part, &sp_mix, &nmax);
+        uint32_t noise_part = sp_part, noise_mix = sp_mix;   // this load's measurement, before the profile
+        load_parts = nmax ? nmax : 1;
+        if (load_parts > v6->max_parts) load_parts = v6->max_parts;
         // parts: num_parts() at the load-time settings (as the serial estimate uses the current
         // params), raised to the profiled bound when the profile has one
         sp_n = nmax ? nmax : 1;
@@ -557,8 +561,21 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
             if (pr->parts > sp_n) sp_n = pr->parts;
         }
         if (sp_n > v6->max_parts) sp_n = v6->max_parts;
-        c1 = sp_mix + (sp_n + 1) / 2 * sp_part + DSP_SPLIT_SYNC_CYC;
-        c0 = sp_n / 2 * sp_part;
+        if (pr && pr->split && pr->c0_sp99 && !meas) {
+            // measured split costs: c1 = max(the core-1 critical path as profiled inline with split
+            // = the line's sp99, this load's noise estimate), c0 = max(the profiled core-0 part share
+            // c0_sp99, the noise estimate's share)
+            uint32_t n1 = nmax ? nmax : 1;   // the noise estimate at the load-time params
+            if (n1 > v6->max_parts) n1 = v6->max_parts;
+            uint32_t noise1 = noise_mix + (n1 + 1) / 2 * noise_part + DSP_SPLIT_SYNC_CYC, noise0 = n1 / 2 * noise_part;
+            c1 = dsp_prof_adm(pr) > noise1 ? dsp_prof_adm(pr) : noise1;
+            c0 = pr->c0_sp99 > noise0 ? pr->c0_sp99 : noise0;
+            show_part = noise_part;
+        } else {
+            c1 = sp_mix + (sp_n + 1) / 2 * sp_part + DSP_SPLIT_SYNC_CYC;
+            c0 = sp_n / 2 * sp_part;
+            show_part = sp_part;
+        }
         uint32_t w0 = dsp_worker_depth >= 2 || dsp_wdelay_manual >= 2 ? 100 : DSP_WORKER_PCT;
         if (w0 > DSP_SPLIT_CORE0_PCT) w0 = DSP_SPLIT_CORE0_PCT;
         uint32_t lim0 = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * w0 / 100);
@@ -573,10 +590,31 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
                      (double)pct(c1), (double)pct(c0));
         }
         size_t l = strlen(why);
-        snprintf(why + l, sizeof(why) - l, " part=%.1f%% x%lu mix=%.1f%%", (double)pct(sp_part), (unsigned long)sp_n,
+        snprintf(why + l, sizeof(why) - l, " part=%.1f%% x%lu mix=%.1f%%", (double)pct(show_part), (unsigned long)load_parts,
                  (double)pct(sp_mix));
     }
     uint32_t sum = admitted(s->core, i) + s->est;
+    if (sum > limit && s->core && s->core_src != 2 && !meas) {
+        // no core= given and inline is full: the worker instead (serial), if it fits there
+        // (e.g. modal_res at polyphony 1: one voice can't split and is just over the inline limit)
+        uint32_t wp = DSP_WORKER_PCT;
+        if ((pr && pr->wdelay >= 2 && !dsp_wdelay_manual) || dsp_wdelay_manual >= 2) wp = 100;
+        if (wp > DSP_SPLIT_CORE0_PCT && split_shares(i)) wp = DSP_SPLIT_CORE0_PCT;
+        uint32_t lim0 = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * wp / 100);
+        if (admitted(0, i) + est_serial <= lim0) {
+            split_free(s);   // worker slots run process()
+            s->est0 = 0;
+            s->core = 0;
+            s->par = 0;
+            s->est = est_serial;
+            s->core_src = 3;
+            split_adm = false;
+            snprintf(why, sizeof(why), " (inline full at %.1f %%: worker)", (double)pct(sum));
+            limit = lim0;
+            wpct = wp;
+            sum = admitted(0, i) + s->est;
+        }
+    }
     if (sum > limit) {
         split_free(s);
         s->est0 = 0;
@@ -604,7 +642,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
         s->sp->half = (uint8_t)((sp_n + 1) / 2);
         if (split_adm)
             snprintf(why, sizeof(why), " split c1=%.1f%% c0=%.1f%% part=%.1f%% x%lu mix=%.1f%%", (double)pct(c1),
-                     (double)pct(c0), (double)pct(sp_part), (unsigned long)sp_n, (double)pct(sp_mix));
+                     (double)pct(c0), (double)pct(show_part), (unsigned long)load_parts, (double)pct(sp_mix));
         s->v6 = v6;   // last: v6 != NULL implies sp (serial_only slots keep the stats/ordering path)
     }
     s->h_swaps0 = s->h_late0 = 0;
@@ -612,7 +650,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     __atomic_store_n(&s->state, SL_ACTIVE, __ATOMIC_RELEASE);
     update_wdelay();
     if (p->background) dsp_bg_kick();
-    static const char *const csrc[] = { "default", "profile", "manual" };
+    static const char *const csrc[] = { "default", "profile", "manual", "fallback" };
     snprintf(out, outlen, "ok slot=%d plugin=%s core=%d(%s) mode=%s est=%.2f%%%s%s%s%s", i, name, s->core ? 1 : 0,
              csrc[s->core_src], s->par ? "par" : "ser", (double)pct(s->est), why,
              meas ? " (noise measurement, measure=1)" : split_adm ? "" : pr && dsp_prof_adm(pr) >= s->est_noise ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : " (noise measurement)",
@@ -1139,7 +1177,7 @@ static void slot_text(int i, char *out, size_t outlen) {
     static const char *const stn[] = { "empty", "loading", "on", "retiring", "retired" };
     APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu,profiling=%d",
            i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0,
-           s->core_src == 2 ? "manual" : s->core_src == 1 ? "profile" : "default", s->par ? "par" : "ser",
+           s->core_src == 3 ? "fallback" : s->core_src == 2 ? "manual" : s->core_src == 1 ? "profile" : "default", s->par ? "par" : "ser",
            stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch, (double)pct(s->est),
            (double)pct((uint32_t)s->mean), (double)pct(s->max), (unsigned long)s->overs, (unsigned long)s->misses,
            (unsigned long)s->autocount, (unsigned long)s->qdrop, (double)s->fade,

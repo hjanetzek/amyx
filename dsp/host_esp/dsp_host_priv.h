@@ -108,7 +108,7 @@ typedef struct {
     uint16_t hist[DSP_HIST_N];
     volatile uint8_t h_reset;   // set by control, applied by the executing thread
     volatile uint32_t h_miss;   // worker misses since the last D H R
-    uint8_t core_src;           // 0 default, 1 profile, 2 manual (D A core=)
+    uint8_t core_src;           // 0 default, 1 profile, 2 manual (D A core=), 3 fallback (inline full: worker)
     uint8_t measure;            // loaded with D A measure=1 (profiling: admission ignored the profile)
     uint32_t est_noise;         // the load-time noise measurement (est = max(this, profile max))
     // background preparation (API v4): served by the dsp_bg task (core 0, lowest priority)
@@ -206,6 +206,7 @@ typedef struct {
     // voice-parallel split (4i): per-part and mix (num_parts + process_mix) costs, cycles
     uint8_t split, parts;   // split: the line has split costs; parts: the profiled num_parts bound
     uint32_t part, part_sp99, mix, mix_sp99;
+    uint32_t c0_sp99;       // measured core-0 part share (profiled inline with split); 0 = not recorded
 } amyx_dsp_profile_t;
 // API v5 helpers: output (read-only monitor) params, current values
 static inline int dsp_param_is_out(const amyx_dsp_plugin_t *p, uint32_t k) {

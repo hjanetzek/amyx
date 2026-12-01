@@ -322,7 +322,12 @@ static bool silent_ok(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t qt_before
     const amyx_dsp_plugin_t *p = s->pl;
     if (p->api_version < 7 || !p->is_silent) return false;
     if (s->qt != qt_before || __atomic_load_n(&s->qh, __ATOMIC_ACQUIRE) != s->qt) { s->silent_no[0]++; return false; }
-    if (io->cv_in[0] != 0.0f || io->cv_in[1] != 0.0f) { s->silent_no[1]++; return false; }
+#ifdef AMYX_DSP_FLAG_NO_CV_IN
+    bool reads_cv = !(p->flags & AMYX_DSP_FLAG_NO_CV_IN);   // "never reads io->cv_in"
+#else
+    bool reads_cv = true;
+#endif
+    if (reads_cv && (io->cv_in[0] != 0.0f || io->cv_in[1] != 0.0f)) { s->silent_no[1]++; return false; }
     uint32_t m = p->bus_in;   // 0 = undeclared: all busses; AMYX_DSP_BUS_NONE: none
     if (!m) m = 0x7FFFFFFFu;
     for (int b = 0; b < AMYX_DSP_NUM_IN; b++) {
