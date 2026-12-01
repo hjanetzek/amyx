@@ -63,6 +63,7 @@ struct Opts {
     int rt = 70, midi_ch = 0;
     bool all = false, write = false, check = false, stimulus = false;   // profile / bench --stimulus
     std::string out_profile, dsp_dir;
+    bool refine = false;   // compare --refine: search Y +-64 frames (diagnostic)
     int core = 1;        // --core: board core for compare/compare-osc slots (0 = the worker, +1 block)
     unsigned rate = 0;   // --rate (0 = 44100, or the board's rate for compare/compare-osc/realtime)
     std::vector<std::string> pos;
@@ -83,7 +84,7 @@ static void usage()
         "  realtime -p P... [--device amyboard|<RtAudio name substring>] [--midi-in amyboard|<port>]\n"
         "           [--play in.wav] [--frames N] [--periods N] [--rt PRIO] [--seconds N]\n"
         "  bench    [-p P...] [--seconds S] [--calib esp_cycles.txt] [--denormal]\n"
-        "  compare  -p P... [--self-test] [--seconds S] [--board-frames X,Y] [--metric]   host vs board output (parity\n"
+        "  compare  -p P... [--self-test] [--seconds S] [--board-frames X,Y] [--metric] [--refine]   host vs board output (parity\n"
         "           test; --metric: the diff metrics, e.g. an FP-mode firmware against the host strict render)\n"
         "  compare-osc -p OSC [-p OSC]  [--set I.PARAM=V]  osc parity: notes on ch I+1, k/onset fit\n"
         "  profile  PLUGIN... | --all [--write|--check] [--seconds N] [--out FILE]   board cost profile (4g):\n"
@@ -171,6 +172,7 @@ static Opts parse(int argc, char **argv)
                 throw std::runtime_error("--board-frames X,Y");
         }
         else if (a == "--metric") o.metric = true;
+        else if (a == "--refine") o.refine = true;
         else if (a == "--cv-params") o.lv2_cv_params = true;
         else if (a == "--no-cv-params") o.lv2_cv_params = false;
         else if (a == "--dsp-dir") o.dsp_dir = val();
@@ -992,6 +994,12 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
             }
             printf("board slot %zu: %s\n", i, r.c_str());
         }
+        long board_block = 32;   // the board's DSP block (D L block=): the marker scan lag, see below
+        try {
+            amyx::KeyValues L = ctl.dsp_summary();
+            if (L.count("block") && atol(L["block"].c_str()) > 0)
+                board_block = atol(L["block"].c_str());
+        } catch (...) {}
         // play: 0.3 s silence (with the marker), the signal, 1 s tail; capture everything
         const size_t pre = cmp_pre(), total = pre + sig.size() + g_sr, mk = cmp_marker();
         std::vector<float> capl, capr;
@@ -1047,27 +1055,32 @@ static bool run_device(const Opts &o, const std::vector<float> &sig, std::vector
                             long long y0 = g(s.raw, "stream0_y");   // exact (firmware stream position)
                             if (uo > 0 && fl >= fr && (y0 >= 0 || fr >= uo)) {
                                 if (getenv("AMYX_CMP_VERBOSE")) {
-                                printf("D S slot %d:", s.index);
-                                for (const char *k : {"frames_load", "frames_reset", "reset_at", "stream0_y", "marker_y"})
-                                    printf(" %s=%lld", k, g(s.raw, k));
-                                for (const char *k : {"usb_out_frames", "s0_idx", "usb_out_marker", "worker_skips"})
-                                    printf(" %s=%lld", k, g(fs.raw, k));
-                                printf(" start=%s", fs.raw.count("usb_out_start") ? fs.raw.at("usb_out_start").c_str() : "");
-                                printf(" pads=%s skips=%s\n", fs.raw.count("usb_out_pads") ? fs.raw.at("usb_out_pads").c_str() : "",
-                                       fs.raw.count("usb_out_skips") ? fs.raw.at("usb_out_skips").c_str() : "");
-                            }
-                            long long ra = g(s.raw, "reset_at");   // exact X (no worker race)
+                                    printf("D S slot %d:", s.index);
+                                    for (const char *k : {"frames_load", "frames_reset", "reset_at", "stream0_y", "marker_y"})
+                                        printf(" %s=%lld", k, g(s.raw, k));
+                                    for (const char *k : {"usb_out_frames", "s0_idx", "usb_out_marker", "worker_skips"})
+                                        printf(" %s=%lld", k, g(fs.raw, k));
+                                    printf(" start=%s", fs.raw.count("usb_out_start") ? fs.raw.at("usb_out_start").c_str() : "");
+                                    printf(" pads=%s skips=%s\n", fs.raw.count("usb_out_pads") ? fs.raw.at("usb_out_pads").c_str() : "",
+                                           fs.raw.count("usb_out_skips") ? fs.raw.at("usb_out_skips").c_str() : "");
+                                }
+                                long long ra = g(s.raw, "reset_at");   // exact X (no worker race)
                                 g_board_x = (long)(ra >= 0 ? ra : fl - fr);
-                                g_board_y = (long)(y0 >= 0 ? y0 : fr - uo);
-                                long long my = g(s.raw, "marker_y");   // exact: the marker frame (stream pos mk)
-                                // Y from the marker frame: the slot's frames_reset when the marker (stream pos mk)
-                                // was its input, minus mk, minus one 32-frame block (the offset between the D S
-                                // frame counters and this emulation's reset/marker placement; measured: makes
-                                // inline and worker exact, independent of how many frames the host's USB stream
-                                // carries before pos 0 -- 32 or 80 on this box)
-                                long cmp_y_off = getenv("AMYX_CMP_MARKERY_OFF") ? atol(getenv("AMYX_CMP_MARKERY_OFF")) : 32;
+                                g_board_y = (long)(y0 >= 0 ? y0 : fr - uo);   // fallback: anchored on USB ring frame 0
+                                // Y from the marker (preferred; independent of any frames the host's USB stream
+                                // carries before pos 0): marker_y = the slot's frames_reset when the marker
+                                // sample (pos mk) was its input, so Y = marker_y - mk - the scan lag.
+                                // Scan lag: the firmware scans for the marker in its bus input before this
+                                // block's USB data is copied into it (dsp_host_rt.c, amyx_dsp_host_block: the
+                                // scan precedes the bin[] fill), i.e. in the previous block's input, and so
+                                // records it one board block late (D L block=). 0 once the firmware scans the
+                                // current block; AMYX_CMP_MARKERY_OFF overrides it, AMYX_CMP_NOMARKERY skips it
+                                long long my = g(s.raw, "marker_y");
+                                long lagf = board_block;
+                                if (const char *e = getenv("AMYX_CMP_MARKERY_OFF"))
+                                    lagf = atol(e);
                                 if (my >= 0 && !getenv("AMYX_CMP_NOMARKERY"))
-                                    g_board_y = (long)(my - (long long)cmp_marker() - cmp_y_off);
+                                    g_board_y = (long)(my - (long long)cmp_marker() - lagf);
                             }
                         }
                 } catch (...) {}
@@ -1272,11 +1285,13 @@ static int cmd_compare(const Opts &o)
         if (getenv("AMYX_CMP_LAG"))   // debug: force the lag
             bl = atol(getenv("AMYX_CMP_LAG"));
         Diff bx = diff_at(l, r, dl, dr, bl);
-        // the counters place the reset relative to USB OUT frames consumed; the board's OUT ring
-        // pads/drops frames (stream start, clock drift), so the signal's DSP frame can be off by a
-        // few frames: refine Y within +-64 (the 16-frame USB granularity first, then every frame)
+        // --refine: search Y within +-64 frames (the 16-frame granularity first, then every frame).
+        // Needed while Y came from the USB ring's frame 0 (stream0_y: off by the frames the host's
+        // stream carried before pos 0); with the marker-anchored Y it should never change anything,
+        // so a refinement that helps points at a counter bug
         long ydelta = 0;
-        if (bx.maxd > 0 && !getenv("AMYX_CMP_NOREFINE")) {   // until bit-exact, else the best
+        // (a diagnostic since the marker-anchored Y: --refine or AMYX_CMP_REFINE=1)
+        if (bx.maxd > 0 && (o.refine || getenv("AMYX_CMP_REFINE"))) {   // until bit-exact, else the best
             std::vector<long> cand;
             for (long k = 1; k <= 4; k++) {
                 cand.push_back(16 * k);
@@ -1304,7 +1319,7 @@ static int cmd_compare(const Opts &o)
                     break;
             }
             if (ydelta)
-                printf("  Y refined by %+ld frames (USB OUT ring padding/drift)\n", ydelta);
+                printf("  Y refined by %+ld frames (diagnostic: the board frame counters are off)\n", ydelta);
         }
         show(("board frames X=" + std::to_string(bfx) + " Y=" + std::to_string(bfy + ydelta) +
               (g_marker_lag >= 0 ? (ydelta ? " (refined, marker lag)" : " (exact, marker lag)") : " (xcorr lag)")).c_str(), bl, bx);
