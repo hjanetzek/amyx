@@ -834,6 +834,63 @@ static const char *plugin_fp_mode(const char *name) {
     return amyx_dsp_fp_default;
 }
 
+// D E <plugin> <param>: param_str() for every step min..max (<= 64; truncated=1 beyond). Uses a
+// loaded slot's instance when there is one (read-only, as D G), else a scratch instance (own memory,
+// init only; a plugin's globals are untouched by a live slot then, since none is loaded).
+#define DSP_ENUM_MAX 64
+static int find_param(const amyx_dsp_plugin_t *p, const char *t);
+static int enum_cmd(const char *t, char *out, size_t outlen) {
+    size_t n = 0;
+    char name[32], pn[32];
+    int k = 0, j = 0;
+    while (t[k] && t[k] != ' ' && k < 31) { name[k] = t[k]; k++; }
+    name[k] = 0;
+    while (t[k] == ' ') k++;
+    while (t[k] && t[k] != ' ' && j < 31) pn[j++] = t[k++];
+    pn[j] = 0;
+    const amyx_dsp_plugin_t *p = dsp_find_plugin(name);
+    if (!p || !pn[0]) { snprintf(out, outlen, "error: E <plugin> <param>"); return -1; }
+    int pi = find_param(p, pn);
+    if (pi < 0) { snprintf(out, outlen, "error: no param '%s'", pn); return -1; }
+    const amyx_dsp_param_t *q = &p->params[pi];
+    if (!(q->flags & AMYX_DSP_PARAM_STEPPED)) { snprintf(out, outlen, "error: '%s' is not stepped", q->name); return -1; }
+    int lo = (int)lroundf(q->min), hi = (int)lroundf(q->max);
+    int cnt = hi - lo + 1, show = cnt > DSP_ENUM_MAX ? DSP_ENUM_MAX : cnt;
+    void *mem = NULL, *fast = NULL;
+    int src = -1;
+    for (int i = 0; i < DSP_SLOTS && src < 0; i++)
+        if (dsp_slot[i].state == SL_ACTIVE && dsp_slot[i].pl == p) { src = i; mem = dsp_slot[i].mem; }
+    bool scratch = false;
+    if (src < 0 && p->param_str) {
+        amyx_dsp_mem_req_t req = p->mem_req ? p->mem_req(DSP_SR, DSP_B) : (amyx_dsp_mem_req_t){ 0, 0 };
+        mem = heap_caps_aligned_calloc(16, 1, req.mem ? req.mem : 16, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        fast = req.fast_mem ? heap_caps_aligned_calloc(16, 1, req.fast_mem, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+        if (!mem || (req.fast_mem && !fast) || p->init(mem, fast, DSP_SR, DSP_B) != 0) {
+            heap_caps_free(mem);
+            heap_caps_free(fast);
+            snprintf(out, outlen, "error: no scratch instance of '%s' (no memory?): load it in a slot first", name);
+            return -1;
+        }
+        scratch = true;
+    }
+    APPEND("plugin=%s;param=%s;from=%d;n=%d;truncated=%d;src=%s", name, q->name, lo, show, cnt > show ? 1 : 0,
+           src >= 0 ? "slot" : p->param_str ? "scratch" : "none");
+    if (src >= 0) APPEND("%d", src);
+    for (int v = 0; v < show; v++) {
+        char str[32] = "";
+        if (p->param_str) p->param_str(mem, (uint32_t)pi, (float)(lo + v), str, sizeof(str));
+        sanitize(str, str, sizeof(str));
+        if (!str[0]) snprintf(str, sizeof(str), "%d", lo + v);
+        APPEND(";v%d=%s", v, str);
+    }
+    if (scratch) {
+        if (p->reset) { /* discarded with mem */ }
+        heap_caps_free(mem);
+        heap_caps_free(fast);
+    }
+    return 0;
+}
+
 static dsp_frames_snap_t frames_snap;   // D S: sampled once per request
 static int opt_int(const char *t, const char *key, int def);
 static int test_cmd(const char *t, char *out, size_t outlen);
@@ -1281,6 +1338,19 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 sanitize(str, str, sizeof(str));
                 APPEND("%s%s=%g%s%s", k ? ";" : "", p->params[k].name, (double)v, str[0] ? "|" : "", str);
             }
+            if (cmd == 'G' && opt_int(t, "meters=", 0)) {   // @in_l/@in_r/@out_l/@out_r: dBFS, floor -90
+                if ((uint32_t)(dsp_blocks - dsp_meter_poll) > (uint32_t)(AMYX_SAMPLE_RATE / DSP_B * 3))
+                    for (int q = 0; q < DSP_SLOTS; q++)   // meters were idle: drop stale holds
+                        memset(dsp_slot[q].mtr, 0, sizeof(dsp_slot[q].mtr));
+                dsp_meter_poll = dsp_blocks;
+                static const char *const mn[4] = { "in_l", "in_r", "out_l", "out_r" };
+                for (int q = 0; q < 4; q++) {
+                    float m = s->mtr[q];
+                    float db = m > 3.1623e-5f ? 20.0f * log10f(m) : -90.0f;
+                    if (db < -90.0f) db = -90.0f;
+                    APPEND(";@%s=%.1f", mn[q], (double)db);
+                }
+            }
             return 0;
         }
         case 'B':     // B <slot> <0|1>: bypass (0 also clears an auto-bypass)
@@ -1449,6 +1519,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             if (!dsp_run_on_worker(test_on_worker, &a, 60000)) { snprintf(out, outlen, "error: worker busy/timeout"); return -1; }
             return a.ret;
         }
+        case 'E':   // E <plugin> <param>: the text of each step of a stepped param (enum labels)
+            return enum_cmd(t, out, outlen);
         case 'N': {   // N: memory report -- heaps and task stack high-water marks (free bytes, min ever)
             APPEND("int_free=%u;int_largest=%u;int_min=%u;psram_free=%u;psram_largest=%u",
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

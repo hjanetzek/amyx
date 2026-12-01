@@ -29,6 +29,50 @@ volatile uint64_t dsp_worker_drop_frame, dsp_worker_skip_frame;
 volatile uint32_t dsp_total_last, dsp_total_max;
 volatile uint32_t dsp_worker_last, dsp_worker_max;
 volatile bool dsp_split_on = true;
+volatile uint32_t dsp_meter_poll = 0xFFFFFFFFu - 100000u;   // "long ago": meters idle until polled
+#define MTR_HOLD_BLOCKS ((uint16_t)(AMYX_SAMPLE_RATE / DSP_B / 2))   // ~0.5 s
+#define MTR_IDLE_BLOCKS ((uint32_t)(AMYX_SAMPLE_RATE / DSP_B * 3))   // no poll for ~3 s: skip the work
+static float mtr_decay = 1.0f;   // per block, ~20 dB/s (set in dsp_rt_init)
+
+static inline float blk_peak(const float *x) {
+    float m = 0.0f;
+    for (uint32_t i = 0; i < DSP_B; i++) {
+        float a = fabsf(x[i]);
+        if (a > m) m = a;
+    }
+    return m;
+}
+static inline void mtr_update(dsp_slot_t *s, int k, float pk) {
+    if (pk >= s->mtr[k]) {
+        s->mtr[k] = pk;
+        s->mtr_hold[k] = MTR_HOLD_BLOCKS;
+    } else if (s->mtr_hold[k]) {
+        s->mtr_hold[k]--;
+    } else {
+        s->mtr[k] *= mtr_decay;
+    }
+}
+// the slot's input pair: for the send-style categories (mod/del/rev fx) the first declared input
+// bus pair (fx send USB 3/4, USB 1/2, ADC L/R); else -- inserts (masterfx, util), sources (osc,
+// synth) or nothing declared -- the DAC bus before the slot (the pre-fill)
+static inline void mtr_in(const dsp_slot_t *s, const amyx_dsp_io_t *io, const float **l, const float **r) {
+    uint32_t m = s->pl->api_version >= 5 ? s->pl->bus_in : 0;
+    uint32_t cat = s->pl->category;
+    bool send = cat == AMYX_DSP_CAT_MODFX || cat == AMYX_DSP_CAT_DELFX || cat == AMYX_DSP_CAT_REVFX;
+    if (send && m && !(m & AMYX_DSP_BUS_NONE)) {
+        if (m & (AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_4))) {
+            *l = io->in[AMYX_DSP_IN_USB_3]; *r = io->in[AMYX_DSP_IN_USB_4]; return;
+        }
+        if (m & (AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2))) {
+            *l = io->in[AMYX_DSP_IN_USB_1]; *r = io->in[AMYX_DSP_IN_USB_2]; return;
+        }
+        if (m & (AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R))) {
+            *l = io->in[AMYX_DSP_IN_ADC_L]; *r = io->in[AMYX_DSP_IN_ADC_R]; return;
+        }
+    }
+    *l = io->out[AMYX_DSP_OUT_DAC_L];
+    *r = io->out[AMYX_DSP_OUT_DAC_R];
+}
 volatile bool dsp_bg_sync;
 volatile bool dsp_wdrop = true;   // D O wdrop=0 (debug): render stale worker jobs too (state continuity)
 
@@ -458,6 +502,13 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
         s->s0_slot_frame = (int64_t)io->frame;
         s->y_pending = 0;
     }
+    bool mtr_on = (uint32_t)(dsp_blocks - dsp_meter_poll) < MTR_IDLE_BLOCKS;
+    if (mtr_on) {   // in: before the slot (an insert's pre-fill is the DAC bus now)
+        const float *ml, *mr;
+        mtr_in(s, io, &ml, &mr);
+        mtr_update(s, 0, blk_peak(ml));
+        mtr_update(s, 1, blk_peak(mr));
+    }
     uint32_t c0 = esp_cpu_get_cycle_count();
     if (posted) sp_finish(s, io, blk & 0xFFFFFF);
     else s->pl->process(s->mem, io);   // also split=off / serial: process() == the split path
@@ -469,6 +520,10 @@ static uint32_t run_slot(dsp_slot_t *s, amyx_dsp_io_t *io, float (*pre)[DSP_B]) 
                 io->out[b][i] = pre[b][i] + g * (io->out[b][i] - pre[b][i]);
             }
         }
+    }
+    if (mtr_on) {   // out: the DAC bus after the slot (crossfade included)
+        mtr_update(s, 2, blk_peak(io->out[AMYX_DSP_OUT_DAC_L]));
+        mtr_update(s, 3, blk_peak(io->out[AMYX_DSP_OUT_DAC_R]));
     }
     s->frames_load += DSP_B;
     s->frames_reset += DSP_B;
@@ -911,6 +966,7 @@ static void worker_fn(void *arg) {
 }
 
 void dsp_rt_init(void) {
+    mtr_decay = powf(10.0f, -20.0f / 20.0f / ((float)AMYX_SAMPLE_RATE / DSP_B));   // -20 dB per second
     for (int i = 0; i < DSP_MAPS; i++) cv_map_last[i] = -1.0f;
     // Core 0, above the MIDI/CV tasks (usb_midi MAX-3, cv_writer MAX-4): a heavy
     // worker slot delays those by up to its block budget.

@@ -130,6 +130,10 @@ typedef struct {
     int64_t marker_y;           // frames_reset when the first USB OUT 1 sample == 0.5 (compare's marker) was the input
     volatile uint8_t ym_pending;
     int64_t reset_at;           // frames_load when the last reset() was applied (exact compare X; -1 none)
+    // meters (D G meters=1): in L/R, out L/R peaks (linear), held ~0.5 s then falling ~20 dB/s;
+    // written by the executing thread, read by control
+    float mtr[4];
+    uint16_t mtr_hold[4];
     int64_t stream0_y;          // frames_reset when USB OUT stream frame 0 was (or would have been) the
                                 // slot's input (exact compare Y; -1 = unknown / no stream since load)
     volatile uint8_t y_pending; // the audio task armed it at the stream's first data block
@@ -163,6 +167,7 @@ typedef struct {
     uint32_t pads, pad_frames, pad_first, skips, skip_frames, skip_first;
 } dsp_frames_snap_t;
 bool dsp_frames_snapshot(dsp_frames_snap_t *out);   // false: no audio block within 20 ms (live values)
+extern volatile uint32_t dsp_meter_poll;   // dsp_blocks at the last D G meters=1 (meters run while recent)
 extern volatile bool dsp_split_on;
 extern volatile bool dsp_bg_sync;
 extern volatile bool dsp_wdrop;     // D O bgsync=1 (debug): the executing thread runs background() before each block    // D O split=on|off (off: v6 parts all on core 1)

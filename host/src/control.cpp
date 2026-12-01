@@ -619,7 +619,25 @@ KeyValues Control::dsp_set(int slot, const std::string &param, double value)
     return parse_kv(dsp_req(*this, "V" + std::to_string(slot) + " " + param + " " + v));
 }
 
-KeyValues Control::dsp_params(int slot) { return parse_kv(dsp_req(*this, "G" + std::to_string(slot))); }
+KeyValues Control::dsp_params(int slot, bool meters)
+{
+    return parse_kv(dsp_req(*this, "G" + std::to_string(slot) + (meters ? " meters=1" : "")));
+}
+
+std::vector<std::string> Control::dsp_enum(const std::string &plugin, const std::string &param, int *from,
+                                           bool *truncated)
+{
+    KeyValues kv = parse_kv(dsp_req(*this, "E " + plugin + " " + param));
+    std::vector<std::string> v;
+    int n = (int)ul(kv, "n");
+    for (int k = 0; k < n; k++)
+        v.push_back(str(kv, ("v" + std::to_string(k)).c_str()));
+    if (from)
+        *from = atoi(str(kv, "from").c_str());
+    if (truncated)
+        *truncated = ul(kv, "truncated") != 0;
+    return v;
+}
 void Control::dsp_bypass(int slot, bool on) { dsp_req(*this, "B" + std::to_string(slot) + " " + (on ? "1" : "0")); }
 void Control::dsp_forward(int slot, bool on, int channel)
 {

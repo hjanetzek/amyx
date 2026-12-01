@@ -228,7 +228,13 @@ class Control {
                          const std::string &init = "", bool measure = false);
     void dsp_unload(int slot);
     KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
-    KeyValues dsp_params(int slot);
+    // all values ("v|text"); meters: plus "@in_l", "@in_r", "@out_l", "@out_r" in dBFS (peak, held
+    // ~0.5 s, falling ~20 dB/s, floor -90; the board meters only while they are polled)
+    KeyValues dsp_params(int slot, bool meters = false);
+    // the text of each step of a stepped param (D E): labels[k] belongs to value from + k;
+    // truncated: more steps than the board lists (64)
+    std::vector<std::string> dsp_enum(const std::string &plugin, const std::string &param, int *from = nullptr,
+                                      bool *truncated = nullptr);
     void dsp_bypass(int slot, bool on);               // off also clears an auto-bypass
     void dsp_forward(int slot, bool on, int channel = 0);   // cable-0 notes/bend/clock/MIDI -> slot (channel 0 = all)
     void dsp_preset(int slot, int preset);
