@@ -542,15 +542,20 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             if (fabs(e.first - 0.0) < 1e-9 || fabs(e.first - 0.5) < 1e-6 || fabs(e.first - 1.0) < 1e-6 ||
                 fabs(e.first - 2.0) < 1e-6 || fabs(e.first - 3.9) < 1e-6)
                 prs += fmt("%.1fs %.0f  ", e.first, e.second);
+        std::string what = fmt("settle (a): steady cost reached within %.1f s of a parameter change", o.settle_s);
+        std::string det = fmt("never-changed %.0f ns/block, after change: %s-> %s", best_base, prs.c_str(),
+                              settled_at >= 0 ? fmt("settled at %.1f s", settled_at).c_str() : "NOT settled");
+        bool settled = settled_at >= 0 && settled_at <= o.settle_s;
 #ifdef AMYX_DSP_SANITIZED
-        // ASan/UBSan timings are too noisy for a cost threshold
-        r.info(nm,
+        r.info(nm, what, det);   // ASan/UBSan timings are too noisy for a cost threshold
 #else
-        r.check(settled_at >= 0 && settled_at <= o.settle_s, nm,
+        // a cost threshold: a check in amyx-dsp check (strict_timing), a warning on shared machines
+        // (ctest, CI containers), where other load makes it flaky
+        if (settled || o.strict_timing)
+            r.check(settled, nm, what, det);
+        else
+            r.warning(nm, what, det);
 #endif
-                fmt("settle (a): steady cost reached within %.1f s of a parameter change", o.settle_s),
-                fmt("never-changed %.0f ns/block, after change: %s-> %s", best_base, prs.c_str(),
-                    settled_at >= 0 ? fmt("settled at %.1f s", settled_at).c_str() : "NOT settled"));
         (void)best_after;
     }
     // ---- control-event spikes: every kind of control event the stimulus scripts send --

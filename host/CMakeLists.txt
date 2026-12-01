@@ -98,9 +98,13 @@ add_test(NAME selftest COMMAND amyx-test selftest)
 # the widget runner (ui/, Python): protocol, board backend on a fake board, the app shell offscreen
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
-  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest, PySide6" RESULT_VARIABLE _ui_deps
-                  OUTPUT_QUIET ERROR_QUIET)
-  if(_ui_deps EQUAL 0)
+  # needs pytest, PySide6 and a zynwidgets checkout (ZYNWIDGETS_PATH, or next to this repository)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import sys; sys.path.insert(0, sys.argv[1]); import pytest, PySide6, amyx_ui.model"
+                          ${CMAKE_CURRENT_SOURCE_DIR}/ui
+                  RESULT_VARIABLE _ui_deps OUTPUT_QUIET ERROR_QUIET)
+  if(NOT _ui_deps EQUAL 0)
+    message(STATUS "ui tests off (they need pytest, PySide6 and zynwidgets: ZYNWIDGETS_PATH)")
+  else()
     add_test(NAME ui COMMAND ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/ui/tests)
     set_tests_properties(ui PROPERTIES ENVIRONMENT "AMYX_LIB=$<TARGET_FILE:amyx>;QT_QPA_PLATFORM=offscreen")
   endif()

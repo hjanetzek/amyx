@@ -6,16 +6,20 @@ on:
 jobs:
   host:
     runs-on: ubuntu-24.04
+    # Debian trixie: rtaudio 6.0.1 / rtmidi 6.0 (Ubuntu 24.04 has rtaudio 5)
+    container: debian:trixie
     strategy:
       matrix:
         fp: [table, strict]
     steps:
-      - uses: actions/checkout@v4
       - name: deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev librtaudio-dev librtmidi-dev \
-            lv2-dev liblilv-dev libsndfile1-dev python3
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git ca-certificates cmake ninja-build pkg-config g++ \
+            libasound2-dev librtaudio-dev librtmidi-dev lv2-dev liblilv-dev libsndfile1-dev python3
+      - uses: actions/checkout@v5
+      - name: git safe.directory
+        run: git config --global --add safe.directory '*'
       - name: fetch the MI and logue sources
         run: dsp/mi/fetch.sh && dsp/logue/fetch.sh
       - name: build
@@ -28,7 +32,7 @@ jobs:
   lv2:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: deps
         run: |
           sudo apt-get update
@@ -45,7 +49,9 @@ jobs:
     runs-on: ubuntu-24.04
     container: espressif/idf:v5.4.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: git safe.directory (idf.py's version lookup, the container's user differs)
+        run: git config --global --add safe.directory '*'
       - name: fetch TinyUSB, the MI and logue sources
         run: firmware/fetch.sh && dsp/mi/fetch.sh && dsp/logue/fetch.sh
       - name: build
@@ -53,7 +59,7 @@ jobs:
         run: |
           . $IDF_PATH/export.sh
           cd firmware && idf.py -B build build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: amyx-firmware
           path: |
