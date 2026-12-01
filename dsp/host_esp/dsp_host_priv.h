@@ -173,6 +173,7 @@ bool dsp_frames_snapshot(dsp_frames_snap_t *out);   // false: no audio block wit
 extern volatile uint32_t dsp_meter_poll;   // dsp_blocks at the last D G meters=1 (meters run while recent)
 extern volatile bool dsp_split_on;
 extern volatile bool dsp_bg_sync;
+extern volatile bool dsp_silent_nobus;
 extern volatile bool dsp_wdrop;     // D O bgsync=1 (debug): the executing thread runs background() before each block    // D O split=on|off (off: v6 parts all on core 1)
 const amyx_dsp_plugin_t *dsp_v6_of(const amyx_dsp_plugin_t *p);   // p if it has a usable v6 split, else NULL
 bool dsp_split_idle(int slot);

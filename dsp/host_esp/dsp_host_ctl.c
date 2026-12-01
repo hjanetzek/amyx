@@ -1251,6 +1251,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                     if (p->latency) APPEND(":lat=%lu", (unsigned long)p->latency);
                 }
                 APPEND(":fp=%s", plugin_fp_mode(p->name));
+                if (p->flags & AMYX_DSP_FLAG_NO_CV_IN) APPEND(":nocv");   // never reads io->cv_in
                 if (pr)   // :prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block;
                 {         //  sp99 = the admission value: the stress-phase p99, or p99 when the profile has none)
                     APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
@@ -1521,6 +1522,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 else { snprintf(out, outlen, "error: delay=auto|on"); return -1; }
             }
             if ((p = strstr(t, "bgsync="))) dsp_bg_sync = p[7] == '1';
+            if ((p = strstr(t, "silentadc="))) dsp_silent_nobus = p[10] == '0';   // debug: 0 = ignore the ADC busses
             if ((p = strstr(t, "wdrop="))) dsp_wdrop = p[6] == '1';
             if ((p = strstr(t, "split="))) {   // voice-parallel split (4i): on (also re-arms tripped slots) | off
                 if (!strncmp(p + 6, "on", 2)) {

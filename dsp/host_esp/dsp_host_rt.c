@@ -74,6 +74,7 @@ static inline void mtr_in(const dsp_slot_t *s, const amyx_dsp_io_t *io, const fl
     *r = io->out[AMYX_DSP_OUT_DAC_R];
 }
 volatile bool dsp_bg_sync;
+volatile bool dsp_silent_nobus;   // D O silentbus=0 (debug): ignore the input-bus check (ADC noise) to test is_silent
 volatile bool dsp_wdrop = true;   // D O wdrop=0 (debug): render stale worker jobs too (state continuity)
 
 // Busses of the current block (audio task)
@@ -322,15 +323,12 @@ static bool silent_ok(dsp_slot_t *s, const amyx_dsp_io_t *io, uint32_t qt_before
     const amyx_dsp_plugin_t *p = s->pl;
     if (p->api_version < 7 || !p->is_silent) return false;
     if (s->qt != qt_before || __atomic_load_n(&s->qh, __ATOMIC_ACQUIRE) != s->qt) { s->silent_no[0]++; return false; }
-#ifdef AMYX_DSP_FLAG_NO_CV_IN
     bool reads_cv = !(p->flags & AMYX_DSP_FLAG_NO_CV_IN);   // "never reads io->cv_in"
-#else
-    bool reads_cv = true;
-#endif
     if (reads_cv && (io->cv_in[0] != 0.0f || io->cv_in[1] != 0.0f)) { s->silent_no[1]++; return false; }
     uint32_t m = p->bus_in;   // 0 = undeclared: all busses; AMYX_DSP_BUS_NONE: none
     if (!m) m = 0x7FFFFFFFu;
     for (int b = 0; b < AMYX_DSP_NUM_IN; b++) {
+        if (dsp_silent_nobus && b <= AMYX_DSP_IN_ADC_R) continue;   // debug: ADC noise ignored
         if (m & AMYX_DSP_BUS(b))
             for (uint32_t i = 0; i < DSP_B; i++)
                 if (io->in[b][i] != 0.0f) { s->silent_no[2]++; return false; }
