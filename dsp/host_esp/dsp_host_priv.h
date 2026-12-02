@@ -23,6 +23,7 @@
 #define DSP_WORKER_PCT   85          // admission: worker slots <= 85 % (core 0)
 #define DSP_OVER_PCT     85          // runtime overrun threshold (inline total)
 #define DSP_OVER_N       8           // consecutive overruns/misses -> auto-bypass
+#define DSP_SILENT_MIN_PCT 10        // admission floor of a note-driven plugin silent in measure()
 #define DSP_HIST_N       200         // 1/8-octave buckets: 2^(i/8) cycles, up to 2^25
 
 // Voice-parallel split (4i, API v6): inline slots of plugins with max_parts render their
@@ -120,6 +121,7 @@ typedef struct {
     uint32_t h_swaps0, h_late0;  // swap_stats() at the last D H R (counts since then)
     float mean;
     volatile uint32_t overs, consec, misses, autocount;
+    uint32_t over_cyc;           // audio task: cycles in inline overrun blocks since the bucket was empty
     // voice-parallel split (4i): v6 = the plugin's split table, sp = its state (allocated
     // in internal RAM at load; NULL = the slot runs the serial process())
     // frame counters (compare protocol): frames process() (or the split path) rendered since

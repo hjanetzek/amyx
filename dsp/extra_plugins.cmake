@@ -17,6 +17,11 @@
 #                                   AMYX_PLUGIN_INCLUDE_DIRS     more include dirs (relative: to the plugin dir)
 #                                   AMYX_PLUGIN_COMPILE_OPTIONS  e.g. $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>
 #                                   AMYX_PLUGIN_DEFINITIONS      e.g. MY_TABLE_SIZE=256
+#                                   AMYX_PLUGIN_IRAM_SOURCES     firmware (AMYX_DSP_IRAM=1): these sources' code
+#                                                                AND read-only data in internal RAM (noflash);
+#                                                                the default for every source is code only
+#                                                                (noflash_text: tables stay in flash)
+#                                   AMYX_PLUGIN_FLASH_SOURCES    firmware: these sources stay in flash entirely
 #                                   AMYX_PLUGIN_NO_DESCRIPTOR_CHECK  ON: the descriptor symbol is made by a
 #                                                                macro (skips the configure-time grep)
 #                                   AMYX_LV2_URI_BASE, AMYX_LV2_MAINTAINER, AMYX_LV2_HOMEPAGE,
@@ -49,6 +54,7 @@
 #       AMYX_EXTRA_<name>_COMPILE_OPTIONS
 #       AMYX_EXTRA_<name>_DEFINITIONS
 #       AMYX_EXTRA_<name>_CXX               ON if it has C++ sources
+#       AMYX_EXTRA_<name>_IRAM_SOURCES / _FLASH_SOURCES   absolute, a subset of _SOURCES
 #       AMYX_EXTRA_<name>_LV2_URI_BASE / _LV2_MAINTAINER / _LV2_HOMEPAGE / _LV2_NAME_PREFIX / _LV2_LICENSE_URI
 #                                           (empty: the amyx defaults)
 #       AMYX_EXTRA_FP_TABLE                 the merged fp_modes table (in GEN_DIR) when any dir has an
@@ -97,6 +103,8 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(AMYX_PLUGIN_COMPILE_OPTIONS "")
   set(AMYX_PLUGIN_DEFINITIONS "")
   set(AMYX_PLUGIN_NO_DESCRIPTOR_CHECK OFF)
+  set(AMYX_PLUGIN_IRAM_SOURCES "")
+  set(AMYX_PLUGIN_FLASH_SOURCES "")
   set(AMYX_LV2_URI_BASE "${dir_uri}")
   set(AMYX_LV2_MAINTAINER "${dir_maint}")
   set(AMYX_LV2_HOMEPAGE "${dir_home}")
@@ -134,6 +142,21 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   if(NOT src)
     message(FATAL_ERROR "extra plugin ${name}: no sources (*.c/*.cpp/*.cc) in ${pdir}")
   endif()
+  foreach(kind IRAM FLASH)
+    set(pl_${kind} "")
+    foreach(s ${AMYX_PLUGIN_${kind}_SOURCES})
+      get_filename_component(s ${s} ABSOLUTE BASE_DIR ${pdir})
+      if(NOT s IN_LIST src)
+        message(FATAL_ERROR "extra plugin ${name}: AMYX_PLUGIN_${kind}_SOURCES: ${s} is not one of its sources")
+      endif()
+      list(APPEND pl_${kind} ${s})
+    endforeach()
+  endforeach()
+  foreach(s ${pl_IRAM})
+    if(s IN_LIST pl_FLASH)
+      message(FATAL_ERROR "extra plugin ${name}: ${s} in both AMYX_PLUGIN_IRAM_SOURCES and AMYX_PLUGIN_FLASH_SOURCES")
+    endif()
+  endforeach()
   set(inc ${pdir})
   foreach(d ${AMYX_PLUGIN_INCLUDE_DIRS})
     get_filename_component(d ${d} ABSOLUTE BASE_DIR ${pdir})
@@ -164,6 +187,8 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(${P}_COMPILE_OPTIONS ${AMYX_PLUGIN_COMPILE_OPTIONS} PARENT_SCOPE)
   set(${P}_DEFINITIONS ${AMYX_PLUGIN_DEFINITIONS} PARENT_SCOPE)
   set(${P}_CXX ${cxx} PARENT_SCOPE)
+  set(${P}_IRAM_SOURCES "${pl_IRAM}" PARENT_SCOPE)
+  set(${P}_FLASH_SOURCES "${pl_FLASH}" PARENT_SCOPE)
   set(${P}_LV2_URI_BASE "${AMYX_LV2_URI_BASE}" PARENT_SCOPE)
   set(${P}_LV2_MAINTAINER "${AMYX_LV2_MAINTAINER}" PARENT_SCOPE)
   set(${P}_LV2_HOMEPAGE "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
@@ -262,7 +287,7 @@ function(amyx_extra_plugins)
       endif()
       _amyx_extra_load(${n} ${dir}/${n} ${A_TARGET} "${d_uri}" "${d_maint}" "${d_home}" "${d_prefix}" "${d_lic}")
       list(APPEND names ${n})
-      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
+      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX IRAM_SOURCES FLASH_SOURCES LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
         set(AMYX_EXTRA_${n}_${v} "${AMYX_EXTRA_${n}_${v}}" PARENT_SCOPE)
       endforeach()
     endforeach()

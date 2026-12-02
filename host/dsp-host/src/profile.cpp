@@ -26,6 +26,7 @@
 #include <amyx/amyx.hpp>
 
 #include <algorithm>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -131,6 +132,23 @@ struct ProfileLine {
     double part = 0, part_sp99 = 0, mix = 0, mix_sp99 = 0;
     double c0 = 0, c0_sp99 = 0;   // the core-0 share (split, measured)
 };
+
+// generated registry.c: the out-of-tree plugins (AMYX_EXTRA_PLUGIN_DIRS) and their directory, whose
+// profiles/ fragment `profile --write/--check` uses for them (dsp/extra_plugins.cmake)
+extern "C" {
+typedef struct {
+    const char *name, *dir;
+} amyx_dsp_extra_dir_t;
+extern const amyx_dsp_extra_dir_t amyx_dsp_extra_dirs[];
+}
+
+static std::string extra_dir_of(const std::string &name)
+{
+    for (const amyx_dsp_extra_dir_t *e = amyx_dsp_extra_dirs; e->name; e++)
+        if (name == e->name)
+            return e->dir;
+    return "";
+}
 
 std::string profile_path(const std::string &dsp_dir, unsigned rate, unsigned block, unsigned dma)
 {
@@ -677,12 +695,29 @@ int cmd_profile(const ProfileOpts &o)
     } catch (const std::exception &e) {
         throw std::runtime_error(std::string("profile: firmware without D H (cycle stats): ") + e.what());
     }
-    std::string path = o.out.empty() ? profile_path(o.dsp_dir, rate, block, dma) : o.out;
     std::vector<std::string> names = o.plugins;
     if (o.all) {
         names.clear();
         for (auto &n : ctl.dsp_plugins())
             names.push_back(n);
+    }
+    // the table: --out FILE, else amyx's dsp/profiles/<cfg>.txt, or for out-of-tree plugins their
+    // dir's profiles/<cfg>.txt fragment (all named plugins from one such dir)
+    std::string path = o.out;
+    if (path.empty()) {
+        std::set<std::string> dirs;
+        for (auto &n : names)
+            dirs.insert(extra_dir_of(n));
+        if (dirs.size() == 1 && !dirs.begin()->empty()) {
+            std::string pd = *dirs.begin() + "/profiles";
+            mkdir(pd.c_str(), 0755);
+            path = profile_path(*dirs.begin(), rate, block, dma);
+        } else {
+            if (dirs.size() > 1 && (o.write || o.check))
+                throw std::runtime_error("profile: the plugins belong to different tables (amyx's dsp/profiles and "
+                                         "out-of-tree dirs' profiles/): profile them separately or give --out FILE");
+            path = profile_path(o.dsp_dir, rate, block, dma);
+        }
     }
     // the global settings to restore afterwards
     amyx::AudioSettings saved = ctl.audio();

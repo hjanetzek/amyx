@@ -290,7 +290,11 @@ run; each instance can be in one slot at a time), plus the built-in test plugin 
   **70 %** of a block (core 1; 174 150 cycles at 32 frames) or the worker slots **85 %**.
 - At run time: when the inline chain takes more than 85 % of a block, the costliest inline
   slot gets an overrun; 8 in a row **auto-bypass** it (5.8 ms crossfade). Sustained worker
-  misses (leaky bucket, about 8–16 blocks) auto-bypass the costliest worker slot.
+  misses (leaky bucket, about 8–16 blocks) auto-bypass the costliest worker slot. Sustained inline
+  overload shared by several slots (the costliest changes from block to block, so no slot gets 8 in
+  a row) trips an inline leaky bucket (+2 per overrun block, −1 per good block): the slot with the
+  most cycles in those overrun blocks is bypassed (ties: the highest slot index), then the next
+  one if the overload continues.
   `bypass <slot> off` re-enables it.
 - Per-slot cycles (mean/max in % of the budget), overruns and misses are in `D S` and in the
   `S` reply (`dsp=`, `dsp_total=`, `dsp_worker=`, `dsp_miss=`, `dsp_over=`), next to
@@ -319,7 +323,7 @@ stress phase; `spike`: reconfigurations such as model/engine changes cost more t
   `split=on|serial|admit_serial|off,est0=,c0=,wait=,part_late=,steals=,split_off=` (est = core 1's share); `D H` adds
   `split=,c0=<mean>/<p99>/<max>,part=<p99>,part_max=,mix=<p99>,mix_max=,wait=<p99>,wait_max=,part_late=,steals=,split_off=`
   with `h<i>` mean/p99/max = the core-1 critical path (own parts + barrier wait + num_parts + mix).
-- Admission with a profile line uses the profile's measured cost (sp99, or p99 without one; for split lines c1 = sp99 and c0 = `c0_sp99`), so the same load always lands in the same place; the load-time noise measurement is only a safety bound, used when it exceeds the profile value by more than 25 % (a configuration the profile didn't cover). Without a profile line: the noise measurement (second-worst block + 20 %). A load with one part at its settings is admitted serial. A load without `core=` that doesn't fit inline falls back to the worker (`core_src=fallback`) when it fits there.
+- Admission with a profile line uses the profile's measured cost (sp99, or p99 without one; for split lines c1 = sp99 and c0 = `c0_sp99`), so the same load always lands in the same place; the load-time noise measurement is only a safety bound, used when it exceeds the profile value by more than 25 % (a configuration the profile didn't cover). Without a profile line: the noise measurement (second-worst block + 20 %). Note-driven plugins (category osc/synth with a MIDI callback) are measured with a held note (48, velocity 0.8), so a sleeping voice doesn't measure ~0; one that still reports `is_silent` on every measured block gets a floor of 10 % of the block (the reply says so). A load with one part at its settings is admitted serial. A load without `core=` that doesn't fit inline falls back to the worker (`core_src=fallback`) when it fits there.
 - (Before 4i/v7:) admission used max(profile sp99, or p99 without one, the load-time noise measurement); placement
   (`core`/`wdelay`) is decided on the typical p99,
   since reconfiguration spikes make max meaningless. `spike` plugins get a warning on load.

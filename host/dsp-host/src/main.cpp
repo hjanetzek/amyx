@@ -159,7 +159,6 @@ static Opts parse(int argc, char **argv)
         else if (a == "--write") o.write = true;
         else if (a == "--check") o.check = true;
         else if (a == "--stimulus") o.stimulus = true;
-        else if (a == "--out") o.out_profile = val();
         else if (a == "--split") {
             std::string v = val();
             if (v != "on" && v != "off")
@@ -1778,7 +1777,7 @@ int main(int argc, char **argv)
             po.check = o.check;
             po.verbose = o.verbose;
             po.seconds = o.seconds;
-            po.out = o.out_profile;
+            po.out = o.out.empty() ? o.out_profile : o.out;   // -o/--out FILE (parsed as the generic --out)
             po.dsp_dir = o.dsp_dir.empty() ? AMYX_DSP_DIR : o.dsp_dir;
             if (!o.scripts.empty())
                 po.script = o.scripts[0];

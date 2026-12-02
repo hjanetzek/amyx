@@ -105,6 +105,8 @@ list(APPEND AMYX_PLUGIN_INCLUDE_DIRS ../_common include)   # more include dirs
 list(APPEND AMYX_PLUGIN_DEFINITIONS MY_TABLE_SIZE=256)
 list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-Wno-shadow>)   # not FP flags: use fp_modes.txt
 # set(AMYX_PLUGIN_GLOB OFF)                  # only AMYX_PLUGIN_SOURCES, no glob of the plugin dir
+# list(APPEND AMYX_PLUGIN_IRAM_SOURCES small_luts.c)   # firmware: code AND rodata in internal RAM
+# list(APPEND AMYX_PLUGIN_FLASH_SOURCES ui_text.c)     # firmware: stays in flash entirely
 # set(AMYX_PLUGIN_NO_DESCRIPTOR_CHECK ON)    # the descriptor is made by a macro
 # set(AMYX_LV2_URI_BASE ...)                 # the per-dir LV2 settings, for this plugin only
 ```
@@ -129,8 +131,11 @@ cmake --build build-lv2      # build-lv2/lv2/my_fx.lv2
 cd amyx/firmware && idf.py -B build-mine -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/../../plugins build
 ```
 
-Several directories: `-DAMYX_EXTRA_PLUGIN_DIRS="/a/plugins;/b/plugins"`. In the firmware the
-extra plugins' code goes to IRAM like the built-in plugins' (`AMYX_DSP_IRAM=1`). amyx's own host
+Several directories: `-DAMYX_EXTRA_PLUGIN_DIRS="/a/plugins;/b/plugins"`. In the firmware
+(`AMYX_DSP_IRAM=1`) the extra plugins' code goes to IRAM, their read-only data (tables) stays in
+flash (`noflash_text`): internal RAM is also the heap the slots' fast_mem arena comes from, and a
+75 KB wavetable there leaves no room for it. `AMYX_PLUGIN_IRAM_SOURCES` moves a source's rodata to
+internal RAM too (small hot tables), `AMYX_PLUGIN_FLASH_SOURCES` keeps a source out of IRAM. amyx's own host
 build adds its test dir (`AMYX_DSP_TEST_EXTRA_PLUGIN`: ON when `host/` or `host/dsp-host/` is the
 top-level project, OFF with `AMYX_LV2_ONLY` and when amyx is a subproject, e.g.
 `add_subdirectory(amyx/host)` in a consumer repo).
@@ -146,8 +151,9 @@ $PWD/plugins` (or the `esp-lint` target of a host build). It resolves them like 
 build (plugins.list, `<name>.cmake` sources/include dirs/definitions/options, fp_modes.txt) and
 mounts each directory's git top level at the same path in the container, so sources elsewhere in
 the consumer repo are found (`--mount DIR` adds another root).
-`amyx-dsp profile --write` still writes `dsp/profiles/`: for an extra plugin use `--out` and copy
-its line into the dir's `profiles/` fragment.
+`amyx-dsp profile <plugin> --write` (or `--check`) uses the plugin's own dir: amyx's plugins go to
+`dsp/profiles/<cfg>.txt`, out-of-tree plugins to `<their dir>/profiles/<cfg>.txt`; plugins from
+different tables in one run need `--out FILE` (or separate runs).
 
 ## Layout
 

@@ -311,7 +311,23 @@ static int instance_init(dsp_slot_t *s) {
     return 0;
 }
 
-// Measures the plugin's cost on -20 dBFS noise (16 blocks, control context).
+// Note-driven plugins (OSC/SYNTH) sleep without a note (is_silent, idle voices): the admission
+// measurement would see ~0. They get a held note (48, velocity 0.8) after the warm-up, so the
+// estimate is the playing cost. instance_init() after the measurement drops it again.
+static bool note_driven(const amyx_dsp_plugin_t *p) {
+    return p->midi && (p->category == AMYX_DSP_CAT_OSC || p->category == AMYX_DSP_CAT_SYNTH);
+}
+static void measure_note_on(dsp_slot_t *s) {
+    static const uint8_t on[3] = { 0x90, 48, 102 };
+    if (note_driven(s->pl)) s->pl->midi(s->mem, on, 3);
+}
+// Set by measure(): a note-driven plugin that reported is_silent on every measured block (it
+// ignored the note, or its note handling isn't what the measurement assumes) -- the estimate then
+// gets a floor of DSP_SILENT_MIN_PCT of the block instead of the ~0 it measured.
+static bool measure_was_silent;
+
+// Measures the plugin's cost on -20 dBFS noise (16 blocks, control context). process() is always
+// called here (is_silent never skips a measured block).
 static uint32_t measure(dsp_slot_t *s) {
     static float in[AMYX_DSP_NUM_IN][DSP_B], out[AMYX_DSP_NUM_OUT][DSP_B];
     amyx_dsp_io_t io = { .n = DSP_B };
@@ -337,6 +353,9 @@ static uint32_t measure(dsp_slot_t *s) {
             if ((b & 3) == 3) vTaskDelay(1);
         }
     }
+    measure_note_on(s);
+    int silent = 0;
+    bool ask_silent = note_driven(s->pl) && s->pl->api_version >= 7 && s->pl->is_silent;
     for (int blk = 0; blk < 16; blk++) {
         for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
             for (int j = 0; j < DSP_B; j++) {
@@ -357,8 +376,15 @@ static uint32_t measure(dsp_slot_t *s) {
         vTaskDelay(1);
         if (dc > worst) { second = worst; worst = dc; }
         else if (dc > second) second = dc;
+        if (ask_silent && s->pl->is_silent(s->mem, DSP_B)) silent++;
     }
-    return second + second / 5;   // second worst (one preemption excused) + 20 %
+    uint32_t est = second + second / 5;   // second worst (one preemption excused) + 20 %
+    measure_was_silent = ask_silent && silent == 16;
+    if (measure_was_silent) {
+        uint32_t floor = (uint32_t)((uint64_t)DSP_BLOCK_CYCLES * DSP_SILENT_MIN_PCT / 100);
+        if (est < floor) est = floor;
+    }
+    return est;
 }
 
 // Admission cost with a profile line: the profile's measured value, deterministic for the same load;
@@ -395,6 +421,7 @@ static void measure_split(dsp_slot_t *s, uint32_t *part, uint32_t *mix, uint32_t
     uint32_t r = 22222, pw = 0, ps = 0, mw = 0, ms = 0, nm = 0;
     for (int k = 0; k < AMYX_DSP_NUM_IN; k++) io.in[k] = in[k];
     for (int k = 0; k < AMYX_DSP_NUM_OUT; k++) io.out[k] = out[k];
+    measure_note_on(s);   // (as measure(); the note of measure() may still be held: harmless)
     for (int blk = 0; blk < 16; blk++) {
         for (int k = 0; k < AMYX_DSP_NUM_IN; k++)
             for (int j = 0; j < DSP_B; j++) {
@@ -485,7 +512,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->fwd_ch = 0;
     s->bypass = s->autob = 0;
     s->qh = s->qt = s->qdrop = 0;
-    s->last = s->max = s->overs = s->consec = s->misses = s->autocount = 0;
+    s->last = s->max = s->overs = s->consec = s->misses = s->autocount = s->over_cyc = 0;
     s->h_reset = 1;
     s->frames_load = s->frames_reset = 0;
     s->silent_skips = 0;
@@ -534,6 +561,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
         }
     }
     s->est = measure(s);   // serial (process())
+    bool silent_floor = measure_was_silent;
     s->est_noise = s->est;
     // admission: the profile's sp99 (or p99), the noise estimate only beyond +25 % (prof_bound);
     // measure=1 (profiling runs): the noise estimate only
@@ -665,6 +693,11 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
              meas ? " (noise measurement, measure=1)" : split_adm ? "" : pr && s->est == dsp_prof_adm(pr) ? (pr->sp99 ? " (profile sp99)" : " (profile p99)") : pr ? " (noise measurement: > profile + 25 %)" : " (noise measurement)",
              s->core ? "" : dsp_worker_depth >= 2 ? " latency=+2blocks" : " latency=+1block",
              pr && pr->heavy ? " warning: heavy plugin (see its profile)" : "");
+    if (silent_floor && !(pr && !meas)) {
+        size_t l = strlen(out);
+        snprintf(out + l, outlen - l, " warning: silent in the measurement (with a held note): estimate floored at %d %%",
+                 DSP_SILENT_MIN_PCT);
+    }
     if (pr && pr->spike) {
         size_t l = strlen(out);
         if (pr->spike_cyc)

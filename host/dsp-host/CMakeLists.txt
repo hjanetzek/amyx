@@ -227,6 +227,11 @@ if(AMYX_DSP_MI)
 endif()
 string(APPEND _decl "${_decl_x}")
 string(APPEND _tab "${_tab_x}")
+set(_xdirs "")
+foreach(p ${AMYX_EXTRA_PLUGINS})
+  get_filename_component(_d ${AMYX_EXTRA_${p}_DIR} DIRECTORY)
+  string(APPEND _xdirs "    { \"${p}\", \"${_d}\" },\n")
+endforeach()
 # LV2 identity of the out-of-tree plugins with their own URI base / maintainer (lv2gen.cpp)
 set(_lv2id "")
 foreach(p ${AMYX_EXTRA_PLUGINS})
@@ -242,7 +247,10 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
   "/* generated from plugins.list, AMYX_EXTRA_PLUGIN_DIRS, mi/mi.list and logue/logue.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n"
   "/* LV2 URI base / maintainer / homepage / doap:name prefix / license URI overrides (\"\": the amyx default) */\n"
   "typedef struct { const amyx_dsp_plugin_t *plugin; const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri; } amyx_dsp_lv2_id_t;\n"
-  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL }\n};\n")
+  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL }\n};\n"
+  "/* the out-of-tree plugins' directories (profile --write: <dir>/profiles/) */\n"
+  "typedef struct { const char *name, *dir; } amyx_dsp_extra_dir_t;\n"
+  "const amyx_dsp_extra_dir_t amyx_dsp_extra_dirs[] = {\n${_xdirs}    { NULL, NULL }\n};\n")
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
 
 # --- logue SDK v2 units as run-time loaded host .so (`logue:PATH`, logue/logue_unit.cpp: a

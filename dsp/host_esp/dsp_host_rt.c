@@ -123,6 +123,7 @@ static float wslot[AMYX_DSP_NUM_OUT][DSP_B];
 static volatile uint32_t blk;         // host block counter (read by the worker)
 static uint32_t worker_posts;         // posts since the worker path engaged
 static uint32_t worker_consec_miss;
+static uint32_t inline_over_bucket;   // inline overruns: +2 per overrun block, -1 per good block
 static TaskHandle_t worker_task;
 volatile uint8_t dsp_worker_depth = 1;
 
@@ -822,11 +823,13 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
     dsp_blocks++;
     if (total > (uint64_t)DSP_BLOCK_CYCLES * DSP_OVER_PCT / 100) {
         dsp_over_blocks++;
-        // the costliest inline slot takes the blame
+        // the costliest inline slot takes the blame (a single culprit: DSP_OVER_N consecutive)
         dsp_slot_t *w = NULL;
+        bool tripped = false;
         for (int i = 0; i < DSP_SLOTS; i++) {
             dsp_slot_t *s = &dsp_slot[i];
             if (s->core == 0 || s->state != SL_ACTIVE) continue;
+            if (!s->autob && !s->bypass) s->over_cyc += s->last;
             if (!w || s->last > w->last) w = s;
         }
         for (int i = 0; i < DSP_SLOTS; i++) {
@@ -836,13 +839,39 @@ const int32_t *amyx_dsp_host_block(const int32_t *adc) {
                 if (++s->consec >= DSP_OVER_N && !s->autob) {
                     s->autob = 1;
                     s->autocount++;
+                    tripped = true;
                 }
             } else {
                 s->consec = 0;
             }
         }
+        // Sustained overload shared by similar slots: the costliest changes from block to block,
+        // so no single slot collects DSP_OVER_N in a row. A leaky bucket over all inline overruns
+        // (+2 per overrun block, -1 per good block, as the worker's misses) trips after ~8-16
+        // blocks and bypasses the slot with the most cycles in those overrun blocks (ties: the
+        // highest slot index, usually the latest load), deterministic for equal-cost slots.
+        inline_over_bucket += 2;
+        if (tripped) {   // the single culprit went: start over
+            inline_over_bucket = 0;
+            for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].over_cyc = 0;
+        } else if (inline_over_bucket >= 2 * DSP_OVER_N) {
+            dsp_slot_t *b = NULL;
+            for (int i = 0; i < DSP_SLOTS; i++) {
+                dsp_slot_t *s = &dsp_slot[i];
+                if (s->core == 0 || s->state != SL_ACTIVE || s->autob || s->bypass) continue;
+                if (!b || s->over_cyc >= b->over_cyc) b = s;
+            }
+            if (b) {
+                b->autob = 1;
+                b->autocount++;
+            }
+            inline_over_bucket = 0;
+            for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].over_cyc = 0;
+        }
     } else {
         for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].consec = 0;
+        if (inline_over_bucket && !--inline_over_bucket)
+            for (int i = 0; i < DSP_SLOTS; i++) dsp_slot[i].over_cyc = 0;
     }
 
     // 3. worker slots, one block behind. While any worker slot exists the

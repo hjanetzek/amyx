@@ -49,7 +49,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         list(APPEND x_srcs ${AMYX_EXTRA_${n}_SOURCES})
     endforeach()
 endif()
-list(APPEND dsp_srcs ${x_srcs})
+# (x_srcs are not in dsp_srcs: their IRAM placement differs, see the linker fragment below)
 set(reg "// generated from dsp/plugins.list by main/CMakeLists.txt\n#include \"amyx_dsp.h\"\n")
 set(arr "")
 set(nreg 0)
@@ -198,6 +198,22 @@ foreach(f ${dsp_srcs})
     get_filename_component(b ${f} NAME_WE)
     string(APPEND lf "    ${b} (noflash)\n")
 endforeach()
+# out-of-tree plugins: code to IRAM, read-only data stays in flash (noflash_text): a plugin's
+# wavetables must not eat the internal heap the fast_mem arenas come from. AMYX_PLUGIN_IRAM_SOURCES:
+# code and rodata in internal RAM (noflash); AMYX_PLUGIN_FLASH_SOURCES: not mapped (flash).
+foreach(n ${x_names})
+    foreach(f ${AMYX_EXTRA_${n}_SOURCES})
+        if(f IN_LIST AMYX_EXTRA_${n}_FLASH_SOURCES)
+            continue()
+        endif()
+        get_filename_component(b ${f} NAME_WE)
+        if(f IN_LIST AMYX_EXTRA_${n}_IRAM_SOURCES)
+            string(APPEND lf "    ${b} (noflash)\n")
+        else()
+            string(APPEND lf "    ${b} (noflash_text)\n")
+        endif()
+    endforeach()
+endforeach()
 if(AMYX_DSP_IRAM)
     file(CONFIGURE OUTPUT ${DSP_GEN}/amyx_dsp.lf CONTENT "${lf}")
 else()
@@ -220,6 +236,7 @@ idf_component_register(
         ${DSP_GEN}/amyx_dsp_registry.c
         ${DSP_GEN}/amyx_dsp_profiles.c
         ${dsp_srcs}
+        ${x_srcs}
         # expander modules, shared with the MicroPython dev build (amyx_port.h)
         ${AMYX_SHARED}/usb_audio.c
         ${AMYX_SHARED}/usb_midi.c
