@@ -17,7 +17,9 @@ make -C host/ esp-lint                              # ESP32-S3 cross-check (dock
 
 1. Make a directory `dsp/plugins/<name>/`. All `*.c/*.cpp/*.cc` files in it are
    compiled, with the directory on the include path. Append `<name>` to
-   `dsp/plugins.list` (append only; `#` starts a comment).
+   `dsp/plugins.list` (append only; `#` starts a comment). A plugin in another repository goes
+   into a directory of its own that the build gets as `AMYX_EXTRA_PLUGIN_DIRS` (README.md,
+   "Out-of-tree plugins"); the rest of this section applies unchanged.
 2. Define exactly one descriptor, `const amyx_dsp_plugin_t amyx_dsp_plugin_<name> = {...}`.
    In C++ it must be `extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_<name> = {...};`:
    a namespace-scope `const` has internal linkage in C++, and the generated registry would not

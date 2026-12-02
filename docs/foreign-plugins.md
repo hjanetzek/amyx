@@ -69,6 +69,10 @@ exist as LV2; for those an MPC port adds only a skin.
 - **Effort:** 1–5 days per small effect or voice.
 - **Targets:** everything (board, Linux, LV2, QML).
 - **Needed anyway** for anything that should run on the ESP.
+- **Where the code lives:** a port does not have to be in amyx. A separate repository (amyx as a
+  submodule) keeps its plugins in a directory passed as `AMYX_EXTRA_PLUGIN_DIRS` and gets the host
+  harness, the tests, LV2 bundles under its own URI base and the firmware build from it (README.md,
+  "Out-of-tree plugins"). `amyx-bazzline` is the first one.
 
 ### D. `mpc_engine_t` → LV2 directly (bypassing amyx)
 - **Work:** a new wrapper modelled on `wrapper/vst2_wrap.c`, plus TTL generated from `params.json`.

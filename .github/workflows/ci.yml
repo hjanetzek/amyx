@@ -23,6 +23,8 @@ jobs:
       - name: fetch the MI and logue sources
         run: dsp/mi/fetch.sh && dsp/logue/fetch.sh
       - name: build
+        # (includes the out-of-tree test plugin tests/extra_plugin through AMYX_EXTRA_PLUGIN_DIRS:
+        # AMYX_DSP_TEST_EXTRA_PLUGIN, ON by default)
         run: |
           cmake -S host -B host/build -G Ninja -DAMYX_DSP_FP_MODE=${{ matrix.fp }}
           cmake --build host/build
@@ -36,7 +38,7 @@ jobs:
       - name: deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config lv2-dev python3
+          sudo apt-get install -y cmake ninja-build pkg-config lv2-dev lilv-utils python3
       - name: fetch the MI sources
         run: dsp/mi/fetch.sh
       - name: build (AMYX_LV2_ONLY)
@@ -44,6 +46,13 @@ jobs:
           cmake -S host -B host/build-lv2 -G Ninja -DAMYX_LV2_ONLY=ON
           cmake --build host/build-lv2
           ls host/build-lv2/lv2
+      - name: build (AMYX_LV2_ONLY + an out-of-tree plugin dir)
+        run: |
+          cmake -S host -B host/build-lv2x -G Ninja -DAMYX_LV2_ONLY=ON \
+            -DAMYX_EXTRA_PLUGIN_DIRS=$GITHUB_WORKSPACE/host/dsp-host/tests/extra_plugin
+          cmake --build host/build-lv2x
+          LV2_PATH=$PWD/host/build-lv2x/lv2 lv2info https://example.org/amyx-extra-test/oot_gain
+          LV2_PATH=$PWD/host/build-lv2x/lv2 lv2info https://github.com/hjanetzek/amyx/dsp/biquad_eq >/dev/null
 
   firmware:
     runs-on: ubuntu-24.04
@@ -59,6 +68,12 @@ jobs:
         run: |
           . $IDF_PATH/export.sh
           cd firmware && idf.py -B build build
+      - name: build with an out-of-tree plugin dir (AMYX_EXTRA_PLUGIN_DIRS)
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          cd firmware && idf.py -B build-extra -DAMYX_EXTRA_PLUGIN_DIRS=$GITHUB_WORKSPACE/host/dsp-host/tests/extra_plugin build
+          grep -q amyx_dsp_plugin_oot_gain build-extra/amyx_dsp_gen/amyx_dsp_registry.c
       - uses: actions/upload-artifact@v5
         with:
           name: amyx-firmware

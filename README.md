@@ -62,6 +62,76 @@ esptool --chip esp32s3 -p /dev/ttyACM0 write-flash 0xd000 build/ota_data_initial
 The app goes to `ota_0`; keep the stock AMYboard firmware in `ota_1` as the recovery image
 (`amyx-test reboot other`). Details: [`docs/usb_interface.md`](docs/usb_interface.md) §1.
 
+## Out-of-tree plugins
+
+A separate repository can add DSP plugins without editing amyx: point `AMYX_EXTRA_PLUGIN_DIRS`
+(a CMake list of absolute paths) at directories laid out like `dsp/plugins/`. The host harness
+(static registry, `.so` builds, ctest), the LV2 build and the firmware all pick them up. The
+plugins join the registry after the built-in, MI and logue plugins. Reference:
+[`dsp/extra_plugins.cmake`](dsp/extra_plugins.cmake). Working example (C + C++, every knob):
+[`host/dsp-host/tests/extra_plugin/`](host/dsp-host/tests/extra_plugin).
+
+```
+my-repo/
+  amyx/                          # this repository (e.g. a git submodule)
+  plugins/                       # -> AMYX_EXTRA_PLUGIN_DIRS
+    plugins.list                 # optional: which subdirs are plugins, in order (else every subdir
+                                 #   except profiles/ and names starting with '.' or '_')
+    plugins.cmake                # optional, per dir: AMYX_LV2_URI_BASE, AMYX_LV2_MAINTAINER,
+                                 #   AMYX_LV2_HOMEPAGE, AMYX_LV2_NAME_PREFIX
+    fp_modes.txt                 # optional: "<name> strict|contract|fast", merged with dsp/fp_modes.txt
+    profiles/esp32s3_48000_32x4.txt   # optional: cost profile lines, added to the firmware's table
+    my_fx/                       # dir name = plugin name = descriptor amyx_dsp_plugin_my_fx
+      my_fx.c                    # all *.c/*.cpp/*.cc compiled, with my_fx/ and amyx/dsp/ on the include path
+      my_fx_dsp.cpp
+      my_fx.cmake                # optional (or plugin.cmake): see below
+```
+
+The plugin is written exactly like a built-in one (dsp-host/README.md, "Writing a plugin"), and
+built like one: on the host its C files get `-std=c99 -Wall -Wextra -Wdouble-promotion
+-Wfloat-conversion -Werror` (its own compile options come after them), FP flags come from the
+fp_modes tables (default `contract`). Names
+are `[a-z][a-z0-9_]*` and must not end in `_<digits>`. A name that clashes with a built-in plugin
+or another extra dir is a configure error, and so are a missing directory, a plugin without sources
+or without a source that defines `amyx_dsp_plugin_<name>` (prefix helper dirs such as shared code
+with `_`, or list the plugins in `plugins.list`), and fp/profile lines for plugins of other dirs.
+
+`<name>.cmake` is included with `AMYX_PLUGIN_NAME`, `AMYX_PLUGIN_DIR`, `AMYX_DSP_DIR` and
+`AMYX_TARGET` (`host` or `esp32s3`) set, and may set:
+
+```cmake
+list(APPEND AMYX_PLUGIN_SOURCES ../_common/voice.cpp)      # more sources (relative to the plugin dir)
+list(APPEND AMYX_PLUGIN_INCLUDE_DIRS ../_common include)   # more include dirs
+list(APPEND AMYX_PLUGIN_DEFINITIONS MY_TABLE_SIZE=256)
+list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-Wno-shadow>)   # not FP flags: use fp_modes.txt
+# set(AMYX_PLUGIN_GLOB OFF)                  # only AMYX_PLUGIN_SOURCES, no glob of the plugin dir
+# set(AMYX_PLUGIN_NO_DESCRIPTOR_CHECK ON)    # the descriptor is made by a macro
+# set(AMYX_LV2_URI_BASE ...)                 # the per-dir LV2 settings, for this plugin only
+```
+
+LV2 URIs are `<AMYX_LV2_URI_BASE><name>`, by default `https://github.com/hjanetzek/amyx/dsp/<name>`;
+third-party repositories should set their own base in `plugins.cmake`.
+
+```
+# host: harness, tests, LV2 (the extra plugins get dsp_so_<name>/dsp_lint_<name> tests and
+# are in the default AMYX_DSP_LV2_PLUGINS)
+cmake -S amyx/host -B build -G Ninja -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/plugins
+cmake --build build && ctest --test-dir build
+
+# LV2 bundles only
+cmake -S amyx/host -B build-lv2 -DAMYX_LV2_ONLY=ON -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/plugins
+cmake --build build-lv2      # build-lv2/lv2/my_fx.lv2
+
+# firmware
+cd amyx/firmware && idf.py -B build-mine -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/../../plugins build
+```
+
+Several directories: `-DAMYX_EXTRA_PLUGIN_DIRS="/a/plugins;/b/plugins"`. In the firmware the
+extra plugins' code goes to IRAM like the built-in plugins' (`AMYX_DSP_IRAM=1`). The amyx host
+build adds its own test dir (`AMYX_DSP_TEST_EXTRA_PLUGIN`, ON except with `AMYX_LV2_ONLY`).
+`amyx-dsp profile --write` still writes `dsp/profiles/`: for an extra plugin use `--out` and copy
+its line into the dir's `profiles/` fragment.
+
 ## Layout
 
 | path | what |
@@ -70,6 +140,7 @@ The app goes to `ota_0`; keep the stock AMYboard firmware in `ota_1` as the reco
 | `dsp/plugins/`, `dsp/mi/`, `dsp/logue/` | plugins; MI and logue code is fetched, not vendored |
 | `dsp/host_esp/`, `dsp/profiles/`, `dsp/kernels/` | the board's slot host, cost profiles, calibration kernels |
 | `dsp/fp_modes.txt` | per-plugin floating-point modes (both builds) |
+| `dsp/extra_plugins.cmake` | out-of-tree plugin dirs (`AMYX_EXTRA_PLUGIN_DIRS`, all builds) |
 | `firmware/main/`, `firmware/expander/` | the ESP-IDF app; the USB audio/MIDI/CV modules |
 | `host/` | libamyx, amyx-test, `dsp-host/` (amyx-dsp), `lv2/`, `ui/`, `linux/` (udev, WirePlumber) |
 | `docs/` | documentation |

@@ -9,6 +9,13 @@
 
 extern "C" {
 #include "amyx_lv2_layout.h"
+// generated registry.c: LV2 URI base / maintainer / homepage of the out-of-tree plugins that set
+// their own (AMYX_LV2_URI_BASE ...), "" = the amyx default; ends with plugin == NULL
+typedef struct {
+    const amyx_dsp_plugin_t *plugin;
+    const char *uri_base, *maintainer, *homepage, *name_prefix;
+} amyx_dsp_lv2_id_t;
+extern const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[];
 }
 
 #include <algorithm>
@@ -25,6 +32,19 @@ extern "C" {
 namespace amyx_dsp {
 
 const char *const kLv2UriBase = "https://github.com/hjanetzek/amyx/dsp/";
+
+static const amyx_dsp_lv2_id_t *lv2_id(const amyx_dsp_plugin_t *p)
+{
+    for (const amyx_dsp_lv2_id_t *e = amyx_dsp_lv2_ids; e->plugin; e++)
+        if (e->plugin == p)
+            return e;
+    return nullptr;
+}
+
+static std::string pick(const char *s, const char *def)
+{
+    return s && *s ? s : def;
+}
 
 // the bundle/LV2 name: instance suffixes dropped (macro_osc_0 -> macro_osc)
 std::string lv2_name(const std::string &n)
@@ -95,13 +115,14 @@ static std::string label_of(const std::string &name)
     return r.size() > 10 ? r.substr(0, 10) : r;
 }
 
-static std::string pretty(const std::string &n)
+static std::string pretty(const std::string &n, const char *prefix)
 {
     static const std::map<std::string, std::string> fixed = {
         {"biquad_eq", "Biquad EQ"}, {"am_reverb", "Plate Reverb"}, {"macro_osc", "Macro Oscillator"},
         {"modal_res", "Modal Resonator"}, {"gain", "Gain"}};
     auto it = fixed.find(n);
-    return "AMYX " + (it != fixed.end() ? it->second : label_of(n));
+    std::string pre = prefix && *prefix ? prefix : "AMYX";
+    return pre + " " + (it != fixed.end() ? it->second : label_of(n));
 }
 
 // rdfs:comment per param (4h; a generator side table: LV2/UI text, no descriptor field).
@@ -375,7 +396,9 @@ static void write_models(const std::string &dir, const std::string &n, const amy
 
 static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, bool cv_params)
 {
-    std::string n = lv2_name(p->name), dir = out + "/" + n + ".lv2", uri = kLv2UriBase + n;
+    const amyx_dsp_lv2_id_t *id = lv2_id(p);
+    std::string n = lv2_name(p->name), dir = out + "/" + n + ".lv2",
+                uri = pick(id ? id->uri_base : nullptr, kLv2UriBase) + n;
     mkdir(out.c_str(), 0755);
     mkdir(dir.c_str(), 0755);
     // an instance for param_str/get_param (labels, scale points, presets)
@@ -430,11 +453,12 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     // the plugin
     uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
     f << "<" << uri << ">\n    a lv2:Plugin, " << lv2_class(p, n) << " ;\n";
-    f << "    doap:name \"" << esc(pretty(n)) << "\" ;\n";
+    f << "    doap:name \"" << esc(pretty(n, id ? id->name_prefix : nullptr)) << "\" ;\n";
     f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
     if (p->license && !strcmp(p->license, "MIT"))
         f << "    doap:license <http://opensource.org/licenses/mit> ;\n";
-    f << "    doap:maintainer [ foaf:name \"AMYX\" ; foaf:homepage <https://github.com/hjanetzek/amyx> ] ;\n";
+    f << "    doap:maintainer [ foaf:name \"" << esc(pick(id ? id->maintainer : nullptr, "AMYX")) << "\" ; foaf:homepage <"
+      << pick(id ? id->homepage : nullptr, "https://github.com/hjanetzek/amyx") << "> ] ;\n";
     f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
     f << "    lv2:requiredFeature urid:map ;\n";
     f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";
@@ -584,8 +608,12 @@ int cmd_lv2(const std::vector<std::string> &names, const std::string &out, bool 
         list.push_back(p);
     }
     printf("LV2 bundles (URIs %s<name>):\n", kLv2UriBase);
-    for (auto *p : list)
+    for (auto *p : list) {
+        const amyx_dsp_lv2_id_t *id = lv2_id(p);
+        if (id && id->uri_base && *id->uri_base)
+            printf("  %s: URI %s%s\n", p->name, id->uri_base, lv2_name(p->name).c_str());
         write_bundle(p, out, cv_params);
+    }
     return 0;
 }
 

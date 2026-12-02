@@ -6,6 +6,7 @@
 #   ./fetch.sh                                     # TinyUSB (and ../dsp/mi, ../dsp/logue if wanted)
 #   idf.py -B build build                          # default block 32 x 4 DMA
 #   idf.py -B build-64x3 -DAMYX_BLOCK_FRAMES=64 -DAMYX_DMA_BLOCKS=3 build
+#   idf.py -B build-x -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/../host/dsp-host/tests/extra_plugin build
 #
 # Flash the app to ota_0 only (the stock firmware stays in ota_1, SysEx B1).
 cmake_minimum_required(VERSION 3.16)
@@ -28,6 +29,9 @@ set(AMYX_MI_IRAM 0 CACHE STRING "all MI plugin code in IRAM (macro_osc is ~86 KB
 set(AMYX_MI_IRAM_UNITS "" CACHE STRING "MI units whose code goes to IRAM, e.g. modal_res")
 set(AMYX_LOGUE_STATE_PSRAM "" CACHE STRING "logue units whose zero-initialized state goes to PSRAM (.ext_ram.bss; needs sdkconfig.extbss), e.g. pluck")
 set(AMYX_DSP_STRICT_FP 1 CACHE STRING "legacy: 1 = AMYX_DSP_FP_MODE strict, 0 = contract (used when AMYX_DSP_FP_MODE is empty)")
+# out-of-tree plugin dirs, laid out like dsp/plugins/ (README "Out-of-tree plugins",
+# dsp/extra_plugins.cmake): idf.py -DAMYX_EXTRA_PLUGIN_DIRS="/abs/dir1;/abs/dir2" build
+set(AMYX_EXTRA_PLUGIN_DIRS "" CACHE STRING "out-of-tree DSP plugin directories (absolute; relative: to firmware/)")
 set(AMYX_DSP_FP_MODE "" CACHE STRING "FP flags of all DSP code (plugins, MI, logue, adapter, kernels, slot host): strict (-ffp-contract=off, bit-exact with the host) | contract (-ffp-contract=fast: madd.s/msub.s) | fast (-ffast-math -fno-finite-math-only)")
 
 # Larger CPU caches are the default (user decision 2026-11-29, "until we run out of heap"):

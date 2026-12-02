@@ -40,11 +40,13 @@ the x86_64 baseline. aarch64 contracts without a flag. `-DAMYX_DSP_FP_MODE=stric
 bit-exact strict build. Details: dsp-host/README.md, "FP modes".
 
 `-DAMYX_DSP_LV2_PLUGINS="biquad_eq;am_reverb;macro_osc_0;modal_res_0"` selects the plugins. Use registry
-names; an instance suffix such as `_0` is dropped from the bundle name.
+names; an instance suffix such as `_0` is dropped from the bundle name. The default also has every
+plugin of `AMYX_EXTRA_PLUGIN_DIRS` (README.md, "Out-of-tree plugins").
 
 ## URIs
 
-`https://github.com/hjanetzek/amyx/dsp/<name>`. Port groups are `<uri>#g_<group>` and
+`https://github.com/hjanetzek/amyx/dsp/<name>`; an out-of-tree plugin dir can set its own base
+(`AMYX_LV2_URI_BASE` in its `plugins.cmake`), and the doap:maintainer and the name prefix with it. Port groups are `<uri>#g_<group>` and
 presets are `<uri>#preset_<k>`. Port symbols are the param names, which never change.
 
 ## Ports (in index order)
