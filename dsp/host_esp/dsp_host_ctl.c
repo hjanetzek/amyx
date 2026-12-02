@@ -311,15 +311,17 @@ static int instance_init(dsp_slot_t *s) {
     return 0;
 }
 
-// Note-driven plugins (OSC/SYNTH) sleep without a note (is_silent, idle voices): the admission
+// Note-driven plugins (OSC/SYNTH with note_on or midi) sleep without a note (is_silent, idle voices): the admission
 // measurement would see ~0. They get a held note (48, velocity 0.8) after the warm-up, so the
 // estimate is the playing cost. instance_init() after the measurement drops it again.
 static bool note_driven(const amyx_dsp_plugin_t *p) {
-    return p->midi && (p->category == AMYX_DSP_CAT_OSC || p->category == AMYX_DSP_CAT_SYNTH);
+    return (p->note_on || p->midi) && (p->category == AMYX_DSP_CAT_OSC || p->category == AMYX_DSP_CAT_SYNTH);
 }
-static void measure_note_on(dsp_slot_t *s) {
+static void measure_note_on(dsp_slot_t *s) {   // as the audio task delivers notes: note_on, else raw MIDI
     static const uint8_t on[3] = { 0x90, 48, 102 };
-    if (note_driven(s->pl)) s->pl->midi(s->mem, on, 3);
+    if (!note_driven(s->pl)) return;
+    if (s->pl->note_on) s->pl->note_on(s->mem, 48, 0.8f);
+    else s->pl->midi(s->mem, on, 3);
 }
 // Set by measure(): a note-driven plugin that reported is_silent on every measured block (it
 // ignored the note, or its note handling isn't what the measurement assumes) -- the estimate then
