@@ -78,7 +78,7 @@ my-repo/
     plugins.list                 # optional: which subdirs are plugins, in order (else every subdir
                                  #   except profiles/ and names starting with '.' or '_')
     plugins.cmake                # optional, per dir: AMYX_LV2_URI_BASE, AMYX_LV2_MAINTAINER,
-                                 #   AMYX_LV2_HOMEPAGE, AMYX_LV2_NAME_PREFIX
+                                 #   AMYX_LV2_HOMEPAGE, AMYX_LV2_NAME_PREFIX, AMYX_LV2_LICENSE_URI
     fp_modes.txt                 # optional: "<name> strict|contract|fast", merged with dsp/fp_modes.txt
     profiles/esp32s3_48000_32x4.txt   # optional: cost profile lines, added to the firmware's table
     my_fx/                       # dir name = plugin name = descriptor amyx_dsp_plugin_my_fx
@@ -110,7 +110,10 @@ list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-Wno-shadow>) 
 ```
 
 LV2 URIs are `<AMYX_LV2_URI_BASE><name>`, by default `https://github.com/hjanetzek/amyx/dsp/<name>`;
-third-party repositories should set their own base in `plugins.cmake`.
+third-party repositories should set their own base in `plugins.cmake`. `doap:license` comes from
+the descriptor's `.license` when it is MIT or a common SPDX id (GPL/LGPL/AGPL, BSD, Apache-2.0,
+MPL-2.0, ISC, Zlib, CC0-1.0, ...: the spdx.org page); for a `LicenseRef-*` set
+`AMYX_LV2_LICENSE_URI`, otherwise the bundle has no license and amyx-lv2gen says so.
 
 ```
 # host: harness, tests, LV2 (the extra plugins get dsp_so_<name>/dsp_lint_<name> tests and
@@ -127,8 +130,22 @@ cd amyx/firmware && idf.py -B build-mine -DAMYX_EXTRA_PLUGIN_DIRS=$PWD/../../plu
 ```
 
 Several directories: `-DAMYX_EXTRA_PLUGIN_DIRS="/a/plugins;/b/plugins"`. In the firmware the
-extra plugins' code goes to IRAM like the built-in plugins' (`AMYX_DSP_IRAM=1`). The amyx host
-build adds its own test dir (`AMYX_DSP_TEST_EXTRA_PLUGIN`, ON except with `AMYX_LV2_ONLY`).
+extra plugins' code goes to IRAM like the built-in plugins' (`AMYX_DSP_IRAM=1`). amyx's own host
+build adds its test dir (`AMYX_DSP_TEST_EXTRA_PLUGIN`: ON when `host/` or `host/dsp-host/` is the
+top-level project, OFF with `AMYX_LV2_ONLY` and when amyx is a subproject, e.g.
+`add_subdirectory(amyx/host)` in a consumer repo).
+
+The default `AMYX_DSP_LV2_PLUGINS` is `biquad_eq;am_reverb`, plus `macro_osc_0;modal_res_0` when
+the MI sources are fetched, plus every extra plugin. The `lv2_bitexact` test checks every bundle's
+TTL and runs its bit-exact cases only for the amyx bundles that were built;
+`-DAMYX_LV2_BITEXACT=OFF` drops it, and `-DAMYX_LV2_BITEXACT_CASES="/abs/case.sh;..."` adds a
+repo's own cases (each run as `case.sh AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR`, non-zero exit = fail).
+
+The ESP32-S3 cross-check takes the same dirs: `amyx/host/dsp-host/tools/esp_lint.sh --extra-dirs
+$PWD/plugins` (or the `esp-lint` target of a host build). It resolves them like the firmware
+build (plugins.list, `<name>.cmake` sources/include dirs/definitions/options, fp_modes.txt) and
+mounts each directory's git top level at the same path in the container, so sources elsewhere in
+the consumer repo are found (`--mount DIR` adds another root).
 `amyx-dsp profile --write` still writes `dsp/profiles/`: for an extra plugin use `--out` and copy
 its line into the dir's `profiles/` fragment.
 

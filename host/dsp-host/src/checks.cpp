@@ -501,13 +501,21 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         else
             r.check(sn == 0 && h.slot(0).nonfinite == 0, nm, "silence tail: no subnormal outputs", std::to_string(sn));
     }
-    // ---- (a) settle: cost-over-time profile after a parameter change
+    // ---- (a) settle: cost-over-time profile after a parameter change. The reference is a fresh
+    // instance with the same settings from the start (never changed): a plugin whose cost depends
+    // on its settings (a filter model, a voice count) must not look "not settled" against the
+    // cost at its defaults. steady_ns (the estimates below) stays the cost at the defaults.
     double steady_ns = 0;
     {
         double best_ratio = 1e9, best_base = 0, best_after = 0;
         std::vector<std::pair<double, double>> prof;
         for (int rep = 0; rep < 3; rep++) {   // best of 3 against host timing noise
-            Driver base(p), a(p);
+            Driver def(p), base(p), a(p);
+            def.run(1.0);
+            double vd = def.median(2000);
+            if (rep == 0 || vd < steady_ns)
+                steady_ns = vd;
+            base.change_params(0.37f);
             base.run(1.0);
             double vb = base.median(2000);
             a.run(0.2);
@@ -527,8 +535,8 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 prof = pr;
             }
         }
-        steady_ns = best_base;
-        // time at which the profile is back within 1.5x (+100 ns host jitter) of the never-changed steady cost
+        // time at which the profile is back within 1.5x (+100 ns host jitter) of the never-changed steady
+        // cost with the same settings
         double settled_at = -1;
         for (auto &e : prof)
             if (e.second <= 1.5 * best_base + 100.0) {
@@ -543,7 +551,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 fabs(e.first - 2.0) < 1e-6 || fabs(e.first - 3.9) < 1e-6)
                 prs += fmt("%.1fs %.0f  ", e.first, e.second);
         std::string what = fmt("settle (a): steady cost reached within %.1f s of a parameter change", o.settle_s);
-        std::string det = fmt("never-changed %.0f ns/block, after change: %s-> %s", best_base, prs.c_str(),
+        std::string det = fmt("never-changed (same settings) %.0f ns/block, after change: %s-> %s", best_base, prs.c_str(),
                               settled_at >= 0 ? fmt("settled at %.1f s", settled_at).c_str() : "NOT settled");
         bool settled = settled_at >= 0 && settled_at <= o.settle_s;
 #ifdef AMYX_DSP_SANITIZED

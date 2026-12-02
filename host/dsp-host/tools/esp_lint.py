@@ -24,7 +24,12 @@ the unit's singleton state, private to the instance by construction: whitelisted
 runtime (websim LUTs/wavetables) must have none.
 
 Usage (inside espressif/idf:v5.4.1, see esp_lint.sh):
-  esp_lint.py --dsp dsp [--plugins-list FILE] [--extra DIR...] [--out DIR] [--strict]
+  esp_lint.py --dsp dsp [--plugins-list FILE] [--extra DIR...] [--extra-dirs DIR...] [--out DIR] [--strict]
+    --extra DIR       a single plugin directory (dir name = plugin name, its *.c/*.cpp/*.cc)
+    --extra-dirs DIR  AMYX_EXTRA_PLUGIN_DIRS-style directories (dsp/extra_plugins.cmake): resolved
+                      with cmake -P dsp/extra_plugins_manifest.cmake as the firmware build does
+                      (plugins.list, <name>.cmake/plugin.cmake sources, include dirs, definitions,
+                      options, the dirs' fp_modes.txt)
   esp_lint.py --dsp dsp --logue BUILD [--strict]
 Exit status 1 on any FAIL.
 """
@@ -47,11 +52,11 @@ FP_FLAGS = {"strict": ["-ffp-contract=off", "-fno-fast-math", "-fno-unsafe-math-
             "fast": ["-ffast-math", "-fno-finite-math-only", "-ffp-contract=fast"]}
 
 
-def fp_mode(dsp, name, force):
+def fp_mode(dsp, name, force, table=None):
     if force in FP_FLAGS:
         return force
     modes = {}
-    with open(os.path.join(dsp, "fp_modes.txt")) as f:
+    with open(table or os.path.join(dsp, "fp_modes.txt")) as f:
         for line in f:
             t = line.split("#", 1)[0].split()
             if len(t) == 2:
@@ -88,6 +93,47 @@ def run(cmd):
     if r.returncode != 0:
         raise RuntimeError(" ".join(cmd) + "\n" + r.stderr)
     return r.stdout
+
+
+def cmake_opts(opts, lang):
+    """compile options as CMake would pass them for <lang>: $<$<COMPILE_LANGUAGE:L>:x> resolved,
+    other generator expressions dropped (with a note)"""
+    r = []
+    for o in opts:
+        m = re.fullmatch(r"\$<\$<COMPILE_LANGUAGE:([A-Za-z,]+)>:(.*)>", o)
+        if m:
+            if lang in m.group(1).split(","):
+                r += [x for x in m.group(2).split(",") if x]
+        elif "$<" in o:
+            print("  note: option %s: generator expression not evaluated, skipped" % o)
+        else:
+            r.append(o)
+    return r
+
+
+def extra_dirs_units(dsp, dirs, out):
+    """AMYX_EXTRA_PLUGIN_DIRS through dsp/extra_plugins_manifest.cmake (TARGET esp32s3)"""
+    man = os.path.join(out, "extra_manifest.txt")
+    r = subprocess.run(["cmake", "-DAMYX_EXTRA_PLUGIN_DIRS=" + ";".join(os.path.abspath(d) for d in dirs),
+                        "-DOUT=" + man, "-DTARGET=esp32s3", "-P", os.path.join(dsp, "extra_plugins_manifest.cmake")],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("esp_lint: AMYX_EXTRA_PLUGIN_DIRS: %s%s" % (r.stdout, r.stderr))
+    units, fptab, cur = [], None, None
+    with open(man) as f:
+        for line in f:
+            k, _, v = line.rstrip("\n").partition(" ")
+            if k == "fptable":
+                fptab = v
+            elif k == "plugin":
+                cur = [v, None, [], [], [], [], fptab]
+                units.append(cur)
+            elif cur is not None and k in ("src", "inc", "def", "opt"):
+                cur[{"src": 2, "inc": 3, "def": 4, "opt": 5}[k]].append(v)
+    res = []
+    for n, _, srcs, incs, defs, opts, ft in units:
+        res.append((n, incs[0], srcs, incs, defs, opts, ft))
+    return res
 
 
 def read_list(path):
@@ -199,6 +245,8 @@ def main():
     ap.add_argument("--dsp", required=True)
     ap.add_argument("--plugins-list")
     ap.add_argument("--extra", nargs="*", default=[], help="extra plugin dirs (dir name = plugin name)")
+    ap.add_argument("--extra-dirs", nargs="*", default=[],
+                    help="AMYX_EXTRA_PLUGIN_DIRS-style dirs (plugins.list, plugin.cmake, fp_modes.txt)")
     ap.add_argument("--out", default="/tmp/amyx-esp-lint")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--logue", help="esp_logue cross-build dir: lint the logue.list instances")
@@ -209,24 +257,34 @@ def main():
     if a.logue:
         return logue_main(a)
     names = read_list(a.plugins_list or os.path.join(dsp, "plugins.list"))
-    dirs = [(n, os.path.join(dsp, "plugins", n)) for n in names] + [(os.path.basename(d.rstrip("/")), d) for d in a.extra]
     os.makedirs(a.out, exist_ok=True)
+    # (name, dir, sources, include dirs, definitions, options, fp table)
+    units = []
+    for n, d in [(n, os.path.join(dsp, "plugins", n)) for n in names] + \
+            [(os.path.basename(d.rstrip("/")), d) for d in a.extra]:
+        units.append((n, d, None, [d], [], [], None))
+    if a.extra_dirs:
+        units += extra_dirs_units(dsp, a.extra_dirs, a.out)
     gcc, gxx = tool("gcc"), tool("g++")
     print("esp_lint: %s (%s)" % (gcc, run([gcc, "-dumpversion"]).strip()))
     print("flags: " + " ".join(FLAGS))
     total_fail = 0
     rows = []
-    for name, d in dirs:
+    for name, d, srcs, incs, defs, opts, fptab in units:
         if not os.path.isdir(d):
             print("%-14s missing directory %s" % (name, d))
             continue
         objs = []
-        mode = fp_mode(dsp, name, a.fp_mode)
+        mode = fp_mode(dsp, name, a.fp_mode, fptab)
         fpf = FP_FLAGS[mode]
-        for src in sorted(glob.glob(os.path.join(d, "*.c")) + glob.glob(os.path.join(d, "*.cpp")) + glob.glob(os.path.join(d, "*.cc"))):
+        if srcs is None:
+            srcs = sorted(glob.glob(os.path.join(d, "*.c")) + glob.glob(os.path.join(d, "*.cpp")) + glob.glob(os.path.join(d, "*.cc")))
+        for src in srcs:
             obj = os.path.join(a.out, name + "_" + os.path.basename(src) + ".o")
             cxx = not src.endswith(".c")
-            cmd = [gxx if cxx else gcc] + FLAGS + (CXXFLAGS if cxx else CFLAGS) + fpf + ["-I", dsp, "-I", d, "-c", src, "-o", obj]
+            lang_opts = cmake_opts(opts, "CXX" if cxx else "C")
+            cmd = [gxx if cxx else gcc] + FLAGS + (CXXFLAGS if cxx else CFLAGS) + fpf + lang_opts + ["-I", dsp] + \
+                [x for i in incs for x in ("-I", i)] + ["-D" + x for x in defs] + ["-c", src, "-o", obj]
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 print("%-14s COMPILE FAIL\n%s" % (name, r.stderr))

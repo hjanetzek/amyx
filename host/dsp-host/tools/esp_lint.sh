@@ -2,6 +2,13 @@
 # esp_lint.sh -- run esp_lint.py inside the espressif/idf:v5.4.1 image (the toolchain the
 # firmware uses), on the plugins in dsp/plugins.list (+ any extra dirs).
 #   host/dsp-host/tools/esp_lint.sh [--strict] [--fp-mode table|strict|contract|fast] [--extra DIR...]
+#                                   [--extra-dirs DIR...] [--mount DIR]
+#       --extra DIR       single plugin dirs (dir name = plugin name)
+#       --extra-dirs DIR  AMYX_EXTRA_PLUGIN_DIRS-style dirs (plugins.list, plugin.cmake sources and
+#                         include dirs, fp_modes.txt; see esp_lint.py)
+#       Paths are mounted read-only at the same path in the container: the amyx checkout and, for
+#       each directory argument, its git top level (so sources a plugin.cmake pulls from elsewhere
+#       in the consumer repo, e.g. ../../third_party, are there too). --mount DIR adds another root.
 #   host/dsp-host/tools/esp_lint.sh --logue [--strict]
 #       cross-builds dsp/logue/logue.list (after logue/fetch.sh) with the firmware's
 #       logue.cmake pipeline (tools/esp_logue) and lints every instance
@@ -9,19 +16,31 @@
 # read-only; objects go to a temporary directory in the container.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../../.." && pwd)
+repo=$(cd "$here/../../.." && pwd -P)
 image=${AMYX_ESP_IMAGE:-espressif/idf:v5.4.1}
 extra_mounts=""
 args=""
+mounted=" $repo "
+mount_root() {   # the dir's git top level (or the dir), once, at the same path
+	r=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")
+	r=$(cd "$r" && pwd -P)
+	case $mounted in *" $r "*) return ;; esac
+	mounted="$mounted$r "
+	extra_mounts="$extra_mounts -v $r:$r:ro"
+}
+prev=""
 for a in "$@"; do
-	case $a in
-	/*) if [ -d "$a" ] && [ "${a#"$repo"}" = "$a" ]; then
-		extra_mounts="$extra_mounts -v $a:/extra/$(basename "$a"):ro"
-		a=/extra/$(basename "$a")
-	    else
-		a=/project${a#"$repo"}
-	    fi ;;
-	esac
+	if [ "$prev" = "--mount" ]; then
+		mount_root "$a"
+		prev=""
+		continue
+	fi
+	prev=$a
+	[ "$a" = "--mount" ] && continue
+	if [ -d "$a" ]; then
+		a=$(cd "$a" && pwd -P)
+		mount_root "$a"
+	fi
 	args="$args $a"
 done
 if [ "${1:-}" = "--logue" ]; then
@@ -39,6 +58,6 @@ if [ "${1:-}" = "--logue" ]; then
 	' esp_lint "$@"
 fi
 # shellcheck disable=SC2086
-exec docker run --rm -u "$(id -u):$(id -g)" -v "$repo:/project:ro" $extra_mounts -w /project "$image" \
-	python3 /project/host/dsp-host/tools/esp_lint.py --dsp /project/dsp \
+exec docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$repo:$repo:ro" $extra_mounts -w "$repo" "$image" \
+	python3 "$repo/host/dsp-host/tools/esp_lint.py" --dsp "$repo/dsp" \
 	--out /tmp/amyx-esp-lint $args

@@ -1,16 +1,23 @@
 #!/bin/sh
 # test_bitexact.sh -- the LV2 bundles vs `amyx-dsp offline -n 32` (4h): bit-identical output for
 # several host periods (fixed, variable, larger than the plugin block), at 48 and 44.1 kHz.
-#   test_bitexact.sh AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR
+#   test_bitexact.sh AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR [CASE_SCRIPT...]
+# The TTL checks cover every bundle in LV2_DIR; the bit-exact cases run for the amyx bundles that
+# were built (biquad_eq, am_reverb, macro_osc, modal_res) and are skipped otherwise. Each
+# CASE_SCRIPT (AMYX_LV2_BITEXACT_CASES: an out-of-tree repo's own cases) runs afterwards as
+#   CASE_SCRIPT AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR/<script name>   (exit != 0 = fail)
 # SPDX-License-Identifier: MIT
 set -eu
 (set -o pipefail) 2>/dev/null && set -o pipefail   # POSIX sh (busybox/dash) safe
 D=$1 H=$2 B=$3 W=$4
+shift 4
 U=https://github.com/hjanetzek/amyx/dsp
 export LV2_PATH="$B${LV2_PATH:+:$LV2_PATH}"
 mkdir -p "$W"
 cd "$W"
 fail=0
+have() { [ -f "$B/$1.lv2/$1.so" ] && [ -f "$B/$1.lv2/manifest.ttl" ]; }
+skip() { printf '  skip  %s (bundle not built)\n' "$1"; }
 # static TTL checks (presets / defaults only on control inputs)
 if command -v python3 >/dev/null; then
     python3 "$(dirname "$0")/check_ttl.py" "$B" || fail=1
@@ -27,16 +34,27 @@ check() {   # label, lv2_offline args...
 }
 "$H" --gen in.wav
 # fx: the insert route (biquad_eq 0, am_reverb 1), defaults and a setting
-"$D" offline -i in.wav -o ref_eq.wav -p biquad_eq --rate 48000 -n 32 --in-map usb1,usb2 --set 0.route=0 \
-    --set 0.band2_gain=9 --set 0.band3_type=4 --set 0.band3_freq=6000 --set 0.out_gain=-3 >/dev/null
-"$D" offline -i in.wav -o ref_rv.wav -p am_reverb --rate 48000 -n 32 --in-map usb1,usb2 --set 0.route=1 \
-    --set 0.mix=0.7 --set 0.time=0.9 --set 0.diffusion=0.5 --set 0.lowpass=0.4 >/dev/null
-for m in "-n 32" "-n 256" "-n 300 --var" "-n 7" "-n 4096 --max-block 4096"; do
-    check "biquad_eq $m" "$U/biquad_eq" -i in.wav -o o.wav $m --set band2_gain=9 --set band3_type=4 \
-        --set band3_freq=6000 --set out_gain=-3 --ref ref_eq.wav
-    check "am_reverb $m" "$U/am_reverb" -i in.wav -o o.wav $m --set mix=0.7 --set time=0.9 \
-        --set diffusion=0.5 --set lowpass=0.4 --ref ref_rv.wav
-done
+if have biquad_eq; then
+    "$D" offline -i in.wav -o ref_eq.wav -p biquad_eq --rate 48000 -n 32 --in-map usb1,usb2 --set 0.route=0 \
+        --set 0.band2_gain=9 --set 0.band3_type=4 --set 0.band3_freq=6000 --set 0.out_gain=-3 >/dev/null
+    for m in "-n 32" "-n 256" "-n 300 --var" "-n 7" "-n 4096 --max-block 4096"; do
+        check "biquad_eq $m" "$U/biquad_eq" -i in.wav -o o.wav $m --set band2_gain=9 --set band3_type=4 \
+            --set band3_freq=6000 --set out_gain=-3 --ref ref_eq.wav
+    done
+else
+    skip biquad_eq
+fi
+if have am_reverb; then
+    "$D" offline -i in.wav -o ref_rv.wav -p am_reverb --rate 48000 -n 32 --in-map usb1,usb2 --set 0.route=1 \
+        --set 0.mix=0.7 --set 0.time=0.9 --set 0.diffusion=0.5 --set 0.lowpass=0.4 >/dev/null
+    for m in "-n 32" "-n 256" "-n 300 --var" "-n 7" "-n 4096 --max-block 4096"; do
+        check "am_reverb $m" "$U/am_reverb" -i in.wav -o o.wav $m --set mix=0.7 --set time=0.9 \
+            --set diffusion=0.5 --set lowpass=0.4 --ref ref_rv.wav
+    done
+else
+    skip am_reverb
+fi
+if have macro_osc; then
 # osc: notes, bends, model changes (background preparation + swap) on 1024-frame boundaries (so
 # every tested host period sees them at a period start); note times are not block aligned
 for sr in 48000 44100; do
@@ -84,6 +102,10 @@ if grep -q '"cv1_dest"' "$B/macro_osc.lv2/macro_osc.ttl"; then
             --script cvnone_$sr.txt --ref ref_cvnone_$sr.wav
     done
 fi
+else
+    skip macro_osc
+fi
+if have modal_res; then
 # modal_res: audio in (exciter In L / In L+R / internal), notes, bend, strum, chord, and model /
 # polyphony changes (background preparation, swap 96 blocks later + crossfade). Control changes on
 # 4096-frame boundaries (every tested period sees them at a period start). Without a worker and
@@ -126,15 +148,29 @@ for sr in 48000 44100; do
         fi
     done
 done
+else
+    skip modal_res
+fi
 # every note sounds (36..96, one per 0.5 s, held 0.3 s, velocity 100) at its pitch, at a large and
 # an odd host period: no dropped, quantized or mistuned notes (instrument plugins)
 if command -v python3 >/dev/null; then
     awk 'BEGIN { for (n = 36; n <= 96; n++) printf "%.3f note %d 100 0.3\n", (n - 36) * 0.5, n }' > allnotes.txt
     for m in "-n 1024" "-n 300 --var"; do
-        "$H" "$U/macro_osc" --rate 48000 --seconds 31 -o notes_mo.wav $m --script allnotes.txt >/dev/null 2>&1 &&
-            python3 "$(dirname "$0")/check_notes.py" notes_mo.wav "macro_osc $m" || fail=1
-        "$H" "$U/modal_res" --rate 48000 --seconds 31 -o notes_mr.wav $m --set exciter=2 --script allnotes.txt >/dev/null 2>&1 &&
-            python3 "$(dirname "$0")/check_notes.py" notes_mr.wav "modal_res $m (internal exciter)" || fail=1
+        have macro_osc && { "$H" "$U/macro_osc" --rate 48000 --seconds 31 -o notes_mo.wav $m --script allnotes.txt >/dev/null 2>&1 &&
+            python3 "$(dirname "$0")/check_notes.py" notes_mo.wav "macro_osc $m" || fail=1; }
+        have modal_res && { "$H" "$U/modal_res" --rate 48000 --seconds 31 -o notes_mr.wav $m --set exciter=2 --script allnotes.txt >/dev/null 2>&1 &&
+            python3 "$(dirname "$0")/check_notes.py" notes_mr.wav "modal_res $m (internal exciter)" || fail=1; }
     done
 fi
+# out-of-tree cases (AMYX_LV2_BITEXACT_CASES)
+for c in "$@"; do
+    cw="$W/case_$(basename "$c")"
+    mkdir -p "$cw"
+    if "$c" "$D" "$H" "$B" "$cw"; then
+        printf '  ok    case %s\n' "$c"
+    else
+        printf '  FAIL  case %s\n' "$c"
+        fail=1
+    fi
+done
 exit $fail

@@ -50,8 +50,13 @@ unset(AMYX_DSP_FP_FLAGS)   # (legacy single-mode variable of fp_modes.cmake: not
 # into the table every amyx_fp_* call below reads
 set(AMYX_EXTRA_PLUGIN_DIRS "" CACHE STRING "out-of-tree plugin directories, laid out like dsp/plugins/ (dsp/extra_plugins.cmake)")
 # the hook's own test plugin (tests/extra_plugin: C + C++, plugin.cmake, fp/profile fragments, LV2
-# URI base), built through AMYX_EXTRA_PLUGIN_DIRS like any out-of-tree dir; not in AMYX_LV2_ONLY builds
-if(AMYX_LV2_ONLY)
+# URI base), built through AMYX_EXTRA_PLUGIN_DIRS like any out-of-tree dir. ON only in amyx's own
+# builds (top level host/ or dsp-host/, not AMYX_LV2_ONLY); OFF when amyx is a subproject of a
+# consumer repository (add_subdirectory(amyx/host)).
+get_filename_component(_top ${CMAKE_SOURCE_DIR} REALPATH)
+get_filename_component(_host_dir ${CMAKE_CURRENT_SOURCE_DIR}/.. REALPATH)
+get_filename_component(_dh_dir ${CMAKE_CURRENT_SOURCE_DIR} REALPATH)
+if(AMYX_LV2_ONLY OR NOT (_top STREQUAL _host_dir OR _top STREQUAL _dh_dir))
   set(_xt_default OFF)
 else()
   set(_xt_default ON)
@@ -225,19 +230,19 @@ string(APPEND _tab "${_tab_x}")
 # LV2 identity of the out-of-tree plugins with their own URI base / maintainer (lv2gen.cpp)
 set(_lv2id "")
 foreach(p ${AMYX_EXTRA_PLUGINS})
-  if(NOT "${AMYX_EXTRA_${p}_LV2_URI_BASE}${AMYX_EXTRA_${p}_LV2_MAINTAINER}${AMYX_EXTRA_${p}_LV2_HOMEPAGE}${AMYX_EXTRA_${p}_LV2_NAME_PREFIX}" STREQUAL "")
-    foreach(v LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX)
+  if(NOT "${AMYX_EXTRA_${p}_LV2_URI_BASE}${AMYX_EXTRA_${p}_LV2_MAINTAINER}${AMYX_EXTRA_${p}_LV2_HOMEPAGE}${AMYX_EXTRA_${p}_LV2_NAME_PREFIX}${AMYX_EXTRA_${p}_LV2_LICENSE_URI}" STREQUAL "")
+    foreach(v LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
       string(REPLACE "\\" "\\\\" _q "${AMYX_EXTRA_${p}_${v}}")
       string(REPLACE "\"" "\\\"" _q_${v} "${_q}")
     endforeach()
-    string(APPEND _lv2id "    { &amyx_dsp_plugin_${p}, \"${_q_LV2_URI_BASE}\", \"${_q_LV2_MAINTAINER}\", \"${_q_LV2_HOMEPAGE}\", \"${_q_LV2_NAME_PREFIX}\" },\n")
+    string(APPEND _lv2id "    { &amyx_dsp_plugin_${p}, \"${_q_LV2_URI_BASE}\", \"${_q_LV2_MAINTAINER}\", \"${_q_LV2_HOMEPAGE}\", \"${_q_LV2_NAME_PREFIX}\", \"${_q_LV2_LICENSE_URI}\" },\n")
   endif()
 endforeach()
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
   "/* generated from plugins.list, AMYX_EXTRA_PLUGIN_DIRS, mi/mi.list and logue/logue.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n"
-  "/* LV2 URI base / maintainer / homepage / doap:name prefix overrides (\"\": the amyx default) */\n"
-  "typedef struct { const amyx_dsp_plugin_t *plugin; const char *uri_base, *maintainer, *homepage, *name_prefix; } amyx_dsp_lv2_id_t;\n"
-  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL }\n};\n")
+  "/* LV2 URI base / maintainer / homepage / doap:name prefix / license URI overrides (\"\": the amyx default) */\n"
+  "typedef struct { const amyx_dsp_plugin_t *plugin; const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri; } amyx_dsp_lv2_id_t;\n"
+  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL }\n};\n")
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
 
 # --- logue SDK v2 units as run-time loaded host .so (`logue:PATH`, logue/logue_unit.cpp: a
@@ -341,11 +346,11 @@ if(Python3_FOUND)
 endif()
 # ESP32-S3 cross-check (docker, espressif/idf:v5.4.1): `cmake --build <dir> --target esp-lint`
 set(_esp_extra "")
-foreach(p ${AMYX_EXTRA_PLUGINS})
-  list(APPEND _esp_extra ${AMYX_EXTRA_${p}_DIR})
-endforeach()
-if(_esp_extra)
-  set(_esp_extra --extra ${_esp_extra})
+if(AMYX_EXTRA_PLUGINS)
+  set(_esp_extra --extra-dirs ${AMYX_EXTRA_PLUGIN_DIRS})
+  if(AMYX_DSP_TEST_EXTRA_PLUGIN)
+    list(APPEND _esp_extra ${CMAKE_CURRENT_SOURCE_DIR}/tests/extra_plugin)
+  endif()
 endif()
 add_custom_target(esp-lint COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/esp_lint.sh ${_esp_extra} USES_TERMINAL
   COMMENT "ESP32-S3 cross-check of the DSP plugins (docker espressif/idf:v5.4.1)")
@@ -363,7 +368,14 @@ if(PkgConfig_FOUND)
 endif()
 # default: these + every out-of-tree plugin. The cache entry follows AMYX_EXTRA_PLUGIN_DIRS as long
 # as nobody set it to something else (then it stays as set).
-set(_lv2_default biquad_eq am_reverb macro_osc_0 modal_res_0 ${AMYX_EXTRA_PLUGINS})
+# (the MI ones only when their sources are fetched: AMYX_DSP_MI)
+set(_lv2_default biquad_eq am_reverb)
+foreach(p macro_osc_0 modal_res_0)
+  if(p IN_LIST AMYX_DSP_MI_PLUGINS)
+    list(APPEND _lv2_default ${p})
+  endif()
+endforeach()
+list(APPEND _lv2_default ${AMYX_EXTRA_PLUGINS})
 if(NOT DEFINED AMYX_DSP_LV2_PLUGINS OR "${AMYX_DSP_LV2_PLUGINS}" STREQUAL "${_AMYX_DSP_LV2_PLUGINS_AUTO}")
   set(AMYX_DSP_LV2_PLUGINS "${_lv2_default}" CACHE STRING "plugins built as LV2 bundles" FORCE)
 endif()
@@ -417,9 +429,15 @@ if(LV2_FOUND)
     add_executable(lv2_offline ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/lv2_offline.cpp)
     target_include_directories(lv2_offline PRIVATE ${LILV_INCLUDE_DIRS} ${SNDFILE_INCLUDE_DIRS} ${LV2_INCLUDE_DIRS})
     target_link_libraries(lv2_offline PRIVATE ${LILV_LIBRARIES} ${SNDFILE_LIBRARIES})
-    if(TARGET amyx-dsp AND (BUILD_TESTING OR NOT DEFINED BUILD_TESTING))
+    # lv2_bitexact: the TTL checks of every bundle + bit-exact cases for the amyx bundles that were
+    # built (biquad_eq, am_reverb, macro_osc). AMYX_LV2_BITEXACT=OFF skips it; consumers add their
+    # own cases as scripts in AMYX_LV2_BITEXACT_CASES, each called as
+    #   <script> AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR   (exit != 0 = fail)
+    option(AMYX_LV2_BITEXACT "ctest lv2_bitexact: LV2 bundles vs amyx-dsp offline" ON)
+    set(AMYX_LV2_BITEXACT_CASES "" CACHE STRING "more lv2_bitexact case scripts (args: AMYX_DSP LV2_OFFLINE LV2_DIR WORKDIR)")
+    if(AMYX_LV2_BITEXACT AND TARGET amyx-dsp AND (BUILD_TESTING OR NOT DEFINED BUILD_TESTING))
       add_test(NAME lv2_bitexact COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/test_bitexact.sh $<TARGET_FILE:amyx-dsp>
-               $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact)
+               $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact ${AMYX_LV2_BITEXACT_CASES})
     endif()
   endif()
   add_custom_target(lv2 ALL COMMAND amyx-lv2gen --out ${_lv2_out} ${_lv2_cvp_flag} ${AMYX_DSP_LV2_PLUGINS}

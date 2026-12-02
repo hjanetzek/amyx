@@ -20,14 +20,16 @@
 #                                   AMYX_PLUGIN_NO_DESCRIPTOR_CHECK  ON: the descriptor symbol is made by a
 #                                                                macro (skips the configure-time grep)
 #                                   AMYX_LV2_URI_BASE, AMYX_LV2_MAINTAINER, AMYX_LV2_HOMEPAGE,
-#                                   AMYX_LV2_NAME_PREFIX  (this plugin only; see plugins.cmake)
+#                                   AMYX_LV2_NAME_PREFIX, AMYX_LV2_LICENSE_URI  (this plugin only; see plugins.cmake)
 #   <dir>/plugins.list            optional: which subdirectories are plugins, in this order (same
 #                                 format as dsp/plugins.list). Without it every subdirectory is one,
 #                                 except profiles/ and names starting with '.' or '_'.
 #   <dir>/plugins.cmake           optional, per directory: AMYX_LV2_URI_BASE (LV2 URI = <base><name>,
 #                                 default https://github.com/hjanetzek/amyx/dsp/), AMYX_LV2_MAINTAINER,
 #                                 AMYX_LV2_HOMEPAGE (the TTL's doap:maintainer), AMYX_LV2_NAME_PREFIX
-#                                 (doap:name "<prefix> <Label>", default "AMYX")
+#                                 (doap:name "<prefix> <Label>", default "AMYX"), AMYX_LV2_LICENSE_URI
+#                                 (doap:license; default: from the descriptor's .license when that is
+#                                 MIT or a common SPDX id; needed for LicenseRef-* ids)
 #   <dir>/fp_modes.txt            optional: "<name> strict|contract|fast" lines for this dir's plugins,
 #                                 merged after dsp/fp_modes.txt (no default/shared lines)
 #   <dir>/profiles/esp32s3_<rate>_<block>x<dma>.txt
@@ -47,7 +49,7 @@
 #       AMYX_EXTRA_<name>_COMPILE_OPTIONS
 #       AMYX_EXTRA_<name>_DEFINITIONS
 #       AMYX_EXTRA_<name>_CXX               ON if it has C++ sources
-#       AMYX_EXTRA_<name>_LV2_URI_BASE / _LV2_MAINTAINER / _LV2_HOMEPAGE / _LV2_NAME_PREFIX
+#       AMYX_EXTRA_<name>_LV2_URI_BASE / _LV2_MAINTAINER / _LV2_HOMEPAGE / _LV2_NAME_PREFIX / _LV2_LICENSE_URI
 #                                           (empty: the amyx defaults)
 #       AMYX_EXTRA_FP_TABLE                 the merged fp_modes table (in GEN_DIR) when any dir has an
 #                                           fp_modes.txt, else the base table; callers set
@@ -57,6 +59,13 @@
 #     the existing <dir>/profiles/<basename> files of all extra dirs
 include_guard(GLOBAL)
 set(AMYX_EXTRA_PLUGINS_CMAKE_DIR ${CMAKE_CURRENT_LIST_DIR})
+
+# re-run the configure step when <file> changes (no-op in script mode: esp_lint's manifest)
+function(_amyx_extra_dep f)
+  if(NOT CMAKE_SCRIPT_MODE_FILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${f})
+  endif()
+endfunction()
 
 # first column of a list file ('#' comments) -> out
 function(_amyx_extra_first_col file out)
@@ -77,7 +86,7 @@ function(_amyx_extra_first_col file out)
 endfunction()
 
 # one plugin's settings: includes its .cmake in this function's scope (nothing leaks)
-function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix)
+function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix dir_lic)
   set(AMYX_PLUGIN_NAME ${name})
   set(AMYX_PLUGIN_DIR ${pdir})
   set(AMYX_TARGET ${target})
@@ -92,6 +101,7 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(AMYX_LV2_MAINTAINER "${dir_maint}")
   set(AMYX_LV2_HOMEPAGE "${dir_home}")
   set(AMYX_LV2_NAME_PREFIX "${dir_prefix}")
+  set(AMYX_LV2_LICENSE_URI "${dir_lic}")
   set(cm "")
   if(EXISTS ${pdir}/${name}.cmake AND EXISTS ${pdir}/plugin.cmake)
     message(FATAL_ERROR "extra plugin ${name}: both ${name}.cmake and plugin.cmake in ${pdir}: keep one")
@@ -101,12 +111,16 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
     set(cm ${pdir}/plugin.cmake)
   endif()
   if(cm)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${cm})
+    _amyx_extra_dep(${cm})
     include(${cm})
   endif()
   set(src "")
   if(AMYX_PLUGIN_GLOB)
-    file(GLOB src CONFIGURE_DEPENDS ${pdir}/*.c ${pdir}/*.cpp ${pdir}/*.cc)
+    if(CMAKE_SCRIPT_MODE_FILE)
+      file(GLOB src ${pdir}/*.c ${pdir}/*.cpp ${pdir}/*.cc)
+    else()
+      file(GLOB src CONFIGURE_DEPENDS ${pdir}/*.c ${pdir}/*.cpp ${pdir}/*.cc)
+    endif()
     list(SORT src)
   endif()
   foreach(s ${AMYX_PLUGIN_SOURCES})
@@ -154,22 +168,25 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(${P}_LV2_MAINTAINER "${AMYX_LV2_MAINTAINER}" PARENT_SCOPE)
   set(${P}_LV2_HOMEPAGE "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
   set(${P}_LV2_NAME_PREFIX "${AMYX_LV2_NAME_PREFIX}" PARENT_SCOPE)
+  set(${P}_LV2_LICENSE_URI "${AMYX_LV2_LICENSE_URI}" PARENT_SCOPE)
 endfunction()
 
 # the dir-wide settings of <dir>/plugins.cmake
-function(_amyx_extra_dir_settings dir out_uri out_maint out_home out_prefix)
+function(_amyx_extra_dir_settings dir out_uri out_maint out_home out_prefix out_lic)
   set(AMYX_LV2_NAME_PREFIX "")
+  set(AMYX_LV2_LICENSE_URI "")
   set(AMYX_LV2_URI_BASE "")
   set(AMYX_LV2_MAINTAINER "")
   set(AMYX_LV2_HOMEPAGE "")
   if(EXISTS ${dir}/plugins.cmake)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${dir}/plugins.cmake)
+    _amyx_extra_dep(${dir}/plugins.cmake)
     include(${dir}/plugins.cmake)
   endif()
   set(${out_uri} "${AMYX_LV2_URI_BASE}" PARENT_SCOPE)
   set(${out_maint} "${AMYX_LV2_MAINTAINER}" PARENT_SCOPE)
   set(${out_home} "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
   set(${out_prefix} "${AMYX_LV2_NAME_PREFIX}" PARENT_SCOPE)
+  set(${out_lic} "${AMYX_LV2_LICENSE_URI}" PARENT_SCOPE)
 endfunction()
 
 # names of the "<name> ..." lines of a fragment, checked against the dir's plugin subdirectories
@@ -210,10 +227,10 @@ function(amyx_extra_plugins)
       continue()
     endif()
     list(APPEND dirs ${dir})
-    _amyx_extra_dir_settings(${dir} d_uri d_maint d_home d_prefix)
+    _amyx_extra_dir_settings(${dir} d_uri d_maint d_home d_prefix d_lic)
     set(sel "")
     if(EXISTS ${dir}/plugins.list)
-      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${dir}/plugins.list)
+      _amyx_extra_dep(${dir}/plugins.list)
       _amyx_extra_first_col(${dir}/plugins.list sel)
       foreach(n ${sel})
         if(NOT IS_DIRECTORY ${dir}/${n})
@@ -243,20 +260,20 @@ function(amyx_extra_plugins)
       if(n IN_LIST names)
         message(FATAL_ERROR "extra plugin '${n}' (${dir}): also in ${AMYX_EXTRA_${n}_DIR}")
       endif()
-      _amyx_extra_load(${n} ${dir}/${n} ${A_TARGET} "${d_uri}" "${d_maint}" "${d_home}" "${d_prefix}")
+      _amyx_extra_load(${n} ${dir}/${n} ${A_TARGET} "${d_uri}" "${d_maint}" "${d_home}" "${d_prefix}" "${d_lic}")
       list(APPEND names ${n})
-      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX)
+      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
         set(AMYX_EXTRA_${n}_${v} "${AMYX_EXTRA_${n}_${v}}" PARENT_SCOPE)
       endforeach()
     endforeach()
     if(EXISTS ${dir}/fp_modes.txt)
-      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${dir}/fp_modes.txt)
+      _amyx_extra_dep(${dir}/fp_modes.txt)
       _amyx_extra_check_names(${dir}/fp_modes.txt ${dir} "an FP mode")
       list(APPEND fp_frags ${dir}/fp_modes.txt)
     endif()
     file(GLOB pf ${dir}/profiles/esp32s3_*.txt)
     foreach(f ${pf})
-      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${f})
+      _amyx_extra_dep(${f})
       _amyx_extra_check_names(${f} ${dir} "a cost profile")
     endforeach()
   endforeach()

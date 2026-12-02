@@ -271,7 +271,7 @@ own tuning.
 | stability | non-finite or subnormal impulse response, no decay (fx), extreme parameters (all min/max/random) on full-scale noise |
 | block size | n = 1..64 not bit-identical to n = 32 (a warning for third-party/logue units) |
 | denormal | subnormal outputs in a 30 s silence tail |
-| settle (a) | cost-over-time profile after a parameter change: the never-changed steady cost (x1.5) isn't reached within 2 s (never-settling smoother) |
+| settle (a) | cost-over-time profile after a parameter change: the steady cost (x1.5) of a fresh instance with the same settings (never changed) isn't reached within 2 s (never-settling smoother) |
 | settle (b) | whitebox (amyx-dsp-test, own plugins): every smoothed parameter exactly at its target |
 | calls (c) | counted build `amyx_dsp_cnt_<name>.so` (`-include count_shim.h`): libm calls per block at steady state (warns if any) and right after a change |
 | worst (d) | info: p99.9 block over automation sweeps, preset changes and note bursts |
@@ -289,7 +289,7 @@ Static lints:
   - **FAIL:** soft-double or `malloc`/`printf` in `process()`, or any mutable global;
   - **WARN:** libm, `__divsf3`, 64-bit div/mod, and soft-double outside `process()`.
 
-  It also reports code and `.rodata` sizes. Extra directories: `esp_lint.sh --extra DIR`.
+  It also reports code and `.rodata` sizes. Extra directories: `esp_lint.sh --extra DIR` (one plugin dir) or `--extra-dirs DIR` (`AMYX_EXTRA_PLUGIN_DIRS`-style, README.md "Out-of-tree plugins").
 
 ### ESP estimate
 

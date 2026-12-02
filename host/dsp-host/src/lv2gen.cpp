@@ -13,7 +13,7 @@ extern "C" {
 // their own (AMYX_LV2_URI_BASE ...), "" = the amyx default; ends with plugin == NULL
 typedef struct {
     const amyx_dsp_plugin_t *plugin;
-    const char *uri_base, *maintainer, *homepage, *name_prefix;
+    const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri;
 } amyx_dsp_lv2_id_t;
 extern const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[];
 }
@@ -44,6 +44,36 @@ static const amyx_dsp_lv2_id_t *lv2_id(const amyx_dsp_plugin_t *p)
 static std::string pick(const char *s, const char *def)
 {
     return s && *s ? s : def;
+}
+
+// doap:license from the descriptor's SPDX id: amyx's own MIT URI, else the SPDX page of a common
+// id; an explicit URI (AMYX_LV2_LICENSE_URI, e.g. for a LicenseRef-*) wins. "" = no doap:license.
+static std::string license_uri(const amyx_dsp_plugin_t *p, const amyx_dsp_lv2_id_t *id)
+{
+    if (id && id->license_uri && *id->license_uri)
+        return id->license_uri;
+    if (!p->license)
+        return "";
+    std::string l = p->license;
+    if (l == "MIT")
+        return "http://opensource.org/licenses/mit";
+    static const char *const spdx[] = {
+        "0BSD", "Apache-2.0", "Artistic-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CC-BY-4.0",
+        "CC-BY-SA-4.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "ISC",
+        "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "MIT-0", "MPL-2.0",
+        "Unlicense", "Zlib", "AGPL-3.0-only", "AGPL-3.0-or-later"};
+    // deprecated short forms: GPL-3.0, GPL-3.0+ ...
+    static const std::map<std::string, std::string> old = {
+        {"GPL-2.0", "GPL-2.0-only"}, {"GPL-2.0+", "GPL-2.0-or-later"}, {"GPL-3.0", "GPL-3.0-only"},
+        {"GPL-3.0+", "GPL-3.0-or-later"}, {"LGPL-2.1", "LGPL-2.1-only"}, {"LGPL-2.1+", "LGPL-2.1-or-later"},
+        {"LGPL-3.0", "LGPL-3.0-only"}, {"LGPL-3.0+", "LGPL-3.0-or-later"}};
+    auto o = old.find(l);
+    if (o != old.end())
+        l = o->second;
+    for (const char *s : spdx)
+        if (l == s)
+            return "https://spdx.org/licenses/" + l + ".html";
+    return "";
 }
 
 // the bundle/LV2 name: instance suffixes dropped (macro_osc_0 -> macro_osc)
@@ -455,8 +485,12 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     f << "<" << uri << ">\n    a lv2:Plugin, " << lv2_class(p, n) << " ;\n";
     f << "    doap:name \"" << esc(pretty(n, id ? id->name_prefix : nullptr)) << "\" ;\n";
     f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
-    if (p->license && !strcmp(p->license, "MIT"))
-        f << "    doap:license <http://opensource.org/licenses/mit> ;\n";
+    std::string lic = license_uri(p, id);
+    if (!lic.empty())
+        f << "    doap:license <" << lic << "> ;\n";
+    else
+        fprintf(stderr, "amyx-lv2gen: %s: no doap:license for license \"%s\" (an SPDX id, or AMYX_LV2_LICENSE_URI)\n",
+                p->name, p->license ? p->license : "");
     f << "    doap:maintainer [ foaf:name \"" << esc(pick(id ? id->maintainer : nullptr, "AMYX")) << "\" ; foaf:homepage <"
       << pick(id ? id->homepage : nullptr, "https://github.com/hjanetzek/amyx") << "> ] ;\n";
     f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
