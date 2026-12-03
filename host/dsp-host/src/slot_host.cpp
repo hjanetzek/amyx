@@ -69,7 +69,7 @@ const amyx_dsp_plugin_t *find_plugin(const std::string &name)
     return nullptr;
 }
 
-// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..6 from .so files)
+// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..8 from .so files)
 namespace {
 struct ParamV4 {   // amyx_dsp_param_t before v5 (no group)
     const char *name, *unit;
@@ -129,6 +129,11 @@ static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
     auto *p = new amyx_dsp_plugin_t();
     if (api == 5) {   // v5 = the current layout without the v6 tail (max_parts..process_mix)
         memcpy(p, raw, offsetof(amyx_dsp_plugin_t, max_parts));
+        p->api_version = AMYX_DSP_API_VERSION;
+        return p;
+    }
+    if (api == 7) {   // v7 = the current layout without the v8 tail (param_info)
+        memcpy(p, raw, offsetof(amyx_dsp_plugin_t, param_info));
         p->api_version = AMYX_DSP_API_VERSION;
         return p;
     }

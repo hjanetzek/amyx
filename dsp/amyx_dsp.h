@@ -20,11 +20,12 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 7u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+#define AMYX_DSP_API_VERSION 8u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
                                   // 4: background; 5: get_param, bus masks, param groups, latency;
                                   // 6: voice-parallel parts (num_parts, process_part, process_mix)
                                   // 7: swap_frames, is_silent, bus_in_now
-// Hosts must accept api_version 2..7 for plugins they did not build themselves (the dlopen
+                                  // 8: param_info (labels, short labels, scale points)
+// Hosts must accept api_version 2..8 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
 //   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
@@ -33,6 +34,7 @@ extern "C" {
 //   5 -> 6: `max_parts`, `part_channels`, `part_extra_frames`, `num_parts`, `process_part`,
 //           `process_mix` appended to the descriptor
 //   6 -> 7: `swap_frames`, `is_silent`, `bus_in_now` appended to the descriptor
+//   7 -> 8: `param_info` appended to the descriptor (amyx_dsp_param_t unchanged)
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -82,6 +84,26 @@ typedef struct {
     const char *group;       // API v5, optional: display group/page ("Band 1", "Model"), <= 10 chars,
                              // <= 4 params per group, params of a group consecutive; NULL = none
 } amyx_dsp_param_t;
+
+// API v8, optional: display information per param, in a table parallel to params[] (the
+// amyx_dsp_param_t stride stays as in v5). Hosts show `label` where they have room (LV2 lv2:name,
+// the board's D P, widget UIs), `short_label` on small displays (LV2 lv2:shortName, Zynthian).
+typedef struct {
+    float value;             // within the param's min..max
+    const char *label;       // <= 16 chars
+} amyx_dsp_scale_point_t;
+
+typedef struct {
+    const char *label;       // <= 16 chars; NULL = derived from the name. Labels (all three kinds)
+                             // avoid '"' '\\' ';' '=' ',' '|' ':' (the board's text protocol)
+    const char *short_label; // <= 10 chars; NULL = label
+    const amyx_dsp_scale_point_t *points;   // optional marks on a continuous param (e.g.
+    uint32_t num_points;                    //   {0.015f, "Gate"}); NULL/0 = none. Stepped params
+                                            //   keep their param_str labels (points ignored)
+} amyx_dsp_param_info_t;
+
+#define AMYX_DSP_LABEL_MAX       16
+#define AMYX_DSP_SHORT_LABEL_MAX 10
 
 #define AMYX_DSP_PARAM_LOG      (1u << 0)   // host UIs/mappings use a log curve
 #define AMYX_DSP_PARAM_STEPPED  (1u << 1)   // integer steps (e.g. mode selects)
@@ -302,7 +324,18 @@ typedef struct amyx_dsp_plugin {
     //   that skip (is_silent) to decide which inputs must be zero, right before the block. Busses
     //   outside it must not affect the output. NULL = bus_in.
     uint32_t (*bus_in_now)(void *mem);
+
+    // ---- API v8 (optional; NULL = not provided) ----
+    // param_info: NULL, or num_params entries in params[] order (amyx_dsp_param_info_t above);
+    //   an entry may leave any field NULL/0.
+    const amyx_dsp_param_info_t *param_info;
 } amyx_dsp_plugin_t;
+
+// the v8 info of param k, or NULL (older descriptors, no table)
+static inline const amyx_dsp_param_info_t *amyx_dsp_param_info(const amyx_dsp_plugin_t *p, uint32_t k)
+{
+    return p->api_version >= 8 && p->param_info && k < p->num_params ? &p->param_info[k] : NULL;
+}
 
 #define AMYX_DSP_MAX_PARTS 8
 #define AMYX_DSP_MAX_PART_CHANNELS 4

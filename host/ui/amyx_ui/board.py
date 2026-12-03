@@ -92,6 +92,10 @@ def merge_ports(spec, ttl_ports=None):
                 t.group = _group_symbol(d.group)
             if d.group and t.group:
                 group_sym.setdefault(d.group, t.group)
+            if d.label and (not t.name or t.name == t.symbol):   # (the TTL has lv2:name from the same labels)
+                t.name = d.label
+            if d.points and not t.points and not t.integer:
+                t.points = sorted((float(v), str(lbl)) for v, lbl in d.points)
             seen.add(d.name)
         out.append(t)
     for d in spec.params:
@@ -99,8 +103,11 @@ def merge_ports(spec, ttl_ports=None):
             continue
         stepped = bool(d.flags & P.PARAM_STEPPED)
         g = group_sym.get(d.group) or (_group_symbol(d.group) if d.group else None)
-        out.append(PortInfo(d.name, d.name.replace("_", " ").capitalize(), d.output, d.min, d.max, d.default,
-                            False, stepped, bool(d.flags & P.PARAM_LOG), False, [], g, d.group or None))
+        # the API v8 label (D I) when the plugin has one; scale points only on continuous params
+        name = d.label or d.name.replace("_", " ").capitalize()
+        pts = [] if stepped else list(d.points)
+        out.append(PortInfo(d.name, name, d.output, d.min, d.max, d.default,
+                            False, stepped, bool(d.flags & P.PARAM_LOG), False, pts, g, d.group or None))
     return out
 
 
@@ -295,6 +302,12 @@ class BoardBackend(Backend):
         chan = slot if chan is None else chan   # MIDI channel 0..15: slot i listens on channel i + 1
         self.t.request("D", f"F {slot} 1 {chan + 1}")
         spec = P.parse_plugin(self.t.request("D", f"P {plugin}"))
+        if spec.raw.get("info") == "1":   # API v8 labels, paged
+            nxt, guard = 0, 0
+            while nxt is not None and guard < 64:
+                nxt_new = P.parse_info(self.t.request("D", f"I {plugin} {nxt}"), spec)
+                nxt = nxt_new if nxt_new is not None and nxt_new > nxt else None
+                guard += 1
         bundle = find_bundle(plugin)
         ttl: Optional[list] = None
         if bundle:

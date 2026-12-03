@@ -30,3 +30,13 @@ def test_values_slots_list():
 def test_note_bytes():
     assert P.note_bytes(1, 60, 100) == bytes([0x90, 60, 100])
     assert P.note_bytes(16, 60, 0) == bytes([0x8F, 60, 0])
+
+
+def test_param_info():   # API v8 labels (D I, paged)
+    s = P.parse_plugin("name=am_reverb;api=8;info=1;p0=mix,,0,1,0.5,0,Reverb,in,;p1=time,,0,0.98,0.7,0,Reverb,in,")
+    assert s.raw.get("info") == "1"
+    assert P.parse_info("name=am_reverb;n=2;from=0;i0=Mix,,0:Dry|1:Wet;next=1", s) == 1
+    assert P.parse_info("name=am_reverb;n=2;from=1;i1=Decay Time,Time,", s) is None
+    a, b = s.params
+    assert (a.label, a.short_label, a.points) == ("Mix", "", [(0.0, "Dry"), (1.0, "Wet")])
+    assert (b.label, b.short_label, b.points) == ("Decay Time", "Time", [])

@@ -531,6 +531,34 @@ DspPluginInfo Control::dsp_plugin(const std::string &name)
         q.value = q.has_value ? atof(f[8].c_str()) : 0;
         p.params.push_back(q);
     }
+    // API v8 labels: D I, paged (next=<k> when the reply was full)
+    if (str(p.raw, "info") == "1") {
+        size_t from = 0;
+        for (int guard = 0; guard < 64 && from < p.params.size(); guard++) {
+            KeyValues kv = parse_kv(dsp_req(*this, "I " + name + " " + std::to_string(from)));
+            for (size_t k = from; k < p.params.size(); k++) {
+                auto it = kv.find("i" + std::to_string(k));
+                if (it == kv.end())
+                    break;
+                auto f = split(it->second, ',');
+                DspParam &q = p.params[k];
+                q.label = f.size() > 0 ? f[0] : "";
+                q.short_label = f.size() > 1 ? f[1] : "";
+                if (f.size() > 2 && !f[2].empty())
+                    for (auto &pt : split(f[2], '|')) {
+                        size_t c = pt.find(':');
+                        if (c != std::string::npos)
+                            q.points.emplace_back(atof(pt.substr(0, c).c_str()), pt.substr(c + 1));
+                    }
+            }
+            if (!kv.count("next"))
+                break;
+            size_t nx = (size_t)ul(kv, "next");
+            if (nx <= from)
+                break;
+            from = nx;
+        }
+    }
     return p;
 }
 

@@ -67,7 +67,10 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
    plugin takes notes, MIDI, bend or tempo.
 3. `in_l`, `in_r`: present unless the plugin has no audio input (oscillators).
 4. `out_l`, `out_r`.
-5. `bend_range` (semitones, default 2): present if the plugin handles pitch bend.
+5. `bend_range` (semitones, default 2): present if the plugin handles pitch bend. Wrapper
+   controls like this one sit in the wrapper's own group "Setup" (`<uri>#g_setup`), or "Host
+   Setup" (`#g_host_setup`) when the plugin has a "Setup" group itself (macro_osc, modal_res):
+   never merged into the plugin's group, so its <= 4 controls per group stay as declared.
 6. `mon_<name>`: one control output per output param, for example `mon_model_active`.
 7. Meters computed by the wrapper: `mon_in_l`, `mon_in_r` (when there is audio in),
    `mon_out_l`, `mon_out_r`. Peak dBFS over -60..+6, held for 300 ms, then falling at 60 dB/s.
@@ -92,6 +95,9 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
 
 Each param group (at most 4 controls) becomes a `pg:Group`. Stepped params become
 `lv2:enumeration` with the plugin's labels as scale points. Log params get `pprops:logarithmic`.
+Names: a plugin's API v8 `param_info` gives `lv2:name` (its label) and `lv2:shortName` (its short
+label, else the label) and, on continuous params, `lv2:scalePoint` marks (e.g. am_reverb's mix:
+Dry/Wet); without it `lv2:name` is derived from the param name (`band1_q` -> "B1 Q").
 
 ## Host model (and why the output is bit-exact)
 

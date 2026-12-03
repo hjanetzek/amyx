@@ -115,6 +115,26 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"note_mode", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Notes"},
 };
 
+// API v8 display labels (params order; NULL = derived from the name)
+const amyx_dsp_param_info_t kParamInfo[P_N] = {
+    {"Structure", nullptr, nullptr, 0},
+    {"Brightness", nullptr, nullptr, 0},
+    {"Damping", nullptr, nullptr, 0},
+    {"Position", nullptr, nullptr, 0},
+    {"Model", nullptr, nullptr, 0},
+    {"Polyphony", nullptr, nullptr, 0},
+    {"Chord", nullptr, nullptr, 0},
+    {"Coarse Tune", "Coarse", nullptr, 0},
+    {"Exciter", nullptr, nullptr, 0},
+    {"Strum", nullptr, nullptr, 0},
+    {"Input Gain", nullptr, nullptr, 0},
+    {"Level", nullptr, nullptr, 0},
+    {"Route", nullptr, nullptr, 0},
+    {"Stereo", nullptr, nullptr, 0},
+    {"Active Model", "Act. Model", nullptr, 0},
+    {"Note Mode", nullptr, nullptr, 0},
+};
+
 // enumeration labels (<= 10 characters; the values are stable forever)
 const char *const kModels[6] = {"Modal", "Sympathet.", "String", "FM Voice", "Symp. Q", "Str+Verb"};
 const char *const kExc[3] = {"ADC L", "USB 3+4", "Internal"};
@@ -1121,4 +1141,5 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     (uint32_t)kSwapFrames,   // API v7: swaps by frames (any host block size)
     is_silent,
     bus_in_now,
+    kParamInfo,   // API v8
 };

@@ -73,6 +73,26 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"model_active", "", 0.0f, 23.0f, 8.0f, AMYX_DSP_PARAM_STEPPED | AMYX_DSP_PARAM_OUTPUT, "Monitor"},
 };
 
+// API v8 display labels (params order; NULL = derived from the name)
+const amyx_dsp_param_info_t kParamInfo[P_N] = {
+    {"Model", nullptr, nullptr, 0},
+    {"Harmonics", nullptr, nullptr, 0},
+    {"Timbre", nullptr, nullptr, 0},
+    {"Morph", nullptr, nullptr, 0},
+    {"Coarse Tune", "Coarse", nullptr, 0},
+    {"Decay", nullptr, nullptr, 0},
+    {"LPG Color", nullptr, nullptr, 0},
+    {"Level", nullptr, nullptr, 0},
+    {"FM Amount", nullptr, nullptr, 0},
+    {"Timbre Mod", nullptr, nullptr, 0},
+    {"Morph Mod", nullptr, nullptr, 0},
+    {"Envelope Mode", "Env Mode", nullptr, 0},
+    {"CV 1 Destination", "CV1 Dest", nullptr, 0},
+    {"CV 2 Destination", "CV2 Dest", nullptr, 0},
+    {"Route", nullptr, nullptr, 0},
+    {"Active Model", "Act. Model", nullptr, 0},
+};
+
 // enumeration labels (<= 10 characters; the values are stable forever)
 const char *const kModels[24] = {
     "VA VCF", "Phase Dist", "6-Op A", "6-Op B", "6-Op C", "Terrain", "String Mch", "Chiptune",
@@ -402,4 +422,6 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_macro_osc = {
     0, 0, 0, nullptr, nullptr, nullptr,   // API v6: not split
     (uint32_t)kSwapFrames,   // API v7: swaps by frames (any host block size)
     nullptr,             // is_silent: the engines' oscillators run free (never canonical)
+    nullptr,             // bus_in_now
+    kParamInfo,          // API v8
 };

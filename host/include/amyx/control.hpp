@@ -101,6 +101,10 @@ struct DspParam {
     bool output = false;           // API v5 read-only monitor value (never set)
     bool has_value = false;        // a loaded instance exists (DspPluginInfo::slot)
     double value = 0;              // its current value (get_param, else the host-tracked value)
+    // API v8 param_info (D I; empty = none): display label (<= 16), short label (<= 10), scale
+    // points on a continuous param (value, label)
+    std::string label, short_label;
+    std::vector<std::pair<double, std::string>> points;
 };
 
 struct DspPluginInfo {

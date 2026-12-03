@@ -73,6 +73,17 @@ static const amyx_dsp_param_t params[NP] = {
     { "route", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Output" },
 };
 
+// API v8 display labels (params order)
+#define BAND_INFO(n)                                                              \
+    { "Band " #n " Type", "B" #n " Type", NULL, 0 }, { "Band " #n " Freq", "B" #n " Freq", NULL, 0 }, \
+    { "Band " #n " Gain", "B" #n " Gain", NULL, 0 }, { "Band " #n " Q", "B" #n " Q", NULL, 0 }
+
+static const amyx_dsp_param_info_t param_info[NP] = {
+    BAND_INFO(1), BAND_INFO(2), BAND_INFO(3), BAND_INFO(4),
+    { "Output Gain", "Out Gain", NULL, 0 },
+    { "Route", NULL, NULL, 0 },
+};
+
 typedef struct { float b0, b1, b2, a1, a2; } coef_t;
 
 typedef struct {
@@ -329,4 +340,5 @@ const amyx_dsp_plugin_t amyx_dsp_plugin_biquad_eq = {
     .bus_in = AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) |
               AMYX_DSP_BUS(AMYX_DSP_IN_USB_4) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R),
     .bus_out = AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R),
+    .param_info = param_info,   // API v8
 };

@@ -621,6 +621,13 @@ static int cmd_dsp(Args &a)
             printf("  p%-2zu %-16s %-6s %g .. %g (default %g)%s%s%s%s%s%s%s\n", i, q.name.c_str(), q.unit.c_str(), q.min, q.max,
                    q.def, q.flags & 1 ? " log" : "", q.flags & 2 ? " stepped" : "", q.output ? " out" : "",
                    q.group.empty() ? "" : " [", q.group.c_str(), q.group.empty() ? "" : "]", cur);
+            if (!q.label.empty() || !q.points.empty()) {   // API v8 param_info
+                printf("       \"%s\"%s%s%s", q.label.c_str(), q.short_label.empty() ? "" : " (short \"",
+                       q.short_label.c_str(), q.short_label.empty() ? "" : "\")");
+                for (auto &pt : q.points)
+                    printf(" %g=%s", pt.first, pt.second.c_str());
+                printf("\n");
+            }
         }
         for (size_t i = 0; i < p.presets.size(); i++)
             printf("  preset %zu: %s\n", i, p.presets[i].c_str());

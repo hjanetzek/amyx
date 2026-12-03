@@ -1315,6 +1315,38 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                    (unsigned)arena_free_largest(slot_fast_off, slot_fast_len, fast_total), mem_in_psram);
             return 0;
         }
+        case 'I': {   // I <plugin> [<from>]: API v8 param labels, paged (D P is near the reply size already)
+            // name=;n=<num_params>;from=;i<k>=<label>,<short label>,<v>:<label>|<v>:<label>...;[next=<k>]
+            char pn[40];
+            int from = 0;
+            sscanf(t, "%39s %d", pn, &from);
+            const amyx_dsp_plugin_t *p = dsp_find_plugin(pn);
+            if (!p) { snprintf(out, outlen, "error: no plugin '%s'", pn); return -1; }
+            if (from < 0) from = 0;
+            APPEND("name=%s;n=%lu;from=%d", p->name, (unsigned long)p->num_params, from);
+            for (uint32_t k = (uint32_t)from; k < p->num_params; k++) {
+                const amyx_dsp_param_info_t *e = amyx_dsp_param_info(p, k);
+                char ent[400], a[24], b[24];
+                size_t m = 0;
+                sanitize(a, e && e->label ? e->label : "", sizeof(a));
+                sanitize(b, e && e->short_label ? e->short_label : "", sizeof(b));
+                for (char *c = a; *c; c++) if (*c == ',' || *c == '|' || *c == ':') *c = ' ';
+                for (char *c = b; *c; c++) if (*c == ',' || *c == '|' || *c == ':') *c = ' ';
+                m += (size_t)snprintf(ent + m, sizeof(ent) - m, ";i%lu=%s,%s,", (unsigned long)k, a, b);
+                for (uint32_t j = 0; e && e->points && j < e->num_points && m < sizeof(ent) - 40; j++) {
+                    char pl[24];
+                    sanitize(pl, e->points[j].label, sizeof(pl));
+                    for (char *c = pl; *c; c++) if (*c == ',' || *c == '|' || *c == ':') *c = ' ';
+                    m += (size_t)snprintf(ent + m, sizeof(ent) - m, "%s%g:%s", j ? "|" : "", (double)e->points[j].value, pl);
+                }
+                if (n + m + 16 >= outlen) {   // full: the client asks again from here
+                    APPEND(";next=%lu", (unsigned long)k);
+                    break;
+                }
+                APPEND("%s", ent);
+            }
+            return 0;
+        }
         case 'P': {   // plugin info + params: pN=name,unit,min,max,def,flags,group,in|out,value
             const amyx_dsp_plugin_t *p = dsp_find_plugin(t);
             if (!p) { snprintf(out, outlen, "error: no plugin '%s'", t); return -1; }
@@ -1326,6 +1358,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             APPEND(";events=%s%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
                    p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "", p->background ? "g" : "");
             if (p->background) APPEND(";swap_blocks=%lu", (unsigned long)p->swap_blocks);
+            if (amyx_dsp_param_info(p, 0)) APPEND(";info=1");   // API v8 labels: D I <plugin>
             APPEND(";presets=%lu", (unsigned long)p->num_presets);
             for (uint32_t k = 0; k < p->num_presets && p->preset_name; k++) {
                 char pn[40];
@@ -1709,7 +1742,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             snprintf(out, outlen, "ok");
             return 0;
         default:
-            snprintf(out, outlen, "error: D L|P <plugin>|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|W [R]|U|V|G|B|F|K|Z|M|X|O|R");
+            snprintf(out, outlen, "error: D L|P <plugin>|I <plugin> [from]|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|W [R]|U|V|G|B|F|K|Z|M|X|O|R");
             return -1;
     }
 }

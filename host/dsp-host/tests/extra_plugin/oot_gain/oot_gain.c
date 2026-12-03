@@ -17,6 +17,12 @@ static const amyx_dsp_param_t params[P_NUM] = {
     { "gain", "dB", -60.0f, 12.0f, 0.0f, 0, "Gain" },
 };
 
+// API v8: a label and marks on the gain control
+static const amyx_dsp_scale_point_t gain_points[2] = { { -60.0f, "Off" }, { 0.0f, "Unity" } };
+static const amyx_dsp_param_info_t param_info[P_NUM] = {
+    { "Gain Level", "Gain", gain_points, 2 },
+};
+
 typedef struct {
     float target, cur, k, val;
 } oot_gain_t;
@@ -88,4 +94,5 @@ const amyx_dsp_plugin_t amyx_dsp_plugin_oot_gain = {
     .bus_in = AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) |
               AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R),   // in place on the dry-routed outputs
     .bus_out = AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R),
+    .param_info = param_info,   // API v8
 };

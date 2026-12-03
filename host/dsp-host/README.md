@@ -1,7 +1,7 @@
 # amyx-dsp: host harness for amyx DSP slot plugins
 
 A DSP slot plugin is plain C99 (or C++) written against
-[`dsp/amyx_dsp.h`](../../dsp/amyx_dsp.h) (API v7). The same
+[`dsp/amyx_dsp.h`](../../dsp/amyx_dsp.h) (API v8). The same
 source builds into the amyx firmware (ESP32-S3) and into this harness on Linux.
 Plugins are written, tested and measured here first.
 
@@ -37,6 +37,11 @@ make -C host/ esp-lint                              # ESP32-S3 cross-check (dock
    `tempo`, raw `midi`, and presets. The host parses MIDI into these events; `note_on` with
    velocity 0 arrives as `note_off`.
 5. Set `category` (util/osc/synth/modfx/delfx/revfx/masterfx), `version` and `license` (SPDX).
+   Optional (API v8): `param_info`, a table parallel to `params[]` with display labels
+   (`label` <= 16 chars, `short_label` <= 10, NULL = derived from the name) and scale points
+   (marks on continuous params, e.g. `{0.015f, "Gate"}`). Labels avoid `" \ ; = , | :`.
+   LV2 shows them as lv2:name/lv2:shortName/lv2:scalePoint, the board in `D I`, `amyx-dsp check`
+   enforces the limits. Example: `am_reverb`, `biquad_eq`.
 6. Routing convention used by our plugins: a stepped `src` parameter. For fx: USB OUT 3/4 is
    the FX send (added to the DAC), or an insert on the DAC bus, or ADC → DAC. The harness's
    default input mapping follows the category: fx categories read USB 3/4, everything else

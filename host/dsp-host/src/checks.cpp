@@ -408,6 +408,55 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 "descriptor: v5 conventions (outputs after the inputs, appended inputs after them, groups <= 4 consecutive, "
                 "names [a-z0-9_] <= 16)", why);
     }
+    // API v8 param_info: num_params entries (all of them are read here: a shorter table is an ASan
+    // error in the sanitizer build), labels <= 16, short labels <= 10 characters, no '"' or
+    // control characters, scale points inside min..max with a label, only on continuous params
+    if (const amyx_dsp_param_info_t *tab = p->api_version >= 8 ? p->param_info : nullptr) {
+        bool ok = true;
+        std::string why;
+        auto text_ok = [](const char *t) {
+            for (const char *c = t; *c; c++)
+                if ((unsigned char)*c < 0x20 || *c == '"' || *c == '\\' || *c == ';' || *c == '=' || *c == ',' ||
+                    *c == '|' || *c == ':')
+                    return false;
+            return true;
+        };
+        for (uint32_t i = 0; i < p->num_params; i++) {
+            const amyx_dsp_param_info_t &e = tab[i];
+            const amyx_dsp_param_t &q = p->params[i];
+            std::string pn = q.name ? q.name : "?";
+            if (e.label && (strlen(e.label) == 0 || strlen(e.label) > AMYX_DSP_LABEL_MAX || !text_ok(e.label))) {
+                ok = false;
+                why += fmt(" %s: label '%s' (1..%d chars, no \" \\ ; = , | :)", pn.c_str(), e.label, AMYX_DSP_LABEL_MAX);
+            }
+            if (e.short_label &&
+                (strlen(e.short_label) == 0 || strlen(e.short_label) > AMYX_DSP_SHORT_LABEL_MAX || !text_ok(e.short_label))) {
+                ok = false;
+                why += fmt(" %s: short_label '%s' (1..%d chars)", pn.c_str(), e.short_label, AMYX_DSP_SHORT_LABEL_MAX);
+            }
+            if ((e.num_points != 0) != (e.points != nullptr)) {
+                ok = false;
+                why += " " + pn + ": points/num_points mismatch";
+                continue;
+            }
+            if (e.num_points && (q.flags & AMYX_DSP_PARAM_STEPPED)) {
+                ok = false;
+                why += " " + pn + ": scale points on a stepped param (its labels come from param_str)";
+            }
+            for (uint32_t k = 0; k < e.num_points; k++) {
+                const amyx_dsp_scale_point_t &sp = e.points[k];
+                if (!(sp.value >= q.min && sp.value <= q.max)) {
+                    ok = false;
+                    why += fmt(" %s: point %g outside %g..%g", pn.c_str(), (double)sp.value, (double)q.min, (double)q.max);
+                }
+                if (!sp.label || !*sp.label || strlen(sp.label) > AMYX_DSP_LABEL_MAX || !text_ok(sp.label)) {
+                    ok = false;
+                    why += fmt(" %s: point %g label", pn.c_str(), (double)sp.value);
+                }
+            }
+        }
+        r.check(ok, nm, "descriptor: v8 param_info (labels <= 16, short labels <= 10, points within min..max)", why);
+    }
     if (p->max_parts)
         check_parts(p, r, o);
     if (p->param_str) {

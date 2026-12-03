@@ -61,6 +61,17 @@ static const amyx_dsp_param_t params[NP] = {
     { "route",     "",  0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Input" },
 };
 
+// API v8 display labels (params order) and marks on the mix control
+static const amyx_dsp_scale_point_t mix_points[2] = { { 0.0f, "Dry" }, { 1.0f, "Wet" } };
+static const amyx_dsp_param_info_t param_info[NP] = {
+    { "Mix", NULL, mix_points, 2 },
+    { "Decay Time", "Time", NULL, 0 },
+    { "Diffusion", NULL, NULL, 0 },
+    { "Lowpass", NULL, NULL, 0 },
+    { "Input Level", "Input", NULL, 0 },
+    { "Route", NULL, NULL, 0 },
+};
+
 // Clouds delay lengths at 32 kHz (reverb.h), in order:
 // ap1..ap4 (input diffusers), dap1a, dap1b, del1, dap2a, dap2b, del2
 static const int clouds_len[10] = { 113, 162, 241, 399, 1653, 2038, 3411, 1913, 1663, 4782 };
@@ -438,4 +449,5 @@ const amyx_dsp_plugin_t amyx_dsp_plugin_am_reverb = {
     .bus_in = AMYX_DSP_BUS(AMYX_DSP_IN_USB_1) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_2) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) |
               AMYX_DSP_BUS(AMYX_DSP_IN_USB_4) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L) | AMYX_DSP_BUS(AMYX_DSP_IN_ADC_R),
     .bus_out = AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_L) | AMYX_DSP_BUS(AMYX_DSP_OUT_DAC_R),
+    .param_info = param_info,   // API v8
 };

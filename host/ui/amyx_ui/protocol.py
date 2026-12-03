@@ -80,6 +80,9 @@ class ParamSpec:
     group: str
     output: bool
     value: Optional[float] = None
+    label: str = ""              # API v8 param_info (D I): display label, "" = none
+    short_label: str = ""
+    points: list = field(default_factory=list)   # [(value, label)] on a continuous param
 
 
 @dataclass
@@ -119,6 +122,24 @@ def parse_plugin(text):
                                     _opt(f[8])))
     spec.params = sorted(params, key=lambda p: p.index)
     return spec
+
+
+def parse_info(text, spec):
+    """`D I <plugin> [from]` (API v8 labels) into spec.params; returns the next index to ask for
+    (the reply was full) or None"""
+    kv = parse_kv(text)
+    by_index = {p.index: p for p in spec.params}
+    for k, v in kv.items():
+        if k.startswith("i") and k[1:].isdigit() and int(k[1:]) in by_index:
+            f = v.split(",", 2) + ["", "", ""]
+            p = by_index[int(k[1:])]
+            p.label, p.short_label = f[0], f[1]
+            p.points = []
+            for pt in filter(None, f[2].split("|")):
+                val, _, lbl = pt.partition(":")
+                p.points.append((_num(val), lbl))
+    nxt = kv.get("next")
+    return int(nxt) if nxt and nxt.isdigit() else None
 
 
 def parse_values(text):

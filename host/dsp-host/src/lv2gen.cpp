@@ -478,6 +478,16 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     if (L.in_l >= 0)
         f << "<" << uri << "#g_in>\n    a pg:StereoGroup, pg:InputGroup ;\n    lv2:symbol \"g_in\" ;\n    rdfs:label \"Audio In\" .\n\n";
     f << "<" << uri << "#g_out>\n    a pg:StereoGroup, pg:OutputGroup ;\n    lv2:symbol \"g_out\" ;\n    rdfs:label \"Audio Out\" .\n\n";
+    // the wrapper's own controls (bend_range): a fixed "Setup" group; "Host Setup" (g_host_setup)
+    // when the plugin has a "Setup" group itself, so its <= 4 params per group stay its own
+    std::string setup_sym = "g_setup", setup_label = "Setup";
+    if (std::find_if(groups.begin(), groups.end(), [](const std::string &g) { return group_sym(g) == "g_setup"; }) != groups.end()) {
+        setup_sym = "g_host_setup";
+        setup_label = "Host Setup";
+    }
+    if (L.bend_range >= 0)
+        f << "<" << uri << "#" << setup_sym << ">\n    a pg:Group ;\n    lv2:symbol \"" << setup_sym
+          << "\" ;\n    rdfs:label \"" << setup_label << "\" .\n\n";
     f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
     f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
     // the plugin
@@ -507,7 +517,10 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
         std::string sym = out ? std::string("mon_") + q.name : q.name;
         s << "[\n        a lv2:" << (out ? "OutputPort" : "InputPort") << ", lv2:ControlPort ;\n";
         s << "        lv2:index " << L.param_port[i] << " ;\n        lv2:symbol \"" << sym << "\" ;\n";
-        s << "        lv2:name \"" << esc(label_of(q.name)) << "\" ;\n";
+        const amyx_dsp_param_info_t *pi = amyx_dsp_param_info(p, i);   // API v8 labels
+        s << "        lv2:name \"" << esc(pi && pi->label ? pi->label : label_of(q.name)) << "\" ;\n";
+        if (pi && (pi->short_label || pi->label))
+            s << "        lv2:shortName \"" << esc(pi->short_label ? pi->short_label : pi->label) << "\" ;\n";
         if (const char *c = param_comment(n, q.name))
             s << "        rdfs:comment \"" << esc(c) << "\" ;\n";
         // lv2:default only on control inputs: hosts build a plugin's default state from every port's
@@ -534,6 +547,10 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                     snprintf(b, sizeof b, "%d", v);
                 s << "        lv2:scalePoint [ rdfs:label \"" << esc(b) << "\" ; rdf:value " << v << " ] ;\n";
             }
+        } else if (pi && pi->points) {   // v8 marks on a continuous port (no lv2:enumeration)
+            for (uint32_t k = 0; k < pi->num_points; k++)
+                s << "        lv2:scalePoint [ rdfs:label \"" << esc(pi->points[k].label ? pi->points[k].label : "")
+                  << "\" ; rdf:value " << fnum(pi->points[k].value) << " ] ;\n";
         }
         std::string r = s.str();
         r.erase(r.size() - 2);   // the last " ;\n"
@@ -567,7 +584,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
         simple(L.bend_range, "        a lv2:InputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.bend_range) +
                                  " ;\n        lv2:symbol \"bend_range\" ;\n        lv2:name \"Bend Range\" ;\n"
                                  "        lv2:default 2.0 ;\n        lv2:minimum 0.0 ;\n        lv2:maximum 24.0 ;\n"
-                                 "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer");
+                                 "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer ;\n"
+                                 "        pg:group <" + uri + "#" + setup_sym + ">");
     auto meter = [&](int idx, const char *sym, const char *name) {
         simple(idx, std::string("        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index ") + std::to_string(idx) +
                         " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" + name +

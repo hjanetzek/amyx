@@ -159,7 +159,7 @@ different tables in one run need `--out FILE` (or separate runs).
 
 | path | what |
 |---|---|
-| `dsp/amyx_dsp.h` | the plugin ABI (API v7) |
+| `dsp/amyx_dsp.h` | the plugin ABI (API v8) |
 | `dsp/plugins/`, `dsp/mi/`, `dsp/logue/` | plugins; MI and logue code is fetched, not vendored |
 | `dsp/host_esp/`, `dsp/profiles/`, `dsp/kernels/` | the board's slot host, cost profiles, calibration kernels |
 | `dsp/fp_modes.txt` | per-plugin floating-point modes (both builds) |
