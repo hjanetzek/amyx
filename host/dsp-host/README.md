@@ -39,7 +39,8 @@ make -C host/ esp-lint                              # ESP32-S3 cross-check (dock
 5. Set `category` (util/osc/synth/modfx/delfx/revfx/masterfx), `version` and `license` (SPDX).
    Optional (API v8): `param_info`, a table parallel to `params[]` with display labels
    (`label` <= 16 chars, `short_label` <= 10, NULL = derived from the name) and scale points
-   (marks on continuous params, e.g. `{0.015f, "Gate"}`). Labels avoid `" \ ; = , | :`.
+   (at most one mark on a continuous param, e.g. `{0.015f, "Gate"}`: Zynthian turns 2+ scale points
+   into a selector). Labels avoid `" \ ; = , | :`.
    LV2 shows them as lv2:name/lv2:shortName/lv2:scalePoint, the board in `D I`, `amyx-dsp check`
    enforces the limits. Example: `am_reverb`, `biquad_eq`.
 6. Routing convention used by our plugins: a stepped `src` parameter. For fx: USB OUT 3/4 is

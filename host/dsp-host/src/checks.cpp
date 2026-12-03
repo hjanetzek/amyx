@@ -442,6 +442,10 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             if (e.num_points && (q.flags & AMYX_DSP_PARAM_STEPPED)) {
                 ok = false;
                 why += " " + pn + ": scale points on a stepped param (its labels come from param_str)";
+            } else if (e.num_points > 1) {
+                ok = false;
+                why += fmt(" %s: %u scale points on a continuous param (at most 1: Zynthian turns a control with 2+ "
+                           "lv2:scalePoint into a selector of just those points)", pn.c_str(), e.num_points);
             }
             for (uint32_t k = 0; k < e.num_points; k++) {
                 const amyx_dsp_scale_point_t &sp = e.points[k];
@@ -455,7 +459,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 }
             }
         }
-        r.check(ok, nm, "descriptor: v8 param_info (labels <= 16, short labels <= 10, points within min..max)", why);
+        r.check(ok, nm, "descriptor: v8 param_info (labels <= 16, short labels <= 10, <= 1 point within min..max)", why);
     }
     if (p->max_parts)
         check_parts(p, r, o);

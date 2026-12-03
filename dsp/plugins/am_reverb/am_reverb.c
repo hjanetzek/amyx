@@ -61,10 +61,10 @@ static const amyx_dsp_param_t params[NP] = {
     { "route",     "",  0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Input" },
 };
 
-// API v8 display labels (params order) and marks on the mix control
-static const amyx_dsp_scale_point_t mix_points[2] = { { 0.0f, "Dry" }, { 1.0f, "Wet" } };
+// API v8 display labels (params order). No marks on mix: one point at most (Zynthian turns 2+
+// into a selector), and a lone "Dry" at 0 adds nothing.
 static const amyx_dsp_param_info_t param_info[NP] = {
-    { "Mix", NULL, mix_points, 2 },
+    { "Mix", NULL, NULL, 0 },
     { "Decay Time", "Time", NULL, 0 },
     { "Diffusion", NULL, NULL, 0 },
     { "Lowpass", NULL, NULL, 0 },

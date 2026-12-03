@@ -97,9 +97,13 @@ typedef struct {
     const char *label;       // <= 16 chars; NULL = derived from the name. Labels (all three kinds)
                              // avoid '"' '\\' ';' '=' ',' '|' ':' (the board's text protocol)
     const char *short_label; // <= 10 chars; NULL = label
-    const amyx_dsp_scale_point_t *points;   // optional marks on a continuous param (e.g.
-    uint32_t num_points;                    //   {0.015f, "Gate"}); NULL/0 = none. Stepped params
-                                            //   keep their param_str labels (points ignored)
+    const amyx_dsp_scale_point_t *points;   // optional mark on a continuous param (e.g.
+    uint32_t num_points;                    //   {0.015f, "Gate"}); NULL/0 = none. AT MOST ONE:
+                                            //   Zynthian turns a control with 2+ lv2:scalePoint
+                                            //   into a selector of just those points (amyx-dsp
+                                            //   check fails, lv2gen emits only the first).
+                                            //   Stepped params keep their param_str labels
+                                            //   (points not allowed)
 } amyx_dsp_param_info_t;
 
 #define AMYX_DSP_LABEL_MAX       16

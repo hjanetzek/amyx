@@ -17,10 +17,10 @@ static const amyx_dsp_param_t params[P_NUM] = {
     { "gain", "dB", -60.0f, 12.0f, 0.0f, 0, "Gain" },
 };
 
-// API v8: a label and marks on the gain control
-static const amyx_dsp_scale_point_t gain_points[2] = { { -60.0f, "Off" }, { 0.0f, "Unity" } };
+// API v8: a label and one mark on the gain control (at most one: Zynthian makes 2+ a selector)
+static const amyx_dsp_scale_point_t gain_points[1] = { { -60.0f, "Off" } };
 static const amyx_dsp_param_info_t param_info[P_NUM] = {
-    { "Gain Level", "Gain", gain_points, 2 },
+    { "Gain Level", "Gain", gain_points, 1 },
 };
 
 typedef struct {

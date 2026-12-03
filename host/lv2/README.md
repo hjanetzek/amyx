@@ -96,8 +96,11 @@ presets are `<uri>#preset_<k>`. Port symbols are the param names, which never ch
 Each param group (at most 4 controls) becomes a `pg:Group`. Stepped params become
 `lv2:enumeration` with the plugin's labels as scale points. Log params get `pprops:logarithmic`.
 Names: a plugin's API v8 `param_info` gives `lv2:name` (its label) and `lv2:shortName` (its short
-label, else the label) and, on continuous params, `lv2:scalePoint` marks (e.g. am_reverb's mix:
-Dry/Wet); without it `lv2:name` is derived from the param name (`band1_q` -> "B1 Q").
+label, else the label) and, on continuous params, at most one `lv2:scalePoint` mark (e.g. a
+"Gate" position on an envelope time): Zynthian turns any control port with two or more scale
+points into a selector of just those points, even without `lv2:enumeration`, so `amyx-dsp check`
+fails a continuous param with more than one point and the generator writes only the first;
+without it `lv2:name` is derived from the param name (`band1_q` -> "B1 Q").
 
 ## Host model (and why the output is bit-exact)
 

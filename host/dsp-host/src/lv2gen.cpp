@@ -547,8 +547,9 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                     snprintf(b, sizeof b, "%d", v);
                 s << "        lv2:scalePoint [ rdfs:label \"" << esc(b) << "\" ; rdf:value " << v << " ] ;\n";
             }
-        } else if (pi && pi->points) {   // v8 marks on a continuous port (no lv2:enumeration)
-            for (uint32_t k = 0; k < pi->num_points; k++)
+        } else if (pi && pi->points) {   // a v8 mark on a continuous port (no lv2:enumeration)
+            // at most one: Zynthian makes any control with 2+ lv2:scalePoint a selector of just those
+            for (uint32_t k = 0; k < pi->num_points && k < 1; k++)
                 s << "        lv2:scalePoint [ rdfs:label \"" << esc(pi->points[k].label ? pi->points[k].label : "")
                   << "\" ; rdf:value " << fnum(pi->points[k].value) << " ] ;\n";
         }
