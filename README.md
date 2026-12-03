@@ -138,7 +138,9 @@ flash (`noflash_text`): internal RAM is also the heap the slots' fast_mem arena 
 internal RAM too (small hot tables), `AMYX_PLUGIN_FLASH_SOURCES` keeps a source out of IRAM. amyx's own host
 build adds its test dir (`AMYX_DSP_TEST_EXTRA_PLUGIN`: ON when `host/` or `host/dsp-host/` is the
 top-level project, OFF with `AMYX_LV2_ONLY` and when amyx is a subproject, e.g.
-`add_subdirectory(amyx/host)` in a consumer repo).
+`add_subdirectory(amyx/host)` in a consumer repo). Its LV2 bundle is built into the build tree
+for the tests only: it is not in the default `AMYX_DSP_LV2_PLUGINS` and `cmake --install` leaves
+it out (unless the test dir is given explicitly in `AMYX_EXTRA_PLUGIN_DIRS`, as CI's lv2 job does).
 
 The default `AMYX_DSP_LV2_PLUGINS` is `biquad_eq;am_reverb`, plus `macro_osc_0;modal_res_0` when
 the MI sources are fetched, plus every extra plugin. The `lv2_bitexact` test checks every bundle's
