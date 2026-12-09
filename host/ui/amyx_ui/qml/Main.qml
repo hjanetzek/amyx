@@ -1,5 +1,5 @@
 // The app shell: instance tabs, add/remove, presets, one page per instance (the declaration in
-// zynwidgets' DeclView, else GenericPage), a status line.
+// uniwidgets' DeclView, else GenericPage), a status line.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -55,7 +55,7 @@ ApplicationWindow {
                 model: app.pages
                 Item {
                     required property var modelData
-                    Loader {   // zynwidgets.standalone's WidgetPage (it ticks its controller itself)
+                    Loader {   // uniwidgets.standalone's WidgetPage (it ticks its controller itself)
                         anchors.fill: parent
                         active: modelData.hasDecl
                         source: modelData.hasDecl ? app.widgetPageUrl : ""

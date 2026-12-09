@@ -328,7 +328,7 @@ class BoardBackend(Backend):
 
 
 class BoardModel(BaseParamModel):
-    """One board slot as a zynwidgets.standalone ParamModel. Non-blocking: get()/monitors() read
+    """One board slot as a uniwidgets.standalone ParamModel. Non-blocking: get()/monitors() read
     BaseParamModel's values/mons caches, set()/note() queue to the backend's worker. What the board
     reports goes to changed() (inputs: values and the pages' processors) and mons (outputs)."""
 

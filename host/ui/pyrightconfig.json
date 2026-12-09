@@ -1,6 +1,6 @@
 {
   "include": ["amyx_ui"],
-  "extraPaths": ["../../../zynwidgets"],
+  "extraPaths": ["../../../uniwidgets", "../../../zynwidgets"],
   "pythonVersion": "3.11",
   "typeCheckingMode": "basic"
 }

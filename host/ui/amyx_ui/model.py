@@ -1,10 +1,11 @@
-"""zynwidgets.standalone (API 0.4) for the board backend, the jalv choice for host instances, and
+"""uniwidgets.standalone (API 0.4) for the board backend, the jalv choice for host instances, and
 the Backend interface (where instances run: the board here; host LV2 instances are
-zynwidgets.standalone.lv2's Lv2Model).
+uniwidgets.standalone.lv2's Lv2Model).
 
-zynwidgets is found on sys.path, else in ZYNWIDGETS_PATH, else in a checkout next to this
-repository (../zynwidgets) or ~/bastel/github/zynwidgets. Editors: ui/pyrightconfig.json lists the
-sibling checkout; elsewhere set PYTHONPATH=<zynwidgets checkout>."""
+uniwidgets (formerly zynwidgets) is found on sys.path, else in UNIWIDGETS_PATH (the old
+ZYNWIDGETS_PATH still works), else in a checkout next to this repository (../uniwidgets or
+../zynwidgets) or ~/bastel/github/{uniwidgets,zynwidgets}. Editors: ui/pyrightconfig.json lists the
+sibling checkout; elsewhere set PYTHONPATH=<uniwidgets checkout>."""
 
 import os
 import shutil
@@ -16,34 +17,36 @@ from typing import Optional
 _REPO = Path(__file__).resolve().parents[3]   # the amyx checkout
 
 
-def zynwidgets_candidates():
-    return [c for c in (os.environ.get("ZYNWIDGETS_PATH"), str(_REPO.parent / "zynwidgets"),
-                        str(Path.home() / "bastel/github/zynwidgets")) if c]
+def uniwidgets_candidates():
+    env = [os.environ.get("UNIWIDGETS_PATH"), os.environ.get("ZYNWIDGETS_PATH")]   # (the old name: fallback)
+    dirs = [str(base / name) for base in (_REPO.parent, Path.home() / "bastel/github")
+            for name in ("uniwidgets", "zynwidgets")]   # (the checkout may keep the old directory name)
+    return [c for c in env + dirs if c]
 
 
-def ensure_zynwidgets():
-    """Make zynwidgets importable (see the module doc); True if it is"""
+def ensure_uniwidgets():
+    """Make uniwidgets importable (see the module doc); True if it is"""
     try:
-        import zynwidgets  # noqa: F401
+        import uniwidgets  # noqa: F401
         return True
     except ImportError:
         pass
-    for c in zynwidgets_candidates():
-        if (Path(c) / "zynwidgets" / "__init__.py").exists():
+    for c in uniwidgets_candidates():
+        if (Path(c) / "uniwidgets" / "__init__.py").exists():
             sys.path.insert(0, c)
             try:
-                import zynwidgets  # noqa: F401
+                import uniwidgets  # noqa: F401
                 return True
             except ImportError:
                 sys.path.remove(c)
     return False
 
 
-if not ensure_zynwidgets():
-    raise ImportError("zynwidgets not found: set ZYNWIDGETS_PATH (or PYTHONPATH) to a zynwidgets checkout "
-                      f"(tried {', '.join(zynwidgets_candidates())})")
+if not ensure_uniwidgets():
+    raise ImportError("uniwidgets not found: set UNIWIDGETS_PATH (or PYTHONPATH) to a uniwidgets checkout "
+                      f"(tried {', '.join(uniwidgets_candidates())})")
 
-from zynwidgets.standalone import BaseParamModel, PortInfo, ports_from_ttl  # noqa: E402,F401
+from uniwidgets.standalone import BaseParamModel, PortInfo, ports_from_ttl  # noqa: E402,F401
 
 
 def _is_zynthian_jalv(path):
@@ -55,9 +58,9 @@ def _is_zynthian_jalv(path):
 
 
 def find_jalv(explicit=None):
-    """(path, is_zynthian_fork): explicit / ZW_JALV, else a zynthian jalv build next to this
+    """(path, is_zynthian_fork): explicit / UW_JALV (or the old ZW_JALV), else a zynthian jalv build next to this
     repository or in ~/bastel/github/jalv (build/), else the jalv on PATH"""
-    cands = [explicit, os.environ.get("ZW_JALV")]
+    cands = [explicit, os.environ.get("UW_JALV"), os.environ.get("ZW_JALV")]
     for root in (_REPO.parent / "jalv", Path.home() / "bastel/github/jalv", Path.home() / "src/jalv"):
         cands += [str(root / "build" / "jalv"), str(root / "builddir" / "jalv")]
     cands.append(shutil.which("jalv"))
@@ -86,4 +89,4 @@ class Backend(ABC):
         pass
 
 
-__all__ = ["BaseParamModel", "PortInfo", "ports_from_ttl", "Backend", "ensure_zynwidgets", "find_jalv", "Optional"]
+__all__ = ["BaseParamModel", "PortInfo", "ports_from_ttl", "Backend", "ensure_uniwidgets", "find_jalv", "Optional"]

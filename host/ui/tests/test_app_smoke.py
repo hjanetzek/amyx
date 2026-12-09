@@ -1,5 +1,5 @@
 """Headless smoke test: the app shell on the offscreen platform with the fake board: a declaration
-page (biquad_eq, when zynwidgets is there) and a generic page, values both ways, a screenshot."""
+page (biquad_eq, when uniwidgets is there) and a generic page, values both ways, a screenshot."""
 
 import time
 
@@ -19,8 +19,8 @@ def qapp():
     if a is None:
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Software)
         a = QGuiApplication([])
-        from zynwidgets import qt as zwqt
-        zwqt.register_qml()
+        from uniwidgets import qt as uwqt
+        uwqt.register_qml()
     return a
 
 
@@ -38,7 +38,7 @@ def test_shell(qapp, tmp_path, monkeypatch):
     shell = App(connect_board=False)
     shell.board = B.BoardBackend(FakeTransport(), poll_hz=50, status_period=0.1)
     engine = QQmlApplicationEngine()
-    from zynwidgets.standalone.qt import register_qml
+    from uniwidgets.standalone.qt import register_qml
     register_qml(engine)
     errors = []
     engine.warnings.connect(lambda ws: errors.extend(w.toString() for w in ws))

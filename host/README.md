@@ -14,7 +14,7 @@ measurements are in [`docs/plan.md`](../docs/plan.md) §4.
   modes, plugin tests, the ESP cross-check (`make esp-lint`) and the logue SDK unit adapter.
   See [dsp-host/README.md](dsp-host/README.md).
 - **examples/**: `amyx_play.cpp`, the template for an application.
-- **lv2/**: the per-plugin LV2 bundles (wrapper, offline host, tests). **ui/**: the zynwidgets
+- **lv2/**: the per-plugin LV2 bundles (wrapper, offline host, tests). **ui/**: the uniwidgets
   runner for board and host instances (Python, PySide6).
 - **linux/**: udev rule and WirePlumber rule. **phone/**: the s3ve3g bring-up script and its
   handoff notes.

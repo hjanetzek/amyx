@@ -14,7 +14,7 @@ host** for Linux, and brings the same DSP plugins to the desktop as LV2.
 - **host/**: Linux software. **libamyx** (C++ client: audio, MIDI, discovery, the SysEx control
   channel), **amyx-test** (test and control tool), **amyx-dsp** (the plugin harness: offline,
   real-time, benchmarks, checks, host ↔ board compare), the **LV2 bundles**, and a widget runner
-  (`ui/`, zynwidgets UIs for board and host instances).
+  (`ui/`, uniwidgets UIs for board and host instances).
 - **docs/**: [`usb_interface.md`](docs/usb_interface.md) (the device and its SysEx protocol),
   [`plan.md`](docs/plan.md) (design notes, measurements, history) and background notes.
 

@@ -6,7 +6,7 @@ Researched 2026-12-02. The plugins in question come from `~/bastel/github/plugin
 
 Ground rules:
 - An amyx port (`dsp/amyx_dsp.h`) gets the board, the Linux host harness, **LV2** (through
-  `host/lv2/amyx_lv2.c` + `lv2gen.cpp`) and the **zynwidgets/QML UI** (`host/ui/amyx_ui`) at once.
+  `host/lv2/amyx_lv2.c` + `lv2gen.cpp`) and the **uniwidgets/QML UI** (`host/ui/amyx_ui`) at once.
 - Code that can be bundled as GPL-3 is fine; such bundles are built as GPL-3. Only non-commercial
   licences (PolyForm-Noncommercial, the LXR02 Open licence) can't be bundled that way.
 - ESP32-S3 budget: 160k cycles per 32-frame block per core (48 kHz). For comparison, macro_osc
@@ -84,8 +84,8 @@ exist as LV2; for those an MPC port adds only a skin.
 
 | Route | Effort | Keeps the look | Notes |
 |---|---|---|---|
-| `layout.conf` / `ui.json` → **zynwidgets declarations** | 2–3 days (converter) | no | tab → page; `qlinks` 4-key column → group of 4 (zynwidgets uses 4 too); knob/slider/toggle/enum/stepper/readout map directly; `when=` → conditional build; order from position clustering. `ui.json` maps even more directly. |
-| **Generic QML "image panel" renderer** reading `layout.conf` | 3–5 days | yes | absolute positions scaled from 1280×628, background `Image` plus filmstrip frames, keys bound to LV2 symbols through the zynwidgets `ParamModel`. Reusable for other image skins (BAZZLINE's `tools/panel.py` tables fit too). |
+| `layout.conf` / `ui.json` → **uniwidgets declarations** | 2–3 days (converter) | no | tab → page; `qlinks` 4-key column → group of 4 (uniwidgets uses 4 too); knob/slider/toggle/enum/stepper/readout map directly; `when=` → conditional build; order from position clustering. `ui.json` maps even more directly. |
+| **Generic QML "image panel" renderer** reading `layout.conf` | 3–5 days | yes | absolute positions scaled from 1280×628, background `Image` plus filmstrip frames, keys bound to LV2 symbols through the uniwidgets `ParamModel`. Reusable for other image skins (BAZZLINE's `tools/panel.py` tables fit too). |
 
 Reusable from the descriptions: positions, labels, groupings, Q-Link pages, `when=` mode logic, theme
 colours, and parameter ranges and options. The graphics licence is per plugin.
@@ -101,7 +101,7 @@ airwindows needs a double → float conversion first, which changes its sound sl
 ## Recommendation
 1. **Route A** (Akai SDK adapter), tested with StereoDelay.
 2. **Route C** for a small catalog effect (e.g. Poli-Saturator, Poli-Q or a bitcrusher), plus the
-   `layout.conf` → zynwidgets converter.
+   `layout.conf` → uniwidgets converter.
 3. **BAZZLINE `bazz_voice`** (route C) as the first instrument.
 4. Route B or D only for a specific engine that justifies it. Skip whatever already exists as LV2 or
    natively in amyx (MI, logue).

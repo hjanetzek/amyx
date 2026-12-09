@@ -1,12 +1,12 @@
 """The app shell: amyx DSP plugins on the AMYboard (SysEx) and as host LV2 instances (jalv,
-zynwidgets.standalone.lv2), one widget page each.
+uniwidgets.standalone.lv2), one widget page each.
 
     python3 -m amyx_ui [--board SEL] [--theme tk|classic|enterprise] [--add PLUGIN[@core=1,measure=1]]...
                            [--host PLUGIN]... [--jalv PATH]
 
-Each page is the plugin's zynwidgets declaration in a WidgetPage (zynwidgets.standalone) when one
-exists, else a generic list of the ports. zynwidgets: see model.py (ZYNWIDGETS_PATH). Host
-monitors need zynthian's jalv fork (ZW_JALV / --jalv; the status line warns on stock jalv)."""
+Each page is the plugin's uniwidgets declaration in a WidgetPage (uniwidgets.standalone) when one
+exists, else a generic list of the ports. uniwidgets: see model.py (UNIWIDGETS_PATH). Host
+monitors need zynthian's jalv fork (UW_JALV / --jalv; the status line warns on stock jalv)."""
 
 import argparse
 import sys
@@ -18,12 +18,12 @@ from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from zynwidgets.standalone import WidgetController
+    from uniwidgets.standalone import WidgetController
 
     from .board import BoardBackend
 
 from .model import find_jalv
-from . import zwadapter
+from . import uwadapter
 QML_DIR = __import__("pathlib").Path(__file__).resolve().parent / "qml"
 
 
@@ -38,7 +38,7 @@ class Page(QObject):
         self.backend_name = backend_name
         self.ctl: Optional["WidgetController"] = None
         try:
-            self.ctl = zwadapter.controller_for(model)
+            self.ctl = uwadapter.controller_for(model)
         except Exception:
             traceback.print_exc()
         self._rev = 0
@@ -62,7 +62,7 @@ class Page(QObject):
 
     @Property(QObject, notify=changed)
     def controller(self):
-        """The WidgetController (zynwidgets.standalone: for WidgetPage, which ticks it itself)"""
+        """The WidgetController (uniwidgets.standalone: for WidgetPage, which ticks it itself)"""
         return self.ctl
 
     @Property(list, notify=changed)
@@ -143,7 +143,7 @@ class App(QObject):
         # its monitor output is wrong (meters, model_active)
         self.jalv, self.jalv_fork = find_jalv(jalv)
         self.jalv_note = ("" if self.jalv is None or self.jalv_fork else
-                          f"host monitors unreliable: {self.jalv} is stock jalv (set ZW_JALV/--jalv to zynthian's jalv)")
+                          f"host monitors unreliable: {self.jalv} is stock jalv (set UW_JALV/--jalv to zynthian's jalv)")
         if self.jalv is None:
             self.jalv_note = "no jalv: host instances unavailable"
         self._pages = []
@@ -189,7 +189,7 @@ class App(QObject):
 
     @Property(str, constant=True)
     def widgetPageUrl(self):
-        from zynwidgets.standalone import qt as zsqt
+        from uniwidgets.standalone import qt as zsqt
         return QUrl.fromLocalFile(str(zsqt.WIDGET_PAGE)).toString()
 
     @Property(str, constant=True)
@@ -228,12 +228,12 @@ class App(QObject):
 
     @Slot(str)
     def addHost(self, plugin):
-        """The same plugin as a host LV2 instance (zynwidgets.standalone.lv2: jalv on JACK), from our
+        """The same plugin as a host LV2 instance (uniwidgets.standalone.lv2: jalv on JACK), from our
         generated bundle when found, else by URI on the LV2 path. Off the GUI thread (jalv start)"""
         if self.jalv is None:
             self._set_status(self.jalv_note)
             return
-        from zynwidgets.standalone import lv2
+        from uniwidgets.standalone import lv2
         from .board import URI_BASE, base_name, find_bundle
         target = find_bundle(plugin) or URI_BASE + base_name(plugin)
         self._set_status(f"starting jalv for {target} ...")
@@ -307,7 +307,7 @@ def main(argv=None):
     ap.add_argument("--theme", default="enterprise")
     ap.add_argument("--add", action="append", default=[], help="PLUGIN[@opt=v,...] to load on the board")
     ap.add_argument("--host", action="append", default=[], help="PLUGIN to start as a host LV2 instance (jalv)")
-    ap.add_argument("--jalv", default=None, help="the jalv binary for host instances (default: ZW_JALV, a zynthian "
+    ap.add_argument("--jalv", default=None, help="the jalv binary for host instances (default: UW_JALV, a zynthian "
                     "jalv build, the jalv on PATH)")
     ap.add_argument("--quit-after", type=float, default=0, help="seconds (smoke tests)")
     ap.add_argument("--shot", default="", help="save a screenshot of each tab before quitting (PATH prefix)")
@@ -317,7 +317,7 @@ def main(argv=None):
     from PySide6.QtQml import QQmlApplicationEngine
     app = QGuiApplication(sys.argv[:1])
     engine = QQmlApplicationEngine()
-    from zynwidgets.standalone.qt import register_qml
+    from uniwidgets.standalone.qt import register_qml
     register_qml(engine)
     shell = App(a.board, connect_board=not a.no_board, theme=a.theme, jalv=a.jalv)
     for spec in a.add:
