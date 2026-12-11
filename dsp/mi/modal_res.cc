@@ -863,9 +863,17 @@ void process_mix(void *mem, amyx_dsp_io_t *io, float *const *const *scratch, con
         }
         // Apply limiter to string output.
         P.limiter_.Process(out, aux, size, rings::Part::model_gains_[P.model_]);
-        if (c.mono)
-            for (size_t k = 0; k < kChunk; k++)
-                out[k] = aux[k] = out[k] + aux[k];
+        if (c.mono) {
+            // the sum of the module's two outputs; String+Reverb's aux was inverted above (its EVEN
+            // output), so there the sum is out - aux: at position 0.5 the dry string is the same on
+            // both sides and out + aux cancelled it, leaving only the reverb's L/R difference (1.2.1)
+            if (P.model_ == rings::RESONATOR_MODEL_STRING_AND_REVERB)
+                for (size_t k = 0; k < kChunk; k++)
+                    out[k] = aux[k] = out[k] - aux[k];
+            else
+                for (size_t k = 0; k < kChunk; k++)
+                    out[k] = aux[k] = out[k] + aux[k];
+        }
         if (c.fade) {
             for (size_t k = 0; k < kChunk; k++) {
                 float gi = c.g0 + (c.g1 - c.g0) * (float)k / (float)kChunk;
@@ -956,14 +964,17 @@ void set_param(void *mem, uint32_t i, float v)
     if (i != P_MODEL && i != P_POLY)
         return;
     int m = (int)s->p[P_MODEL], po = (int)s->p[P_POLY];
+#ifdef AMYX_MODAL_RES_NO_REVERB
+    // no reverb RAM: String+Reverb plays as String. Mapped before the compare (target_model holds
+    // the mapped model): else every further model/polyphony write while 5 is selected requested a
+    // new configuration (single Part: a fade-out each time) (1.2.1)
+    if (m == rings::RESONATOR_MODEL_STRING_AND_REVERB)
+        m = rings::RESONATOR_MODEL_STRING;
+#endif
     if (m == s->target_model && po == s->target_poly)
         return;
     s->target_model = m;
     s->target_poly = po;
-#ifdef AMYX_MODAL_RES_NO_REVERB
-    if (m == rings::RESONATOR_MODEL_STRING_AND_REVERB)
-        m = s->target_model = rings::RESONATOR_MODEL_STRING;   // no reverb RAM: String+Reverb plays as String
-#endif
     if (kNumParts == 1) {   // single Part: fade out and reconfigure in place (request handles the states)
         if (m != s->active_model || po != s->active_poly || s->pending)
             request(s);
@@ -1099,7 +1110,8 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); runs at the host's "
     "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010200u,   // 1.2: note filter / string LFOs at the chunk rate (were 1.5x fast), the host's
+    0x010201u,   // 1.2.1: stereo=mono no longer cancels String+Reverb (out - aux); NO_REVERB: model 5
+                 // writes compare the mapped model (no repeated swaps/fades). 1.2: note filter / string LFOs at the chunk rate (were 1.5x fast), the host's
                  // sample rate (44.1 kHz no longer retuned), swaps by frames; 1.1: API v6 parts,
                  // per-voice RNG streams
     AMYX_DSP_CAT_MODFX,

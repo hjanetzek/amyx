@@ -368,6 +368,15 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.2.1** (fixes found by MicroDexed-touch, which vendors modal_res): `stereo` = mono
+no longer cancels String+Reverb (model 5) -- its aux is inverted after the reverb (the module's
+EVEN output), so the mono sum there is `out - aux`; at position 0.5 `out + aux` left only the
+reverb's L/R difference. With `AMYX_MODAL_RES_NO_REVERB`, model 5 is mapped to String before the
+compare with the last request, so re-writing model/polyphony while 5 is selected no longer
+requests a new configuration (with `AMYX_MODAL_RES_SINGLE_PART`: a fade-out each time). The
+small-host builds are tested as such: `modal_res_variant_{default,no_reverb,single_part,both}`
+(ctest; tests/modal_res_variants.cpp, unprefixed as a small host compiles it).
+
 **modal_res 1.2.**
 - **Chunk-rate constants:** the note filter and the string LFOs run at the 16-frame chunk rate
   (`AMYX_RINGS_CHUNK` in `mi_prepare.py`). The module derives them from its 24-frame calls, so
