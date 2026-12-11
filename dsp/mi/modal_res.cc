@@ -347,7 +347,10 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     s->publish_deferred = false;
     s->rv_clear_part = -1;
     s->rv_clear_pos = 0;
-    rings::kSampleRate = sr;   // before anything derives from it (strummer, Part, filters)
+    // before anything derives from it (strummer, Part, filters). Process-wide (all instances share
+    // one rate): write only on a change, so creating another instance doesn't race the reads of
+    // instances rendering on other threads (MicroDexed-touch's slots).
+    if (rings::kSampleRate != sr) rings::kSampleRate = sr;
     s->rng_g = 0x21;           // stmlib's Random::rng_state_ at boot (random.cc): as before
     s->strummer.Init(0.01f, rings::kSampleRate / kChunk);
     for (int i = 0; i < P_N; i++)
