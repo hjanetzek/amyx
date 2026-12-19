@@ -200,6 +200,7 @@ struct St {
     uint8_t notes[16];
     int nnotes;
     float bend;
+    float pbend;                         // note_mode poly: the global bend every voice follows (smoothed)
     bool strum_pending;
     // note_mode poly: note-ons waiting for their strum (one per chunk), the newest strummed note,
     // the velocity each voice was strummed with (per Part)
@@ -498,6 +499,7 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     s->in_level = 0.0f;
     s->nnotes = 0;
     s->bend = 0.0f;
+    s->pbend = 0.0f;
     s->strum_pending = false;
     s->qh = s->qt = 0;
     s->poly_note = 60.0f;
@@ -544,7 +546,7 @@ void plan_chunk(St *s, ChunkPlan &c)
             qstrum = true;
         }
         ps.strum = qstrum;
-        ps.note = s->poly_note + s->bend;
+        ps.note = s->poly_note;   // the global bend: every voice, below (1.3.1)
     } else {
         ps.strum = !onsets && s->strum_pending;
         ps.note = (s->nnotes ? (float)s->notes[s->nnotes - 1] : 60.0f) + s->bend;
@@ -630,6 +632,15 @@ void plan_chunk(St *s, ChunkPlan &c)
     for (int v = 0; v < rings::kMaxPolyphony; v++) {
         c.note[v] = P.note_[v];
         c.vel[v] = s->vvel[c.part][v];
+    }
+    // note_mode poly: the global pitch bend moves every sounding voice (1.2/1.3.0 latched it into
+    // the strummed voice only); smoothed per chunk like the per-note expression
+    if (poly) {
+        float d = s->bend - s->pbend;
+        s->pbend = std::fabs(d) < 1e-5f ? s->bend : s->pbend + d * kXSmooth;
+        if (s->pbend != 0.0f)
+            for (int v = 0; v < rings::kMaxPolyphony; v++)
+                c.note[v] += s->pbend;
     }
     // the output stage's decisions (render_chunk after Part::Process)
     float g = s->p[P_LEVEL];
@@ -1385,7 +1396,8 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); runs at the host's "
     "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010300u,   // 1.3: API v9 per-note events (MPE through the hosts): per-voice tuning, pressure,
+    0x010301u,   // 1.3.1: note_mode poly: the global pitch bend moves every voice (was: the strummed one).
+                 // 1.3: API v9 per-note events (MPE through the hosts): per-voice tuning, pressure,
                  // brightness, release, volume; note_mode poly steals predictably (oldest released,
                  // then oldest held). 1.2.1: stereo=mono no longer cancels String+Reverb (out - aux); NO_REVERB: model 5
                  // writes compare the mapped model (no repeated swaps/fades). 1.2: note filter / string LFOs at the chunk rate (were 1.5x fast), the host's

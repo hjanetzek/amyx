@@ -373,6 +373,11 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.3.1:** in note_mode poly the global pitch bend (plain MIDI, the MPE master
+channel) moves every sounding voice, smoothed per chunk like the per-note expression; 1.2/1.3.0
+latched it into the voice being strummed (the older voices kept the bend of their strike).
+Mono note_mode is unchanged.
+
 **modal_res 1.3 (API v9 per-note expression, MPE).** Notes carry ids; each voice keeps its note's
 expression, smoothed per 16-frame chunk (~2 ms) in its own part (split == serial, bit-exact;
 `amyx-mpe-test` also runs the parts on two threads, for TSan):

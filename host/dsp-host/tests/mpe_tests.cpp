@@ -489,6 +489,43 @@ static void test_modal_res(const amyx_dsp_plugin_t *P)
               released ? "stealing: C takes the released B's voice; held A keeps its voice"
                        : "stealing: all held -> C takes the oldest held (A's voice: A's expression has no voice)");
     }
+    // note_mode poly: the global bend (pitch_bend: the master channel, plain MIDI) moves every
+    // sounding voice, not only the newest (1.3.1). C3 and G3 held, +12: no C3 left, C4 there
+    {
+        auto render = [&](float bend, std::vector<float> &l) {
+            Inst x(P);
+            poly_setup(x);
+            x.set("damping", 0.95f);
+            amyx_dsp_note_t c3 = note(1, 48), g3 = note(2, 55);
+            P->note_on_ex(x.mem, &c3);
+            x.run(10);
+            P->note_on_ex(x.mem, &g3);
+            x.run(10);
+            P->pitch_bend(x.mem, bend);
+            x.run(100);
+            std::vector<float> tr;
+            x.run(256, 0, &tr);
+            for (size_t b = 0; b < tr.size(); b += 2 * kN)   // left channel only
+                l.insert(l.end(), tr.begin() + (long)b, tr.begin() + (long)(b + kN));
+        };
+        std::vector<float> a, b;
+        render(0.0f, a);
+        render(12.0f, b);
+        auto g = [&](const std::vector<float> &l, double hz) {
+            double w = 2.0 * M_PI * hz / kSr, c = 2.0 * std::cos(w), s1 = 0, s2 = 0;
+            for (float v : l) {
+                double s0 = v + c * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            return s1 * s1 + s2 * s2 - c * s1 * s2;
+        };
+        double c3a = g(a, 130.81), c3b = g(b, 130.81), c4b = g(b, 261.63);
+        char d[160];
+        snprintf(d, sizeof d, "poly: a global bend of +12 moves both held voices (C3 energy %.3g -> %.3g, C4 %.3g)", c3a,
+                 c3b, c4b);
+        check(c3b < 0.01 * c3a && c4b > 0.1 * c3a, d);
+    }
     // unknown ids and kinds are ignored
     {
         std::vector<float> a, b;
