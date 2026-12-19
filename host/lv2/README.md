@@ -109,6 +109,12 @@ The wrapper behaves like the board's slot host:
 - The plugin always processes blocks of 32 frames, the board's block size (smaller if the
   host's `bufsz:maxBlockLength` is smaller). The blocks lie on a 32-frame grid that runs
   across `run()` calls.
+- MIDI: plugins with the API v9 per-note events (modal_res 1.3) get it through the MPE translator
+  (`dsp/mpe/amyx_mpe.h`, the same as the board's `mpe=1` forwarding): MPE zones from the MPE
+  Configuration Message, before it a lower zone with 15 members, so a plain keyboard on channel
+  1 plays as before; member channels 2..16: bend -> the note's tuning (+-48 semitones), pressure,
+  CC 74 -> brightness; poly aftertouch -> the key's pressure. The master channel's bend uses
+  the `bend_range` port.
 - MIDI and time events apply at the start of the first block at or after their frame. That
   is the board's MIDI timing: at most 0.67 ms late at 48 kHz. Control port changes apply at
   the first block start in the period. Events after a period's last block start are queued

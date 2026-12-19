@@ -75,13 +75,15 @@ typedef struct dsp_split {
 enum { DSP_SH_C0 = 0, DSP_SH_PART, DSP_SH_MIX, DSP_SH_WAIT };
 
 enum { SL_EMPTY = 0, SL_LOADING, SL_ACTIVE, SL_RETIRING, SL_RETIRED };
-enum { EV_PARAM = 0, EV_MIDI, EV_NOTE_ON, EV_NOTE_OFF, EV_ALL_OFF, EV_BEND, EV_TEMPO, EV_PRESET, EV_RESET };
+enum { EV_PARAM = 0, EV_MIDI, EV_NOTE_ON, EV_NOTE_OFF, EV_ALL_OFF, EV_BEND, EV_TEMPO, EV_PRESET, EV_RESET,
+       EV_NOTE_ON_EX, EV_NOTE_OFF_EX, EV_NOTE_EXPR };   // API v9: b[0] key, b[1] channel, id; EXPR: idx kind
 
 typedef struct {
     uint8_t kind, len;
     uint8_t b[3];
     uint16_t idx;
     float v;
+    int32_t id;               // API v9 note id
 } dsp_ev_t;
 
 typedef struct {
@@ -92,6 +94,13 @@ typedef struct {
     uint8_t par;              // inline: parallel
     uint8_t fwd;              // cable-0 notes/bend/clock/raw MIDI -> this slot
     uint8_t fwd_ch;           // forward only this MIDI channel (1..16), 0 = all
+    // API v9 plugins (note_on_ex): forwarded MIDI goes through the MPE translator (dsp/mpe), run
+    // by the MIDI task; allocated (PSRAM) at the first such load and kept. mpe_want: 1 = MPE zones
+    // (D A/D F mpe=1; the channel filter is then off), 0 = plain MIDI; mpe_reinit: control asks
+    // the MIDI task to re-initialize it
+    struct amyx_mpe_s *mpe;
+    uint8_t mpe_want;
+    volatile uint8_t mpe_reinit;
     volatile uint8_t bypass;  // requested by control
     volatile uint8_t autob;   // auto-bypassed (overruns / misses)
     float fade;               // executing thread: 0..1 wet gain

@@ -123,6 +123,7 @@ struct DspSlot {
     std::string plugin, category, mode, state;   // mode ser|par; state on|loading|retiring
     int core = 1;                  // 1 = inline (audio task), 0 = core-0 worker (+1 block latency)
     bool bypass = false, auto_bypassed = false, forward = false;
+    int mpe = -1;                  // API v9 plugins: 1 MPE zones, 0 plain MIDI; -1 = not a v9 plugin
     double est = 0, mean = 0, max = 0;           // % of the block's cycle budget
     unsigned long overruns = 0, misses = 0, auto_count = 0, queue_drops = 0;
     // voice-parallel split (4i; empty split = not a split slot): est = core 1's admitted share
@@ -228,8 +229,9 @@ class Control {
     // core: 1 inline, 0 worker, -1 = the plugin's profile (inline without one)
     // measure: profiling load (D A measure=1): admission ignores the profile and uses only the
     // load-time noise estimate; worker limit 100 % of a block. The slot shows profiling=1 in D S.
+    // mpe: API v9 plugins only: the forwarded MIDI through MPE zones (D A mpe=1; all channels)
     std::string dsp_load(int slot, const std::string &plugin, int core = -1, bool parallel = false, bool forward = false,
-                         const std::string &init = "", bool measure = false);
+                         const std::string &init = "", bool measure = false, bool mpe = false);
     void dsp_unload(int slot);
     KeyValues dsp_set(int slot, const std::string &param, double value);   // returns all values ("v|text")
     // all values ("v|text"); meters: plus "@in_l", "@in_r", "@out_l", "@out_r" in dBFS (peak, held
@@ -240,7 +242,9 @@ class Control {
     std::vector<std::string> dsp_enum(const std::string &plugin, const std::string &param, int *from = nullptr,
                                       bool *truncated = nullptr);
     void dsp_bypass(int slot, bool on);               // off also clears an auto-bypass
-    void dsp_forward(int slot, bool on, int channel = 0);   // cable-0 notes/bend/clock/MIDI -> slot (channel 0 = all)
+    // cable-0 notes/bend/clock/MIDI -> slot (channel 0 = all); mpe (API v9 plugins): -1 = unchanged,
+    // 0 = plain MIDI (synthesized note ids), 1 = MPE zones (D F ... mpe=1; the channel filter is off)
+    void dsp_forward(int slot, bool on, int channel = 0, int mpe = -1);
     void dsp_preset(int slot, int preset);
     void dsp_reset(int slot);                         // clear tails
     // "src=cc|nrpn|pb|cv0|cv1,ch=0..16,num=N,slot=S,param=P[,lo=..,hi=..,curve=lin|log|sq]" -> map index

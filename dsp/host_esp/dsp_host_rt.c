@@ -196,6 +196,14 @@ static void drain(dsp_slot_t *s, uint64_t drain_frame) {   // drain_frame: io->f
             case EV_NOTE_OFF: if (p->note_off) p->note_off(s->mem, e.b[0]); break;
             case EV_ALL_OFF: if (p->all_notes_off) p->all_notes_off(s->mem); break;
             case EV_BEND: if (p->pitch_bend) p->pitch_bend(s->mem, e.v); break;
+            case EV_NOTE_ON_EX:
+            case EV_NOTE_OFF_EX: {   // API v9
+                amyx_dsp_note_t nt = { e.id, e.b[0], e.b[1], e.v };
+                if (e.kind == EV_NOTE_ON_EX) { if (p->note_on_ex) p->note_on_ex(s->mem, &nt); }
+                else if (p->note_off_ex) p->note_off_ex(s->mem, &nt);
+                break;
+            }
+            case EV_NOTE_EXPR: if (p->note_expr) p->note_expr(s->mem, e.id, e.idx, e.v); break;
             case EV_TEMPO: if (p->tempo) p->tempo(s->mem, e.v); break;
             case EV_PRESET: if (p->load_preset) p->load_preset(s->mem, e.idx); break;
             case EV_RESET:

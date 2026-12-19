@@ -566,7 +566,7 @@ static void print_dsp_status(const amyx::DspStatus &st)
         }
         printf("  slot %d  %-12s %-8s core %d %s %-8s%s%s%s  est %5.2f%%  mean %5.2f%%  max %5.2f%%  over %lu  miss %lu  auto %lu\n",
                s.index, s.plugin.c_str(), s.category.c_str(), s.core, s.mode.c_str(), s.state.c_str(),
-               s.bypass ? " bypass" : "", s.auto_bypassed ? " AUTO-BYPASSED" : "", s.forward ? " fwd" : "", s.est,
+               s.bypass ? " bypass" : "", s.auto_bypassed ? " AUTO-BYPASSED" : "", s.forward ? (s.mpe == 1 ? " fwd mpe" : " fwd") : "", s.est,
                s.mean, s.max, s.overruns, s.misses, s.auto_count);
         auto f = [&](const char *k) { auto it = s.raw.find(k); return it == s.raw.end() ? std::string() : it->second; };
         if (!f("swap_blocks").empty() && f("swap_blocks") != "0")   // API v4 background preparation
@@ -586,7 +586,7 @@ static int cmd_dsp(Args &a)
 {
     Common c(a);
     int core = a.geti("core", -1);   // -1: the plugin's profile
-    bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset"), meas = a.has("measure");
+    bool par = a.has("parallel"), fwd = a.has("fwd"), reset = a.has("reset"), meas = a.has("measure"), mpe = a.has("mpe");
     std::string out_opt = a.get("out", "capture.wav");   // dsp capture
     int timeout_s = a.geti("timeout", 0);               // dsp raw / capture
     if (!a.check("dsp") || !c.ok)
@@ -706,7 +706,7 @@ static int cmd_dsp(Args &a)
         std::string init;   // further positionals: <param>=<value>
         for (size_t i = 4; i < a.pos.size(); i++)
             init += (init.empty() ? "" : " ") + a.pos[i];
-        printf("  %s\n", ctl.dsp_load(atoi(arg(2).c_str()), arg(3), core, par, fwd, init, meas).c_str());
+        printf("  %s\n", ctl.dsp_load(atoi(arg(2).c_str()), arg(3), core, par, fwd, init, meas, mpe).c_str());
         return 0;
     }
     if (sub == "unload" && a.pos.size() == 3) {
@@ -723,7 +723,7 @@ static int cmd_dsp(Args &a)
     if ((sub == "bypass" || sub == "forward" || sub == "preset") && (a.pos.size() == 4 || (sub == "forward" && a.pos.size() == 5))) {
         int slot = atoi(arg(2).c_str());
         if (sub == "bypass") ctl.dsp_bypass(slot, onoff(arg(3)));
-        else if (sub == "forward") ctl.dsp_forward(slot, onoff(arg(3)), a.pos.size() == 5 ? atoi(arg(4).c_str()) : 0);
+        else if (sub == "forward") ctl.dsp_forward(slot, onoff(arg(3)), a.pos.size() == 5 ? atoi(arg(4).c_str()) : 0, mpe ? 1 : -1);
         else ctl.dsp_preset(slot, atoi(arg(3).c_str()));
         print_dsp_status(ctl.dsp_status());
         return 0;
@@ -782,7 +782,7 @@ static int cmd_dsp(Args &a)
         return 0;
     }
     fprintf(stderr, "dsp list | info <plugin> | status | load <slot> <plugin> [<param>=<v>...] [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
-                    "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] |\n"
+                    "    unload <slot> | set <slot> <param> <value> | get <slot> | bypass <slot> on|off | forward <slot> on|off [ch] [--mpe] |\n"
                     "    preset <slot> <n> | reset <slot> | map \"src=cc,ch=1,num=7,slot=0,param=gain[,lo=,hi=,curve=]\" |\n"
                     "    maps | unmap <i|all> | opt [cap=src|dac] [bend=<st>] [tempo=<bpm>] [wdelay=1|2|auto] [split=on|off] | stats-reset |\n"
                     "    cycles [slot] [--reset]\n");
@@ -1899,7 +1899,7 @@ static void usage()
         "            calibrate-in auto [<ch>] | manual <ch> | point <ch> <0|1> <volts> [--save] | read [--seconds N]\n"
         "  midi-route [din_to_synth=0|1] [amy_to_din=0|1]   TRS MIDI routing (SysEx M; not stored)\n"
         "  dsp       profile <plugin>|--all [--write|--check] [--seconds N]   (runs amyx-dsp profile: 4g)\n"
-        "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] [--measure] |\n"
+        "  dsp       list | info <plugin> | status | load <slot> <plugin> [--core 0|1] [--parallel] [--fwd] [--measure] [--mpe] |\n"
         "            unload | set <slot> <param> <v> | get | bypass|forward <slot> on|off | preset | reset |\n"
         "            map \"<kv>\" | maps | unmap <i|all> | opt [cap=src|dac bend= tempo=] | stats-reset   (native firmware)\n"
         "  ctl-stress [--clients N] [--seconds N]            concurrent control clients (request ids)\n"
@@ -1955,7 +1955,7 @@ int main(int argc, char **argv)
     Args a(argc - 1, argv + 1,
            {"all", "no-query", "no-sdl", "rtaudio", "rtmidi", "reset", "raw", "cv", "save", "wait", "tone", "silence34",
             "no-capture", "no-playback", "no-control", "duplex", "split", "digital", "keep-config", "plain", "verbose",
-            "parallel", "fwd", "measure",
+            "parallel", "fwd", "measure", "mpe",
             "help"});
     try {
         if (cmd == "list") return cmd_list(a);

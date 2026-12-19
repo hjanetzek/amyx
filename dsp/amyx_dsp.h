@@ -20,12 +20,13 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 8u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+#define AMYX_DSP_API_VERSION 9u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
                                   // 4: background; 5: get_param, bus masks, param groups, latency;
                                   // 6: voice-parallel parts (num_parts, process_part, process_mix)
                                   // 7: swap_frames, is_silent, bus_in_now
                                   // 8: param_info (labels, short labels, scale points)
-// Hosts must accept api_version 2..8 for plugins they did not build themselves (the dlopen
+                                  // 9: per-note events (note_on_ex, note_off_ex, note_expr; CLAP-shaped)
+// Hosts must accept api_version 2..9 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
 //   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
@@ -35,6 +36,7 @@ extern "C" {
 //           `process_mix` appended to the descriptor
 //   6 -> 7: `swap_frames`, `is_silent`, `bus_in_now` appended to the descriptor
 //   7 -> 8: `param_info` appended to the descriptor (amyx_dsp_param_t unchanged)
+//   8 -> 9: `note_on_ex`, `note_off_ex`, `note_expr` appended to the descriptor
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -119,6 +121,37 @@ typedef struct {
 #define AMYX_DSP_PARAM_CV       (1u << 3)   // only meaningful with the board's CV inputs (e.g. a
                                             // CV destination); hosts without CV (LV2) give it no
                                             // control and leave it at its default
+
+// ---- Per-note events (API v9) -------------------------------------------------
+// Shaped like CLAP's note events (clap_event_note_t, clap_event_note_expression_t), so a CLAP front
+// end maps them 1:1. Hosts translate MPE (and plain MIDI) into these; a plugin never sees MPE.
+//   - note_id: unique per sounding note, from note_on_ex until note_off_ex (and the plugin's
+//     release tail; a host never reuses an id while the note may still sound). A host without
+//     its own ids (plain MIDI) synthesizes them. -1 in note_expr = every voice (global).
+//   - key 0..127, channel 0..15 (the MIDI channel the note came from; informational: per-note
+//     expression arrives through note_expr, never as channel messages).
+//   - velocity 0..1: the strike velocity in note_on_ex, the release velocity in note_off_ex
+//     (0.5 when the source has none).
+// Events apply at block boundaries, like every other event and control call. The plugin owns
+// voice allocation and stealing (note_ids say which voice an event belongs to; a note_expr or
+// note_off_ex for an id it no longer has is ignored).
+typedef struct {
+    int32_t note_id;
+    uint8_t key, channel;
+    float velocity;
+} amyx_dsp_note_t;
+
+// note_expr kinds = CLAP_NOTE_EXPRESSION_* (same order and value ranges)
+enum amyx_dsp_note_expr {
+    AMYX_DSP_NOTE_EXPR_VOLUME = 0,     // linear gain, 0..4 (1 = unchanged)
+    AMYX_DSP_NOTE_EXPR_PAN,            // 0 (left) .. 1 (right), 0.5 = center
+    AMYX_DSP_NOTE_EXPR_TUNING,         // semitones, -120..120 (MPE pitch bend lands here)
+    AMYX_DSP_NOTE_EXPR_VIBRATO,        // 0..1
+    AMYX_DSP_NOTE_EXPR_EXPRESSION,     // 0..1
+    AMYX_DSP_NOTE_EXPR_BRIGHTNESS,     // 0..1 (MPE CC74), 0.5 = neutral before the first value
+    AMYX_DSP_NOTE_EXPR_PRESSURE,       // 0..1 (MPE channel pressure, poly aftertouch)
+    AMYX_DSP_NOTE_EXPR_N
+};
 
 // ---- Memory -----------------------------------------------------------------
 // A plugin never allocates. The host asks for sizes, then provides two zeroed,
@@ -333,6 +366,19 @@ typedef struct amyx_dsp_plugin {
     // param_info: NULL, or num_params entries in params[] order (amyx_dsp_param_info_t above);
     //   an entry may leave any field NULL/0.
     const amyx_dsp_param_info_t *param_info;
+
+    // ---- API v9 (optional; NULL = not provided): per-note events, see amyx_dsp_note_t ----
+    // A host calls the _ex events when the plugin has them, else note_on/note_off (the per-note
+    // expression is then dropped, or folded into pitch_bend/midi for a global note_id -1).
+    // A plugin with the _ex events still keeps note_on/note_off for v2..v8 hosts.
+    void (*note_on_ex)(void *mem, const amyx_dsp_note_t *note);
+    void (*note_off_ex)(void *mem, const amyx_dsp_note_t *note);
+    // value in the kind's range (enum amyx_dsp_note_expr); note_id -1 = every voice. Unknown kinds
+    // are ignored. Plugins smooth the values themselves, as parameters.
+    void (*note_expr)(void *mem, int32_t note_id, uint32_t expr, float value);
+    // Reserved for API v10 (per-note parameter modulation, CLAP's param_mod with a note_id):
+    //   void (*param_mod)(void *mem, int32_t note_id, uint32_t param, float amount);
+    // not part of v9: v10 appends it here.
 } amyx_dsp_plugin_t;
 
 // the v8 info of param k, or NULL (older descriptors, no table)

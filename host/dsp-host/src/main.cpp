@@ -58,6 +58,7 @@ struct Opts {
     uint32_t n = 32;
     double tail = 0, seconds = 0, warm = 0;
     float bend = 2.0f;
+    int mpe = 1;                   // API v9 plugins: MPE zones (1) or plain MIDI (0)
     bool s16 = false, f32 = true, self_test = false, denormal = false, verbose = false;
     unsigned frames = 128, periods = 2, out_channels = 0;
     int rt = 70, midi_ch = 0;
@@ -109,7 +110,8 @@ static void usage()
         "  --dry OUT=IN,..     dry pre-fill (default dac_l=usb1,dac_r=usb2,usb_in1=adc_l,usb_in2=adc_r)\n"
         "  --tail S            run S seconds past the input   --s16  quantize I/O to S16 like the board\n"
         "  --split on|off      API v6 parts: split (default) or process()   --parts-threads 2  parts on 2 threads\n"
-        "  --pcm16             write PCM16 instead of float32  --bend-range ST  --tempo BPM  --midi-ch C\n",
+        "  --pcm16             write PCM16 instead of float32  --bend-range ST  --tempo BPM  --midi-ch C\n"
+        "  --mpe 0|1           API v9 plugins: MPE zones (1, default: lower zone, 15 members) or plain MIDI\n",
         AMYX_DSP_API_VERSION);
 }
 
@@ -140,6 +142,7 @@ static Opts parse(int argc, char **argv)
         else if (a == "--s16") o.s16 = true;
         else if (a == "--pcm16") o.f32 = false;
         else if (a == "--bend-range") o.bend = (float)atof(val().c_str());
+        else if (a == "--mpe") o.mpe = atoi(val().c_str());
         else if (a == "--tempo") o.tempo = val();
         else if (a == "--midi-ch") o.midi_ch = atoi(val().c_str());
         else if (a == "--device") o.device = val();
@@ -228,6 +231,9 @@ static void add_plugins(SlotHost &h, const Opts &o)
         }
     }
     h.bend_range = o.bend;
+    h.mpe = o.mpe;
+    for (size_t i = 0; i < h.size(); i++)   // (the slots were added above)
+        h.set_mpe((int)i, o.mpe);
     for (auto &d : o.dry)
         for (auto &kv : split(d, ',')) {
             size_t eq = kv.find('=');

@@ -69,7 +69,7 @@ const amyx_dsp_plugin_t *find_plugin(const std::string &name)
     return nullptr;
 }
 
-// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..8 from .so files)
+// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..9 from .so files)
 namespace {
 struct ParamV4 {   // amyx_dsp_param_t before v5 (no group)
     const char *name, *unit;
@@ -129,6 +129,11 @@ static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
     auto *p = new amyx_dsp_plugin_t();
     if (api == 5) {   // v5 = the current layout without the v6 tail (max_parts..process_mix)
         memcpy(p, raw, offsetof(amyx_dsp_plugin_t, max_parts));
+        p->api_version = AMYX_DSP_API_VERSION;
+        return p;
+    }
+    if (api == 8) {   // v8 = the current layout without the v9 tail (note_on_ex, note_off_ex, note_expr)
+        memcpy(p, raw, offsetof(amyx_dsp_plugin_t, note_on_ex));
         p->api_version = AMYX_DSP_API_VERSION;
         return p;
     }
@@ -301,6 +306,10 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
     }
     for (uint32_t i = 0; i < p->num_params; i++)
         s.values.push_back(p->params[i].def);
+    if (p->note_on_ex) {   // API v9: MIDI reaches it through the MPE translator
+        s.mpe = std::make_shared<amyx_mpe_t>();
+        amyx_mpe_init(s.mpe.get(), mpe);
+    }
     if (p->max_parts) {   // API v6: validate and allocate the part scratch
         if (!p->num_parts || !p->process_part || !p->process_mix || p->max_parts > AMYX_DSP_MAX_PARTS ||
             !p->part_channels || p->part_channels > AMYX_DSP_MAX_PART_CHANNELS) {
@@ -526,6 +535,55 @@ void SlotHost::post_param(int slot, uint32_t idx, float v)
     post(e);
 }
 
+void SlotHost::set_mpe(int slot, int on)
+{
+    if (slot >= 0 && (size_t)slot < slots_.size() && slots_[(size_t)slot].mpe)
+        amyx_mpe_init(slots_[(size_t)slot].mpe.get(), on);
+}
+
+namespace {
+struct MpeCtx {
+    const amyx_dsp_plugin_t *p;
+    void *mem;
+    float bend_range;
+};
+const amyx_mpe_out_t *mpe_out(MpeCtx *c)
+{
+    static thread_local amyx_mpe_out_t o;
+    o.ctx = c;
+    o.note_on = [](void *x, const amyx_dsp_note_t *e) {
+        auto *c = static_cast<MpeCtx *>(x);
+        c->p->note_on_ex(c->mem, e);
+    };
+    o.note_off = [](void *x, const amyx_dsp_note_t *e) {
+        auto *c = static_cast<MpeCtx *>(x);
+        if (c->p->note_off_ex)
+            c->p->note_off_ex(c->mem, e);
+    };
+    o.expr = [](void *x, int32_t id, uint32_t k, float v) {
+        auto *c = static_cast<MpeCtx *>(x);
+        if (c->p->note_expr)
+            c->p->note_expr(c->mem, id, k, v);
+    };
+    o.bend = [](void *x, float b) {
+        auto *c = static_cast<MpeCtx *>(x);
+        if (c->p->pitch_bend)
+            c->p->pitch_bend(c->mem, b * c->bend_range);
+    };
+    o.all_off = [](void *x) {
+        auto *c = static_cast<MpeCtx *>(x);
+        if (c->p->all_notes_off)
+            c->p->all_notes_off(c->mem);
+    };
+    o.midi = [](void *x, const uint8_t *m, uint32_t n) {
+        auto *c = static_cast<MpeCtx *>(x);
+        if (c->p->midi)
+            c->p->midi(c->mem, m, n);
+    };
+    return &o;
+}
+} // namespace
+
 void SlotHost::dispatch_midi(const uint8_t *m, size_t n, int only)
 {
     if (n == 0)
@@ -588,6 +646,13 @@ void SlotHost::dispatch_midi(const uint8_t *m, size_t n, int only)
         const amyx_dsp_plugin_t *p = s.p;
         if (chan && s.midi_ch && s.midi_ch != ch)
             continue;
+        if (s.mpe) {   // API v9: the MPE translator (a mapped CC/bend/pressure stays with its map)
+            if (mapped && (type == 0xB0 || type == 0xE0 || type == 0xD0))
+                continue;
+            MpeCtx c{p, s.mem, bend_range};
+            amyx_mpe_midi(s.mpe.get(), m, (uint32_t)n, mpe_out(&c));
+            continue;
+        }
         bool handled = false;
         if (type == 0x90 && n >= 3 && m[2] > 0 && p->note_on) {
             p->note_on(s.mem, m[1], (float)m[2] / 127.0f);

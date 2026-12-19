@@ -14,6 +14,7 @@
 #include "esp_timer.h"
 #include "dsp_host_priv.h"
 #include "amyx_dsp_host.h"
+#include "amyx_mpe.h"
 
 static const char *TAG = "dsp";
 
@@ -460,7 +461,7 @@ static void measure_split(dsp_slot_t *s, uint32_t *part, uint32_t *mix, uint32_t
     *nmax = nm;
 }
 
-static int load(int i, const char *name, int core, int par, int fwd, int meas, char *out, size_t outlen) {
+static int load(int i, const char *name, int core, int par, int fwd, int meas, int mpe, char *out, size_t outlen) {
     const amyx_dsp_plugin_t *p = dsp_find_plugin(name);
     if (!p) { snprintf(out, outlen, "error: no plugin '%s'", name); return -1; }
     // statically linked descriptors are compiled against this header (current layout); an older
@@ -512,6 +513,12 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, c
     s->fwd = fwd;
     s->measure = meas ? 1 : 0;
     s->fwd_ch = 0;
+    s->mpe_want = mpe ? 1 : 0;
+    s->mpe_reinit = 1;
+    if (p->note_on_ex && !s->mpe) {   // API v9: the MIDI translator (MIDI task; PSRAM, kept)
+        s->mpe = heap_caps_malloc(sizeof(amyx_mpe_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s->mpe) s->mpe = heap_caps_malloc(sizeof(amyx_mpe_t), MALLOC_CAP_8BIT);
+    }
     s->bypass = s->autob = 0;
     s->qh = s->qt = s->qdrop = 0;
     s->last = s->max = s->overs = s->consec = s->misses = s->autocount = s->over_cyc = 0;
@@ -805,14 +812,67 @@ static bool apply_maps(uint8_t src, uint8_t ch, uint16_t num, float x) {
 
 static uint8_t fwd_cur_ch;   // channel of the event being forwarded (0 = system message)
 
-static bool fwd_ev(dsp_ev_t *e) {
+static bool is_v9(const dsp_slot_t *s) { return s->pl && s->pl->api_version >= 9 && s->pl->note_on_ex && s->mpe; }
+
+// the plain path: every forwarding slot except API v9 ones (they get the raw message through
+// the MPE translator, mpe_fwd); tempo (all = true) reaches them too
+static bool fwd_ev_x(dsp_ev_t *e, bool all) {
     bool any = false;
     for (int i = 0; i < DSP_SLOTS; i++) {
         dsp_slot_t *s = &dsp_slot[i];
+        if (!all && is_v9(s)) continue;
         if (s->state == SL_ACTIVE && s->fwd && (!s->fwd_ch || !fwd_cur_ch || s->fwd_ch == fwd_cur_ch)) {
             dsp_push_ev(s, e);
             any = true;
         }
+    }
+    return any;
+}
+static bool fwd_ev(dsp_ev_t *e) { return fwd_ev_x(e, false); }
+
+// API v9: the MPE translator's outputs -> the slot's event queue (MIDI task)
+static void mx_on(void *c, const amyx_dsp_note_t *n) {
+    dsp_ev_t e = { .kind = EV_NOTE_ON_EX, .b = { n->key, n->channel }, .v = n->velocity, .id = n->note_id };
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+static void mx_off(void *c, const amyx_dsp_note_t *n) {
+    dsp_ev_t e = { .kind = EV_NOTE_OFF_EX, .b = { n->key, n->channel }, .v = n->velocity, .id = n->note_id };
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+static void mx_expr(void *c, int32_t id, uint32_t k, float v) {
+    dsp_ev_t e = { .kind = EV_NOTE_EXPR, .idx = (uint16_t)k, .v = v, .id = id };
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+static void mx_bend(void *c, float b) {
+    dsp_ev_t e = { .kind = EV_BEND, .v = b * dsp_bend_range };
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+static void mx_all_off(void *c) {
+    dsp_ev_t e = { .kind = EV_ALL_OFF };
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+static void mx_midi(void *c, const uint8_t *m, uint32_t n) {
+    if (n > 3) return;
+    dsp_ev_t e = { .kind = EV_MIDI, .len = (uint8_t)n };
+    memcpy(e.b, m, n);
+    dsp_push_ev((dsp_slot_t *)c, &e);
+}
+
+// a channel message (not taken by a map) -> the API v9 forwarding slots, through their translator
+static bool mpe_fwd(const uint8_t *m, uint32_t n) {
+    bool any = false;
+    for (int i = 0; i < DSP_SLOTS; i++) {
+        dsp_slot_t *s = &dsp_slot[i];
+        if (s->state != SL_ACTIVE || !s->fwd || !is_v9(s)) continue;
+        if (!s->mpe_want && s->fwd_ch && fwd_cur_ch && s->fwd_ch != fwd_cur_ch) continue;   // (MPE: all channels)
+        amyx_mpe_t *x = (amyx_mpe_t *)s->mpe;
+        if (s->mpe_reinit) {
+            s->mpe_reinit = 0;
+            amyx_mpe_init(x, s->mpe_want);
+        }
+        const amyx_mpe_out_t o = { s, mx_on, mx_off, mx_expr, mx_bend, mx_all_off, mx_midi };
+        amyx_mpe_midi(x, m, n, &o);
+        any = true;
     }
     return any;
 }
@@ -829,7 +889,7 @@ bool amyx_dsp_midi_in(const uint8_t ev[4]) {
             clock_ticks = 1;
             clock_t0 = now;
             dsp_ev_t e = { .kind = EV_TEMPO, .v = bpm };
-            return fwd_ev(&e);
+            return fwd_ev_x(&e, true);
         }
         return true;
     }
@@ -851,27 +911,31 @@ bool amyx_dsp_midi_in(const uint8_t ev[4]) {
             if (apply_maps(DSP_SRC_NRPN, ch, pn, (float)v14 / 16383.0f)) return true;
         }
         if (apply_maps(DSP_SRC_CC, ch, num, (float)val / 127.0f)) return true;
-        if (num == 123 || num == 120) {
-            dsp_ev_t e = { .kind = EV_ALL_OFF };
-            return fwd_ev(&e);
-        }
     } else if (type == 0xE0) {
         uint16_t v14 = (uint16_t)(ev[3] << 7 | ev[2]);
         if (apply_maps(DSP_SRC_PB, ch, 0, (float)v14 / 16383.0f)) return true;
+    }
+    uint8_t n = len[cin];
+    bool sysex = n == 0 || cin == 0x4 || cin == 0x5 || cin == 0x6 || cin == 0x7;
+    bool any = !sysex && st < 0xF0 && mpe_fwd(&ev[1], n);   // API v9 slots: the whole channel message
+    if (type == 0xB0 && (ev[2] == 123 || ev[2] == 120)) {
+        dsp_ev_t e = { .kind = EV_ALL_OFF };
+        return fwd_ev(&e) || any;
+    } else if (type == 0xE0) {
+        uint16_t v14 = (uint16_t)(ev[3] << 7 | ev[2]);
         dsp_ev_t e = { .kind = EV_BEND, .v = ((float)v14 - 8192.0f) / 8192.0f * dsp_bend_range };
-        return fwd_ev(&e);
+        return fwd_ev(&e) || any;
     } else if (type == 0x90 && ev[3] > 0) {
         dsp_ev_t e = { .kind = EV_NOTE_ON, .b = { ev[2] }, .v = (float)ev[3] / 127.0f };
-        return fwd_ev(&e);
+        return fwd_ev(&e) || any;
     } else if (type == 0x80 || type == 0x90) {
         dsp_ev_t e = { .kind = EV_NOTE_OFF, .b = { ev[2] } };
-        return fwd_ev(&e);
+        return fwd_ev(&e) || any;
     }
     // anything else (unmapped CC, aftertouch, program change, ...) -> raw midi()
-    uint8_t n = len[cin];
-    if (n == 0 || cin == 0x4 || cin == 0x5 || cin == 0x6 || cin == 0x7) return false;   // SysEx: not forwarded
+    if (sysex) return false;   // SysEx: not forwarded
     dsp_ev_t e = { .kind = EV_MIDI, .len = n, .b = { ev[1], ev[2], ev[3] } };
-    return fwd_ev(&e);
+    return fwd_ev(&e) || any;
 }
 
 //--------------------------------------------------------------------+
@@ -1219,10 +1283,11 @@ static void slot_text(int i, char *out, size_t outlen) {
         return;
     }
     static const char *const stn[] = { "empty", "loading", "on", "retiring", "retired" };
-    APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu,profiling=%d",
+    APPEND("s%d=%s,cat=%s,core=%d,core_src=%s,mode=%s,state=%s,bypass=%d,auto=%d,fwd=%d,ch=%d,mpe=%d,est=%.2f,mean=%.2f,max=%.2f,over=%lu,miss=%lu,autocount=%lu,qdrop=%lu,fade=%.3f,mem=%u,fast=%u,bg=%s,swap_blocks=%lu,bg_calls=%lu,bg_mean=%lu,bg_max=%lu,swaps=%lu,late=%lu,profiling=%d",
            i, s->pl->name, cat_name(s->pl->category), s->core ? 1 : 0,
            s->core_src == 3 ? "fallback" : s->core_src == 2 ? "manual" : s->core_src == 1 ? "profile" : "default", s->par ? "par" : "ser",
-           stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch, (double)pct(s->est),
+           stn[s->state < 5 ? s->state : 0], s->bypass, s->autob, s->fwd, s->fwd_ch,
+           s->pl->api_version >= 9 && s->pl->note_on_ex ? (s->mpe_want ? 1 : 0) : -1, (double)pct(s->est),
            (double)pct((uint32_t)s->mean), (double)pct(s->max), (unsigned long)s->overs, (unsigned long)s->misses,
            (unsigned long)s->autocount, (unsigned long)s->qdrop, (double)s->fade,
            (unsigned)slot_mem_len[i], (unsigned)slot_fast_len[i], s->pl->background ? "yes" : "no",
@@ -1355,8 +1420,9 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             APPEND("name=%s;cat=%s;ver=%lu.%lu.%lu;license=%s;desc=%s;api=%lu", p->name, cat_name(p->category),
                    (unsigned long)(p->version >> 16), (unsigned long)((p->version >> 8) & 0xFF),
                    (unsigned long)(p->version & 0xFF), p->license ? p->license : "", d, (unsigned long)p->api_version);
-            APPEND(";events=%s%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
-                   p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "", p->background ? "g" : "");
+            APPEND(";events=%s%s%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
+                   p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "", p->background ? "g" : "",
+                   p->api_version >= 9 && p->note_on_ex ? "x" : "");   // x: API v9 per-note events (MPE)
             if (p->background) APPEND(";swap_blocks=%lu", (unsigned long)p->swap_blocks);
             if (amyx_dsp_param_info(p, 0)) APPEND(";info=1");   // API v8 labels: D I <plugin>
             APPEND(";presets=%lu", (unsigned long)p->num_presets);
@@ -1412,7 +1478,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                    (double)dsp_bend_range);
             return 0;
         }
-        case 'A': {   // A <slot> <plugin> [core=0|1] [mode=ser|par] [fwd=0|1] [measure=0|1] [<param>=<value> ...]
+        case 'A': {   // A <slot> <plugin> [core=0|1] [mode=ser|par] [fwd=0|1] [measure=0|1] [mpe=0|1] [<param>=<value> ...]
             int i = slot_arg(&t, out, outlen);
             if (i < 0) return -1;
             char name[32];
@@ -1423,7 +1489,8 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             int par = strstr(t, "mode=par") != NULL;
             load_opts = t + k;
             int meas = opt_int(t, "measure=", 0);   // profiling: ignore the profile for admission
-            int r = load(i, name, core, par, fwd, meas, out, outlen);
+            int mpe = opt_int(t, "mpe=", 0);        // API v9 plugins: MPE zones on the forwarded MIDI
+            int r = load(i, name, core, par, fwd, meas, mpe, out, outlen);
             load_opts = NULL;
             return r;
         }
@@ -1486,11 +1553,16 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             if (s->state != SL_ACTIVE) { snprintf(out, outlen, "error: slot %d empty", i); return -1; }
             int v = atoi(t);
             if (cmd == 'B') { s->bypass = v ? 1 : 0; if (!v) { s->autob = 0; s->consec = 0; } }
-            else if (cmd == 'F') {   // F <slot> <0|1> [channel 1..16]
+            else if (cmd == 'F') {   // F <slot> <0|1> [channel 1..16] [mpe=0|1]
                 s->fwd = v ? 1 : 0;
                 const char *c2 = strchr(t, ' ');
-                s->fwd_ch = c2 ? (uint8_t)atoi(c2 + 1) : 0;
+                s->fwd_ch = c2 && c2[1] >= '0' && c2[1] <= '9' ? (uint8_t)atoi(c2 + 1) : 0;
                 if (s->fwd_ch > 16) s->fwd_ch = 0;
+                const char *mp = strstr(t, "mpe=");
+                if (mp) {   // API v9 plugins: MPE zones (all channels: the channel filter is ignored)
+                    s->mpe_want = atoi(mp + 4) ? 1 : 0;
+                    s->mpe_reinit = 1;
+                }
             }
             else if (cmd == 'K') {
                 if (v < 0 || (uint32_t)v >= s->pl->num_presets || !s->pl->load_preset) {
@@ -1742,7 +1814,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             snprintf(out, outlen, "ok");
             return 0;
         default:
-            snprintf(out, outlen, "error: D L|P <plugin>|I <plugin> [from]|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1]|W [R]|U|V|G|B|F|K|Z|M|X|O|R");
+            snprintf(out, outlen, "error: D L|P <plugin>|I <plugin> [from]|S|A <slot> <plugin> [core=0|1] [mode=par] [fwd=1] [measure=1] [mpe=1]|W [R]|U|V|G|B|F|K|Z|M|X|O|R");
             return -1;
     }
 }

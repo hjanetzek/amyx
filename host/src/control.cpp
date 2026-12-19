@@ -586,6 +586,7 @@ DspStatus Control::dsp_status()
         s.bypass = ul(s.raw, "bypass") != 0;
         s.auto_bypassed = ul(s.raw, "auto") != 0;
         s.forward = ul(s.raw, "fwd") != 0;
+        s.mpe = s.raw.count("mpe") ? atoi(str(s.raw, "mpe").c_str()) : -1;
         s.est = atof(str(s.raw, "est").c_str());
         s.mean = atof(str(s.raw, "mean").c_str());
         s.max = atof(str(s.raw, "max").c_str());
@@ -622,7 +623,7 @@ DspStatus Control::dsp_status()
 }
 
 std::string Control::dsp_load(int slot, const std::string &plugin, int core, bool parallel, bool forward,
-                              const std::string &init, bool measure)
+                              const std::string &init, bool measure, bool mpe)
 {
     std::string a = "A" + std::to_string(slot) + " " + plugin;
     if (core >= 0)
@@ -633,6 +634,8 @@ std::string Control::dsp_load(int slot, const std::string &plugin, int core, boo
         a += " fwd=1";
     if (measure)
         a += " measure=1";
+    if (mpe)
+        a += " mpe=1";
     if (!init.empty())
         a += " " + init;
     return dsp_req(*this, a, std::chrono::milliseconds(5000));
@@ -667,9 +670,10 @@ std::vector<std::string> Control::dsp_enum(const std::string &plugin, const std:
     return v;
 }
 void Control::dsp_bypass(int slot, bool on) { dsp_req(*this, "B" + std::to_string(slot) + " " + (on ? "1" : "0")); }
-void Control::dsp_forward(int slot, bool on, int channel)
+void Control::dsp_forward(int slot, bool on, int channel, int mpe)
 {
-    dsp_req(*this, "F" + std::to_string(slot) + " " + (on ? "1" : "0") + (channel ? " " + std::to_string(channel) : ""));
+    dsp_req(*this, "F" + std::to_string(slot) + " " + (on ? "1" : "0") + (channel ? " " + std::to_string(channel) : "") +
+                       (mpe >= 0 ? std::string(" mpe=") + (mpe ? "1" : "0") : std::string()));
 }
 void Control::dsp_preset(int slot, int preset) { dsp_req(*this, "K" + std::to_string(slot) + " " + std::to_string(preset)); }
 void Control::dsp_reset(int slot) { dsp_req(*this, "Z" + std::to_string(slot)); }

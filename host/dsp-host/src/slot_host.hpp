@@ -12,10 +12,13 @@
 //   - mem / fast_mem from the host: 16-byte aligned, zeroed;
 //   - MIDI parsed into note_on/off (note_on vel 0 -> note_off), all_notes_off
 //     (CC 120/123), pitch_bend (host bend range), tempo (MIDI clock or set_tempo);
-//     CC -> param mappings applied by the host; everything else -> midi().
+//     CC -> param mappings applied by the host; everything else -> midi(). Plugins with the
+//     API v9 per-note events get MIDI through the MPE translator instead (dsp/mpe/amyx_mpe.h:
+//     note ids, MPE zones -> note_on_ex/note_off_ex/note_expr; SlotHost::mpe, set_mpe()).
 #pragma once
 
 #include "amyx_dsp.h"
+#include "amyx_mpe.h"
 
 #include <array>
 #include <atomic>
@@ -92,6 +95,8 @@ struct Slot {
     double part_ns = 0, mix_ns = 0, part_max_ns = 0;   // split timing (serial mode)
     double last_part_ns = 0, last_mix_ns = 0;          // the last block: its slowest part, num_parts+mix
     uint32_t parts_max = 0;
+    // API v9: the MIDI -> per-note event translator (plugins with note_on_ex; null otherwise)
+    std::shared_ptr<amyx_mpe_t> mpe;
 };
 
 class SlotHost {
@@ -112,6 +117,9 @@ class SlotHost {
     // usb_in1<-adc_l, usb_in2<-adc_r (the board's mix=usb_only / source=adc).
     std::array<int, AMYX_DSP_NUM_OUT> dry;
     float bend_range = 2.0f;       // semitones
+    int mpe = 1;                   // v9 plugins added from now on: 1 = MPE zones (default lower zone,
+                                   // 15 members), 0 = plain MIDI (synthesized note ids)
+    void set_mpe(int slot, int on);   // re-initializes that slot's translator
     std::vector<CcMap> cc_maps;
     // CV in -> param maps, as the board's D M src=cv0|cv1 (lin): x = (V + 5) / 10, clamped, applied
     // before a block when x moved by >= 0.002

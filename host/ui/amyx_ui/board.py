@@ -154,9 +154,11 @@ class BoardBackend(Backend):
     def plugins(self):
         return [(p.name, p.category) for p in self._plugins]
 
-    def add(self, plugin, core=None, split=None, slot=None, chan=None, **params) -> "BoardModel":
-        """Load plugin into a free slot (D A ... fwd=1): a BoardModel. Blocks until loaded"""
-        return self.call(lambda: self._add(plugin, core, split, slot, chan, params), timeout=30)
+    def add(self, plugin, core=None, split=None, slot=None, chan=None, mpe=None, **params) -> "BoardModel":
+        """Load plugin into a free slot (D A ... fwd=1): a BoardModel. Blocks until loaded. mpe (API v9
+        plugins, events "x"): the forwarded MIDI through MPE zones, all channels (D F ... mpe=1);
+        else the slot listens on its own channel (chan, default slot + 1)"""
+        return self.call(lambda: self._add(plugin, core, split, slot, chan, params, mpe), timeout=30)
 
     def close(self):
         for m in list(self.instances.values()):
@@ -288,7 +290,7 @@ class BoardBackend(Backend):
                 return i
         raise RuntimeError("no free DSP slot")
 
-    def _add(self, plugin, core, split, slot, chan, params):
+    def _add(self, plugin, core, split, slot, chan, params, mpe=None):
         if slot is None:
             slot = self._free_slot()
         args = f"A {slot} {plugin} fwd=1"
@@ -300,7 +302,10 @@ class BoardBackend(Backend):
         if r.startswith("error"):
             raise RuntimeError(f"D {args}: {r}")
         chan = slot if chan is None else chan   # MIDI channel 0..15: slot i listens on channel i + 1
-        self.t.request("D", f"F {slot} 1 {chan + 1}")
+        if mpe and str(mpe) not in ("0", "false", "False"):
+            self.t.request("D", f"F {slot} 1 mpe=1")   # MPE: every channel (zones)
+        else:
+            self.t.request("D", f"F {slot} 1 {chan + 1}")
         spec = P.parse_plugin(self.t.request("D", f"P {plugin}"))
         if spec.raw.get("info") == "1":   # API v8 labels, paged
             nxt, guard = 0, 0

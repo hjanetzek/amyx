@@ -37,6 +37,11 @@ make -C host/ esp-lint                              # ESP32-S3 cross-check (dock
    `tempo`, raw `midi`, and presets. The host parses MIDI into these events; `note_on` with
    velocity 0 arrives as `note_off`.
 5. Set `category` (util/osc/synth/modfx/delfx/revfx/masterfx), `version` and `license` (SPDX).
+   Optional (API v9): `note_on_ex`/`note_off_ex`/`note_expr`, per-note events shaped like
+   CLAP's (note ids, strike/release velocity, VOLUME/PAN/TUNING/VIBRATO/EXPRESSION/BRIGHTNESS/
+   PRESSURE per note, note_id -1 = every voice). The hosts translate MIDI and MPE into them
+   (`dsp/mpe/amyx_mpe.h`; the board with `mpe=1`, LV2 always, `amyx-dsp --mpe 0|1`, default 1);
+   a plugin never sees MPE. It still keeps plain `note_on`/`note_off` for older hosts.
    Optional (API v8): `param_info`, a table parallel to `params[]` with display labels
    (`label` <= 16 chars, `short_label` <= 10, NULL = derived from the name) and scale points
    (at most one mark on a continuous param, e.g. `{0.015f, "Gate"}`: Zynthian turns 2+ scale points
@@ -367,6 +372,21 @@ same stimulus on the host. It prints the host mean/p99/max, the ESP estimate, th
 line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
+
+**modal_res 1.3 (API v9 per-note expression, MPE).** Notes carry ids; each voice keeps its note's
+expression, smoothed per 16-frame chunk (~2 ms) in its own part (split == serial, bit-exact;
+`amyx-mpe-test` also runs the parts on two threads, for TSan):
+- TUNING: semitones added to the voice's note (a glide; a new note starts at its own value)
+- PRESSURE: sustain, damping 0.85 x pressure of the way toward 0.995
+- BRIGHTNESS (0.5 neutral): brightness +-0.45, position +-0.075
+- release velocity above 0.5 shortens the decay (damping x 1 - 0.6 x (v - 0.5) x 2); 0.5 (none)
+  changes nothing
+- VOLUME: the voice's gain; strike velocity: the internal exciter (note_mode poly, as before)
+- PAN, VIBRATO, EXPRESSION: ignored
+Neutral expression renders exactly as 1.2.1. note_mode poly now steals predictably: a voice
+whose note was released (the oldest release first), else the oldest held one (1.2: round robin).
+Tests: `amyx-mpe-test` (ctest `dsp_mpe`: the translator's zones, master/member, RPN 6/RPN 0, and
+modal_res's expression, stealing, split == serial), `lv2_bitexact` (MPE input, LV2 vs offline).
 
 **modal_res 1.2.1** (fixes found by MicroDexed-touch, which vendors modal_res): `stereo` = mono
 no longer cancels String+Reverb (model 5) -- its aux is inverted after the reverb (the module's

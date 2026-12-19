@@ -109,6 +109,16 @@ void Schedule::add_script_line(const std::string &raw, int ln)
         v += 8192;
         v = v < 0 ? 0 : v > 16383 ? 16383 : v;
         x.e = midi_event({0xE0 | (ch_of(1) - 1), v & 127, v >> 7});
+    } else if (cmd == "pressure") {   // channel pressure (MPE: a member channel's notes)
+        int v;
+        if (!(s >> v))
+            throw std::runtime_error("line " + std::to_string(ln) + ": pressure <0..127> [ch]");
+        x.e = midi_event({0xD0 | (ch_of(1) - 1), v & 127});
+    } else if (cmd == "polyat") {     // poly aftertouch
+        int note, v;
+        if (!(s >> note >> v))
+            throw std::runtime_error("line " + std::to_string(ln) + ": polyat <note> <0..127> [ch]");
+        x.e = midi_event({0xA0 | (ch_of(1) - 1), note & 127, v & 127});
     } else if (cmd == "tempo") {
         x.e.type = Event::Tempo;
         if (!(s >> x.e.value))

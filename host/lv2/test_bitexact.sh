@@ -151,6 +151,36 @@ done
 else
     skip modal_res
 fi
+# MPE (API v9: the hosts' translator -> modal_res's per-note expression): member channels 2..4
+# with per-note bend (TUNING), pressure, CC 74 (BRIGHTNESS), a master-channel note and global
+# pressure, release velocity; MIDI only, so any host period
+if have modal_res; then
+    cat > mpe.txt <<'MPE'
+0.0503 midi 91 30 64
+0.1011 midi e1 00 48
+0.1504 midi 92 37 50
+0.2001 midi d2 50
+0.2507 midi b1 4a 7f
+0.3003 midi 90 3c 70
+0.3511 midi e2 7f 50
+0.4012 midi d0 30
+0.5009 midi 81 30 70
+0.5507 midi 93 34 60
+0.6003 midi b3 4a 10
+0.7011 midi e3 00 30
+0.9007 midi 82 37 00
+1.0003 midi 80 3c 40
+MPE
+    for sr in 48000 44100; do
+        "$H" --gen sil_mpe_$sr.wav $sr silence
+        "$D" offline -i sil_mpe_$sr.wav -o ref_mpe_$sr.wav -p modal_res_0 --rate $sr -n 32 --set 0.exciter=2 \
+            --set 0.polyphony=2 --set 0.note_mode=1 --script mpe.txt >/dev/null 2>&1
+        for m in "-n 32" "-n 256" "-n 7" "-n 300 --var"; do
+            check "modal_res MPE $sr $m" "$U/modal_res" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
+                --set exciter=2 --set polyphony=2 --set note_mode=1 --script mpe.txt --ref ref_mpe_$sr.wav
+        done
+    done
+fi
 # every note sounds (36..96, one per 0.5 s, held 0.3 s, velocity 100) at its pitch, at a large and
 # an odd host period: no dropped, quantized or mistuned notes (instrument plugins)
 if command -v python3 >/dev/null; then

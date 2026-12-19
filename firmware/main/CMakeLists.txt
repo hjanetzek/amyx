@@ -233,6 +233,7 @@ idf_component_register(
         ${DSP}/host_esp/dsp_kbench.c
         ${DSP}/host_esp/kernels_iram.c       # host agent's calibration kernels (D Q)
         ${DSP}/host_esp/kernels_flash.c
+        ${DSP}/mpe/amyx_mpe.c                # API v9: MIDI/MPE -> per-note events (slot forwarding)
         ${DSP_GEN}/amyx_dsp_registry.c
         ${DSP_GEN}/amyx_dsp_profiles.c
         ${dsp_srcs}
@@ -256,6 +257,7 @@ idf_component_register(
         ${AMYX_SHARED}
         ${DSP}
         ${DSP}/host_esp
+        ${DSP}/mpe
         ${dsp_incs}
         ${DSP}/kernels
         ${TUSB}

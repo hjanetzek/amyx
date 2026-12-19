@@ -192,8 +192,8 @@ foreach(p ${AMYX_DSP_PLUGINS} ${AMYX_EXTRA_PLUGINS})
 endforeach()
 add_library(amyx_dsp_host STATIC
   src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c ${DSP_DIR}/kernels/kernels.c
-  ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
-target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} ${DSP_DIR}/kernels src)
+  ${DSP_DIR}/mpe/amyx_mpe.c ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
+target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} ${DSP_DIR}/kernels ${DSP_DIR}/mpe src)
 target_compile_options(amyx_dsp_host PRIVATE ${SAN})
 if(AMYX_DSP_SANITIZE)
   target_compile_definitions(amyx_dsp_host PRIVATE AMYX_DSP_SANITIZED=1)
@@ -201,6 +201,7 @@ endif()
 target_link_options(amyx_dsp_host PUBLIC ${SAN})
 target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS})
 set_source_files_properties(${DSP_DIR}/kernels/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
+set_source_files_properties(${DSP_DIR}/mpe/amyx_mpe.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
 
 # --- logue units compiled in (dsp/logue: logue.list, fetch.sh): the same
 #     pipeline as the native firmware -- portable adapter, per-instance symbol prefix, one
@@ -362,6 +363,13 @@ target_link_libraries(amyx-dsp-test PRIVATE amyx_dsp_host)
 target_compile_options(amyx-dsp-test PRIVATE ${SAN})
 add_test(NAME dsp_plugins COMMAND amyx-dsp-test)
 add_test(NAME dsp_plugins_48k COMMAND amyx-dsp-test --rate 48000)   # Phase 4e: the 48 kHz firmware
+# API v9: the MIDI/MPE translator and per-note expression (modal_res), tests/mpe_tests.cpp
+find_package(Threads REQUIRED)
+add_executable(amyx-mpe-test tests/mpe_tests.cpp)
+target_link_options(amyx-mpe-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/count_exports.list)
+target_link_libraries(amyx-mpe-test PRIVATE amyx_dsp_host Threads::Threads)
+target_compile_options(amyx-mpe-test PRIVATE ${SAN})
+add_test(NAME dsp_mpe COMMAND amyx-mpe-test)
 # modal_res as a small host vendors it (unprefixed, MicroDexed-touch), in its build variants:
 # default, AMYX_MODAL_RES_NO_REVERB, AMYX_MODAL_RES_SINGLE_PART, both (tests/modal_res_variants.cpp)
 if(AMYX_DSP_MI)
@@ -497,7 +505,7 @@ if(LV2_FOUND)
       set(_uri_base "${AMYX_EXTRA_${p}_LV2_URI_BASE}")
     endif()
     add_library(lv2_${n} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/amyx_lv2.c)
-    target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${LV2_INCLUDE_DIRS})
+    target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${DSP_DIR}/mpe ${LV2_INCLUDE_DIRS})
     target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p} AMYX_LV2_CV_PARAMS=${_lv2_cvp}
                                "AMYX_LV2_URI=\"${_uri_base}${n}\"")
     target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 ${AMYX_FP_STRICT} -Wall -Wextra)

@@ -23,6 +23,9 @@
  *     from the plugin's current value, get_param, so a default port doesn't touch the plugin).
  *   - MIDI: note on/off (velocity 0 = off), pitch bend x the bend_range port, CC 120/123 ->
  *     all_notes_off, everything else -> midi(); time:Position beatsPerMinute -> tempo().
+ *     Plugins with the API v9 per-note events: through the MPE translator (dsp/mpe/amyx_mpe.h;
+ *     MPE zones from the MCM, before it a lower zone with 15 members -- plain keyboards play as
+ *     before, only bend/pressure/CC 74 on channels 2..16 become per-note expression).
  *   - background() (API v4): with the host's LV2 worker on the worker thread (concurrent with
  *     run, as the contract allows), else synchronously in run() before the next chunk
  *     (deterministic: offline hosts).
@@ -54,6 +57,7 @@
 #include <lv2/worker/worker.h>
 
 #include "amyx_lv2_layout.h"
+#include "amyx_mpe.h"
 
 #ifndef AMYX_LV2_DESC
 #error "define AMYX_LV2_DESC (the plugin descriptor symbol)"
@@ -110,6 +114,7 @@ typedef struct {
     /* API v6 parts: called serially (bit-exact with process()); host-owned scratch */
     float *parts;
     uint32_t part_frames;
+    amyx_mpe_t mpe;                    /* API v9: MIDI -> per-note events */
 } inst_t;
 
 static void *amem(size_t n)
@@ -173,6 +178,7 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
         return NULL;
     }
     amyx_lv2_layout(P, s->mem, AMYX_LV2_CV_PARAMS, &s->L);
+    amyx_mpe_init(&s->mpe, 1);
     if (P->max_parts && P->num_parts && P->process_part && P->process_mix && P->max_parts <= AMYX_DSP_MAX_PARTS &&
         P->part_channels && P->part_channels <= AMYX_DSP_MAX_PART_CHANNELS) {
         s->part_frames = (s->max_block + P->part_extra_frames + 3u) & ~3u;
@@ -248,10 +254,51 @@ static LV2_Worker_Status work_response(LV2_Handle h, uint32_t size, const void *
     return LV2_WORKER_SUCCESS;
 }
 
+static float bend_range(inst_t *s)
+{
+    return s->L.bend_range >= 0 && s->port[s->L.bend_range] ? *s->port[s->L.bend_range] : 2.0f;
+}
+
+/* API v9: the translator's outputs */
+static void mx_on(void *c, const amyx_dsp_note_t *e) { P->note_on_ex(((inst_t *)c)->mem, e); }
+static void mx_off(void *c, const amyx_dsp_note_t *e)
+{
+    if (P->note_off_ex)
+        P->note_off_ex(((inst_t *)c)->mem, e);
+}
+static void mx_expr(void *c, int32_t id, uint32_t k, float v)
+{
+    if (P->note_expr)
+        P->note_expr(((inst_t *)c)->mem, id, k, v);
+}
+static void mx_bend(void *c, float b)
+{
+    inst_t *s = (inst_t *)c;
+    s->bend = b;
+    if (P->pitch_bend)
+        P->pitch_bend(s->mem, b * bend_range(s));
+}
+static void mx_all_off(void *c)
+{
+    if (P->all_notes_off)
+        P->all_notes_off(((inst_t *)c)->mem);
+}
+static void mx_midi(void *c, const uint8_t *m, uint32_t n)
+{
+    if (P->midi)
+        P->midi(((inst_t *)c)->mem, m, n);
+}
+
 static void midi(inst_t *s, const uint8_t *m, uint32_t n)
 {
     if (!n)
         return;
+    if (P->note_on_ex) {
+        const amyx_mpe_out_t o = { s, mx_on, mx_off, mx_expr, mx_bend, mx_all_off, mx_midi };
+        amyx_mpe_midi(&s->mpe, m, n, &o);
+        s->bg_dirty = 1;
+        return;
+    }
     uint8_t st = m[0] & 0xF0;
     if (st == 0x90 && n >= 3 && m[2] > 0) {
         if (P->note_on)
@@ -262,9 +309,8 @@ static void midi(inst_t *s, const uint8_t *m, uint32_t n)
     } else if (st == 0xE0 && n >= 3) {
         float b = ((float)(m[1] | m[2] << 7) - 8192.0f) / 8192.0f;
         s->bend = b;
-        float range = s->L.bend_range >= 0 && s->port[s->L.bend_range] ? *s->port[s->L.bend_range] : 2.0f;
         if (P->pitch_bend)
-            P->pitch_bend(s->mem, b * range);
+            P->pitch_bend(s->mem, b * bend_range(s));
     } else if (st == 0xB0 && n >= 3 && (m[1] == 120 || m[1] == 123) && P->all_notes_off) {
         P->all_notes_off(s->mem);
     } else if (P->midi) {
