@@ -250,6 +250,50 @@ if(AMYX_DSP_MI)
 endif()
 string(APPEND _decl "${_decl_x}")
 string(APPEND _tab "${_tab_x}")
+# LV2 variants (host/lv2/README.md "Variants"; amyx_lv2_layout.h): more LV2 plugins from one amyx
+# plugin, in its bundle and binary. Entries "<plugin>|<suffix>|<lv2 class>|<name>|in|none|<fixed>":
+# URI and TTL <bundle URI>_<suffix>, "none" = no audio inputs, fixed "param=value,..." (no port).
+# Built in: modal_res's synth (Internal exciter, no audio in). More: out-of-tree plugins.cmake /
+# <name>.cmake (AMYX_LV2_VARIANTS), or -DAMYX_LV2_VARIANTS=... here.
+set(AMYX_LV2_VARIANTS "" CACHE STRING "more LV2 variants: <plugin>|<suffix>|<lv2 class>|<name>|in|none|<p=v,...>")
+set(_lv2_variants "")
+if("modal_res_0" IN_LIST AMYX_DSP_MI_PLUGINS)
+  # (room for a third: an audio-excited instrument, e.g. "modal_res_0|excited|lv2:InstrumentPlugin|...|in|")
+  list(APPEND _lv2_variants "modal_res_0|synth|lv2:InstrumentPlugin|AMYX Modal Synth|none|exciter=2,strum=0,input_gain=1")
+endif()
+list(APPEND _lv2_variants ${AMYX_EXTRA_LV2_VARIANTS} ${AMYX_LV2_VARIANTS})
+set(_lv2var_tab "")
+set(_lv2var_plugins "")
+foreach(v ${_lv2_variants})
+  string(REPLACE "|" ";" f "${v}")
+  list(LENGTH f nf)
+  if(NOT nf EQUAL 6)
+    message(FATAL_ERROR "LV2 variant '${v}': <plugin>|<suffix>|<lv2 class>|<name>|in|none|<fixed p=v,...> (6 fields)")
+  endif()
+  list(GET f 0 vp)
+  list(GET f 1 vs)
+  list(GET f 2 vc)
+  list(GET f 3 vn)
+  list(GET f 4 va)
+  list(GET f 5 vf)
+  if(NOT vp IN_LIST AMYX_DSP_PLUGINS AND NOT vp IN_LIST AMYX_EXTRA_PLUGINS AND NOT vp IN_LIST AMYX_DSP_MI_PLUGINS
+     AND NOT vp IN_LIST AMYX_DSP_LOGUE_STATIC_PLUGINS)
+    message(FATAL_ERROR "LV2 variant '${v}': no plugin '${vp}' in the registry")
+  endif()
+  if(NOT vs MATCHES "^[a-z0-9_]+$" OR NOT va MATCHES "^(in|none)$" OR NOT vf MATCHES "^([a-z0-9_]+=[-+.0-9eE]+(,[a-z0-9_]+=[-+.0-9eE]+)*)?$"
+     OR vn MATCHES "[\"]" OR vc MATCHES "[\" ]")
+    message(FATAL_ERROR "LV2 variant '${v}': suffix [a-z0-9_]+, audio in|none, fixed name=number,..., no quotes")
+  endif()
+  set(_na 0)
+  if(va STREQUAL "none")
+    set(_na 1)
+  endif()
+  string(APPEND _lv2var_tab "    { &amyx_dsp_plugin_${vp}, \"${vs}\", \"${vn}\", \"${vc}\", ${_na}, \"${vf}\" },\n")
+  list(APPEND _lv2var_plugins ${vp})
+  list(APPEND _lv2var_${vp} "{ \"${vs}\", \"${vn}\", \"${vc}\", ${_na}, \"${vf}\" }")
+  list(APPEND _lv2var_sfx_${vp} ${vs})
+  message(STATUS "amyx-dsp LV2 variant: ${vp} -> _${vs} (${vc}, \"${vn}\", audio ${va}, fixed ${vf})")
+endforeach()
 set(_xdirs "")
 foreach(p ${AMYX_EXTRA_PLUGINS})
   get_filename_component(_d ${AMYX_EXTRA_${p}_DIR} DIRECTORY)
@@ -273,7 +317,10 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
   "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL }\n};\n"
   "/* the out-of-tree plugins' directories (profile --write: <dir>/profiles/) */\n"
   "typedef struct { const char *name, *dir; } amyx_dsp_extra_dir_t;\n"
-  "const amyx_dsp_extra_dir_t amyx_dsp_extra_dirs[] = {\n${_xdirs}    { NULL, NULL }\n};\n")
+  "const amyx_dsp_extra_dir_t amyx_dsp_extra_dirs[] = {\n${_xdirs}    { NULL, NULL }\n};\n"
+  "/* LV2 variants (AMYX_LV2_VARIANTS; amyx_lv2_layout.h) */\n"
+  "typedef struct { const amyx_dsp_plugin_t *plugin; const char *suffix, *name, *lv2_class; int no_audio_in; const char *fixed; } amyx_dsp_lv2_variant_t;\n"
+  "const amyx_dsp_lv2_variant_t amyx_dsp_lv2_variants[] = {\n${_lv2var_tab}    { NULL, NULL, NULL, NULL, 0, NULL }\n};\n")
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/registry.c.in ${CMAKE_CURRENT_BINARY_DIR}/registry.c COPYONLY)
 
 # --- logue SDK v2 units as run-time loaded host .so (`logue:PATH`, logue/logue_unit.cpp: a
@@ -508,6 +555,22 @@ if(LV2_FOUND)
     target_include_directories(lv2_${n} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lv2 ${DSP_DIR} ${DSP_DIR}/mpe ${LV2_INCLUDE_DIRS})
     target_compile_definitions(lv2_${n} PRIVATE AMYX_LV2_DESC=amyx_dsp_plugin_${p} AMYX_LV2_CV_PARAMS=${_lv2_cvp}
                                "AMYX_LV2_URI=\"${_uri_base}${n}\"")
+    if(_lv2var_${p})   # variants: more descriptors from this binary (lv2_descriptor(1..))
+      set(_vh ${CMAKE_CURRENT_BINARY_DIR}/lv2_variants_${n}.h)
+      set(_vc "/* generated: the LV2 variants of ${p} (AMYX_LV2_VARIANTS) */\n")
+      string(APPEND _vc "static const amyx_lv2_variant_t amyx_lv2_var[] = {\n    { NULL, NULL, NULL, 0, NULL },\n")
+      foreach(e ${_lv2var_${p}})
+        string(APPEND _vc "    ${e},\n")
+      endforeach()
+      string(APPEND _vc "};\nstatic const char *const amyx_lv2_var_uri[] = {\n    AMYX_LV2_URI,\n")
+      foreach(e ${_lv2var_sfx_${p}})
+        string(APPEND _vc "    AMYX_LV2_URI \"_${e}\",\n")
+      endforeach()
+      string(APPEND _vc "};\n#define AMYX_LV2_NVAR (sizeof amyx_lv2_var / sizeof amyx_lv2_var[0])\n")
+      file(WRITE ${_vh}.in "${_vc}")
+      configure_file(${_vh}.in ${_vh} COPYONLY)
+      target_compile_definitions(lv2_${n} PRIVATE "AMYX_LV2_VARIANTS_H=\"${_vh}\"")
+    endif()
     target_compile_options(lv2_${n} PRIVATE -std=c11 -O2 ${AMYX_FP_STRICT} -Wall -Wextra)
     target_link_libraries(lv2_${n} PRIVATE amyx_dsp_host m)
     target_link_options(lv2_${n} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
@@ -531,6 +594,12 @@ if(LV2_FOUND)
       add_test(NAME lv2_bitexact COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/test_bitexact.sh $<TARGET_FILE:amyx-dsp>
                $<TARGET_FILE:lv2_offline> ${_lv2_out} ${CMAKE_CURRENT_BINARY_DIR}/lv2_bitexact ${AMYX_LV2_BITEXACT_CASES})
     endif()
+  endif()
+  # a released URI's ports never change: the bundles against host/lv2/ports/*.ports
+  # (check_ports.py; the lists were made with AMYX_LV2_CV_PARAMS=ON)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND AND AMYX_LV2_CV_PARAMS AND NOT AMYX_LV2_ONLY)
+    add_test(NAME lv2_ports COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../lv2/check_ports.py ${_lv2_out})
   endif()
   add_custom_target(lv2 ALL COMMAND amyx-lv2gen --out ${_lv2_out} ${_lv2_cvp_flag} ${_lv2_build}
                     DEPENDS amyx-lv2gen ${_lv2_mods} COMMENT "LV2 bundles in ${_lv2_out}" VERBATIM)

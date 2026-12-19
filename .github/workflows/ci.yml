@@ -46,12 +46,14 @@ jobs:
           cmake -S host -B host/build-lv2 -G Ninja -DAMYX_LV2_ONLY=ON
           cmake --build host/build-lv2
           ls host/build-lv2/lv2
+          python3 host/lv2/check_ports.py host/build-lv2/lv2   # released URIs keep their ports
       - name: build (AMYX_LV2_ONLY + an out-of-tree plugin dir)
         run: |
           cmake -S host -B host/build-lv2x -G Ninja -DAMYX_LV2_ONLY=ON \
             -DAMYX_EXTRA_PLUGIN_DIRS=$GITHUB_WORKSPACE/host/dsp-host/tests/extra_plugin
           cmake --build host/build-lv2x
           LV2_PATH=$PWD/host/build-lv2x/lv2 lv2info https://example.org/amyx-extra-test/oot_gain
+          LV2_PATH=$PWD/host/build-lv2x/lv2 lv2info https://example.org/amyx-extra-test/oot_gain_fixed >/dev/null
           LV2_PATH=$PWD/host/build-lv2x/lv2 lv2info https://github.com/hjanetzek/amyx/dsp/biquad_eq >/dev/null
 
   firmware:

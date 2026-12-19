@@ -181,6 +181,22 @@ MPE
         done
     done
 fi
+# the modal_res_synth variant (no audio in; exciter Internal, strum Notes, input_gain 1 fixed): the
+# same plugin as amyx-dsp offline with those settings, MPE input
+if [ -f "$B/modal_res.lv2/modal_res_synth.ttl" ]; then
+    for sr in 48000 44100; do
+        "$H" --gen sil_syn_$sr.wav $sr silence
+        "$D" offline -i sil_syn_$sr.wav -o ref_syn_$sr.wav -p modal_res_0 --rate $sr -n 32 --set 0.route=1 \
+            --set 0.exciter=2 --set 0.strum=0 --set 0.input_gain=1 --set 0.polyphony=2 --set 0.note_mode=1 \
+            --script mpe.txt >/dev/null 2>&1
+        for m in "-n 32" "-n 256" "-n 7" "-n 300 --var"; do
+            check "modal_res_synth MPE $sr $m" "$U/modal_res_synth" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
+                --set polyphony=2 --set note_mode=1 --script mpe.txt --ref ref_syn_$sr.wav
+        done
+    done
+else
+    skip modal_res_synth
+fi
 # every note sounds (36..96, one per 0.5 s, held 0.3 s, velocity 100) at its pitch, at a large and
 # an odd host period: no dropped, quantized or mistuned notes (instrument plugins)
 if command -v python3 >/dev/null; then

@@ -16,6 +16,14 @@ typedef struct {
     const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri;
 } amyx_dsp_lv2_id_t;
 extern const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[];
+// generated registry.c: the LV2 variants (AMYX_LV2_VARIANTS; amyx_lv2_layout.h), plugin NULL ends
+typedef struct {
+    const amyx_dsp_plugin_t *plugin;
+    const char *suffix, *name, *lv2_class;
+    int no_audio_in;
+    const char *fixed;
+} amyx_dsp_lv2_variant_t;
+extern const amyx_dsp_lv2_variant_t amyx_dsp_lv2_variants[];
 }
 
 #include <algorithm>
@@ -438,188 +446,220 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     amyx_lv2_layout_t L;
     amyx_lv2_layout(p, mem, cv_params ? 1 : 0, &L);
     bool presets = p->num_presets && p->load_preset && p->get_param;
+    std::vector<amyx_lv2_variant_t> vars;   // generated registry.c: AMYX_LV2_VARIANTS
+    for (const amyx_dsp_lv2_variant_t *e = amyx_dsp_lv2_variants; e->plugin; e++)
+        if (e->plugin == p) {
+            vars.push_back({e->suffix, e->name, e->lv2_class, e->no_audio_in, e->fixed});
+            std::string fx = e->fixed ? e->fixed : "";   // every fixed param must exist
+            for (size_t a = 0; a < fx.size();) {
+                size_t eq = fx.find('=', a), cm = fx.find(',', a);
+                std::string pn = fx.substr(a, eq - a);
+                bool ok = false;
+                for (uint32_t i = 0; i < p->num_params; i++)
+                    ok |= pn == p->params[i].name && !(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT);
+                if (!ok)
+                    throw std::runtime_error(std::string("lv2: variant ") + p->name + "_" + e->suffix + ": no input param '" +
+                                             pn + "' to fix");
+                a = cm == std::string::npos ? fx.size() : cm + 1;
+            }
+        }
     {
         std::ofstream f(dir + "/manifest.ttl");
         f << "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
              "@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n\n";
         f << "<" << uri << ">\n    a lv2:Plugin ;\n    lv2:binary <" << n << ".so> ;\n    rdfs:seeAlso <" << n << ".ttl> .\n";
+        for (const auto &v : vars)   // variants: the same binary (lv2_descriptor(1..)), their own TTL
+            f << "\n<" << uri << "_" << v.suffix << ">\n    a lv2:Plugin ;\n    lv2:binary <" << n << ".so> ;\n    rdfs:seeAlso <"
+              << n << "_" << v.suffix << ".ttl> .\n";
         for (uint32_t k = 0; presets && k < p->num_presets; k++)
             f << "\n<" << uri << "#preset_" << k << ">\n    a pset:Preset ;\n    lv2:appliesTo <" << uri
               << "> ;\n    rdfs:seeAlso <presets.ttl> .\n";
     }
-    std::ofstream f(dir + "/" + n + ".ttl");
-    f << "@prefix atom: <http://lv2plug.in/ns/ext/atom#> .\n"
-         "@prefix bufsz: <http://lv2plug.in/ns/ext/buf-size#> .\n"
-         "@prefix doap: <http://usefulinc.com/ns/doap#> .\n"
-         "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n"
-         "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
-         "@prefix midi: <http://lv2plug.in/ns/ext/midi#> .\n"
-         "@prefix opts: <http://lv2plug.in/ns/ext/options#> .\n"
-         "@prefix pg: <http://lv2plug.in/ns/ext/port-groups#> .\n"
-         "@prefix pprops: <http://lv2plug.in/ns/ext/port-props#> .\n"
-         "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n"
-         "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
-         "@prefix time: <http://lv2plug.in/ns/ext/time#> .\n"
-         "@prefix units: <http://lv2plug.in/ns/extensions/units#> .\n"
-         "@prefix urid: <http://lv2plug.in/ns/ext/urid#> .\n"
-         "@prefix work: <http://lv2plug.in/ns/ext/worker#> .\n\n";
-    // groups (in order of first appearance), the stereo groups, and the meters
-    std::vector<std::string> groups;
-    for (uint32_t i = 0; i < p->num_params; i++) {
-        if (L.param_port[i] < 0)
-            continue;   // no port (route, board-CV-only): no group for it
-        std::string g = p->params[i].group ? p->params[i].group : "";
-        if (!g.empty() && std::find(groups.begin(), groups.end(), g) == groups.end())
-            groups.push_back(g);
-    }
-    for (auto &g : groups)
-        f << "<" << uri << "#" << group_sym(g) << ">\n    a pg:Group ;\n    lv2:symbol \"" << group_sym(g)
-          << "\" ;\n    rdfs:label \"" << esc(g) << "\" .\n\n";
-    if (L.in_l >= 0)
-        f << "<" << uri << "#g_in>\n    a pg:StereoGroup, pg:InputGroup ;\n    lv2:symbol \"g_in\" ;\n    rdfs:label \"Audio In\" .\n\n";
-    f << "<" << uri << "#g_out>\n    a pg:StereoGroup, pg:OutputGroup ;\n    lv2:symbol \"g_out\" ;\n    rdfs:label \"Audio Out\" .\n\n";
-    // the wrapper's own controls (bend_range): a fixed "Setup" group; "Host Setup" (g_host_setup)
-    // when the plugin has a "Setup" group itself, so its <= 4 params per group stay its own
-    std::string setup_sym = "g_setup", setup_label = "Setup";
-    if (std::find_if(groups.begin(), groups.end(), [](const std::string &g) { return group_sym(g) == "g_setup"; }) != groups.end()) {
-        setup_sym = "g_host_setup";
-        setup_label = "Host Setup";
-    }
-    if (L.bend_range >= 0)
-        f << "<" << uri << "#" << setup_sym << ">\n    a pg:Group ;\n    lv2:symbol \"" << setup_sym
-          << "\" ;\n    rdfs:label \"" << setup_label << "\" .\n\n";
-    f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
-    f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
-    // the plugin
-    uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
-    f << "<" << uri << ">\n    a lv2:Plugin, " << lv2_class(p, n) << " ;\n";
-    f << "    doap:name \"" << esc(pretty(n, id ? id->name_prefix : nullptr)) << "\" ;\n";
-    f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
-    std::string lic = license_uri(p, id);
-    if (!lic.empty())
-        f << "    doap:license <" << lic << "> ;\n";
-    else
-        fprintf(stderr, "amyx-lv2gen: %s: no doap:license for license \"%s\" (an SPDX id, or AMYX_LV2_LICENSE_URI)\n",
-                p->name, p->license ? p->license : "");
-    f << "    doap:maintainer [ foaf:name \"" << esc(pick(id ? id->maintainer : nullptr, "AMYX")) << "\" ; foaf:homepage <"
-      << pick(id ? id->homepage : nullptr, "https://github.com/hjanetzek/amyx") << "> ] ;\n";
-    f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
-    f << "    lv2:requiredFeature urid:map ;\n";
-    f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";
-    f << "    opts:supportedOption bufsz:maxBlockLength ;\n";
-    if (p->background)
-        f << "    lv2:extensionData work:interface ;\n";
-    f << "    lv2:port ";
-    std::vector<std::string> ports(L.n_ports);
-    auto ctl = [&](uint32_t i, bool out) {
-        const amyx_dsp_param_t &q = p->params[i];
-        std::ostringstream s;
-        std::string sym = out ? std::string("mon_") + q.name : q.name;
-        s << "[\n        a lv2:" << (out ? "OutputPort" : "InputPort") << ", lv2:ControlPort ;\n";
-        s << "        lv2:index " << L.param_port[i] << " ;\n        lv2:symbol \"" << sym << "\" ;\n";
-        const amyx_dsp_param_info_t *pi = amyx_dsp_param_info(p, i);   // API v8 labels
-        s << "        lv2:name \"" << esc(pi && pi->label ? pi->label : label_of(q.name)) << "\" ;\n";
-        if (pi && (pi->short_label || pi->label))
-            s << "        lv2:shortName \"" << esc(pi->short_label ? pi->short_label : pi->label) << "\" ;\n";
-        if (const char *c = param_comment(n, q.name))
-            s << "        rdfs:comment \"" << esc(c) << "\" ;\n";
-        // lv2:default only on control inputs: hosts build a plugin's default state from every port's
-        // lv2:default (lilv_state_new_from_world on the plugin URI), and jalv then tries to set
-        // outputs and CV ports as controls ("Preset control `cv_in_1' doesn't exist")
-        if (!out)
-            s << "        lv2:default " << fnum(q.def) << " ;\n";
-        s << "        lv2:minimum " << fnum(q.min) << " ;\n        lv2:maximum " << fnum(q.max) << " ;\n";
-        if (q.group && *q.group)
-            s << "        pg:group <" << uri << "#" << group_sym(q.group) << "> ;\n";
-        if (const char *u = unit_of(q.unit))
-            s << "        units:unit " << u << " ;\n";
-        if (q.flags & AMYX_DSP_PARAM_LOG)
-            s << "        lv2:portProperty pprops:logarithmic ;\n";
-        if (q.flags & AMYX_DSP_PARAM_STEPPED) {
-            s << "        lv2:portProperty lv2:integer, lv2:enumeration ;\n";
-            for (int v = (int)std::ceil(q.min); v <= (int)std::floor(q.max) && v - (int)q.min < 256; v++) {
-                char b[64] = "";
-                if (const char *o = scale_label(n, q.name, v))
-                    snprintf(b, sizeof b, "%s", o);
-                else if (p->param_str)
-                    p->param_str(mem, i, (float)v, b, sizeof b);
-                if (!*b)
-                    snprintf(b, sizeof b, "%d", v);
-                s << "        lv2:scalePoint [ rdfs:label \"" << esc(b) << "\" ; rdf:value " << v << " ] ;\n";
+    // one plugin's TTL: the base plugin (var NULL) or a variant (amyx_lv2_variant_t: its own URI,
+    // class, name, ports), all in this bundle
+    auto write_ttl = [&](const std::string &uri, const std::string &tname, const amyx_lv2_layout_t &L,
+                         const amyx_lv2_variant_t *var) {
+        std::ofstream f(dir + "/" + tname + ".ttl");
+        f << "@prefix atom: <http://lv2plug.in/ns/ext/atom#> .\n"
+             "@prefix bufsz: <http://lv2plug.in/ns/ext/buf-size#> .\n"
+             "@prefix doap: <http://usefulinc.com/ns/doap#> .\n"
+             "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n"
+             "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
+             "@prefix midi: <http://lv2plug.in/ns/ext/midi#> .\n"
+             "@prefix opts: <http://lv2plug.in/ns/ext/options#> .\n"
+             "@prefix pg: <http://lv2plug.in/ns/ext/port-groups#> .\n"
+             "@prefix pprops: <http://lv2plug.in/ns/ext/port-props#> .\n"
+             "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n"
+             "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+             "@prefix time: <http://lv2plug.in/ns/ext/time#> .\n"
+             "@prefix units: <http://lv2plug.in/ns/extensions/units#> .\n"
+             "@prefix urid: <http://lv2plug.in/ns/ext/urid#> .\n"
+             "@prefix work: <http://lv2plug.in/ns/ext/worker#> .\n\n";
+        // groups (in order of first appearance), the stereo groups, and the meters
+        std::vector<std::string> groups;
+        for (uint32_t i = 0; i < p->num_params; i++) {
+            if (L.param_port[i] < 0)
+                continue;   // no port (route, board-CV-only): no group for it
+            std::string g = p->params[i].group ? p->params[i].group : "";
+            if (!g.empty() && std::find(groups.begin(), groups.end(), g) == groups.end())
+                groups.push_back(g);
+        }
+        for (auto &g : groups)
+            f << "<" << uri << "#" << group_sym(g) << ">\n    a pg:Group ;\n    lv2:symbol \"" << group_sym(g)
+              << "\" ;\n    rdfs:label \"" << esc(g) << "\" .\n\n";
+        if (L.in_l >= 0)
+            f << "<" << uri << "#g_in>\n    a pg:StereoGroup, pg:InputGroup ;\n    lv2:symbol \"g_in\" ;\n    rdfs:label \"Audio In\" .\n\n";
+        f << "<" << uri << "#g_out>\n    a pg:StereoGroup, pg:OutputGroup ;\n    lv2:symbol \"g_out\" ;\n    rdfs:label \"Audio Out\" .\n\n";
+        // the wrapper's own controls (bend_range): a fixed "Setup" group; "Host Setup" (g_host_setup)
+        // when the plugin has a "Setup" group itself, so its <= 4 params per group stay its own
+        std::string setup_sym = "g_setup", setup_label = "Setup";
+        if (std::find_if(groups.begin(), groups.end(), [](const std::string &g) { return group_sym(g) == "g_setup"; }) != groups.end()) {
+            setup_sym = "g_host_setup";
+            setup_label = "Host Setup";
+        }
+        if (L.bend_range >= 0)
+            f << "<" << uri << "#" << setup_sym << ">\n    a pg:Group ;\n    lv2:symbol \"" << setup_sym
+              << "\" ;\n    rdfs:label \"" << setup_label << "\" .\n\n";
+        f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
+        f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
+        // the plugin
+        uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
+        f << "<" << uri << ">\n    a lv2:Plugin, " << (var && var->lv2_class && *var->lv2_class ? std::string(var->lv2_class) : lv2_class(p, n)) << " ;\n";
+        f << "    doap:name \"" << esc(var && var->name && *var->name ? std::string(var->name) : pretty(n, id ? id->name_prefix : nullptr)) << "\" ;\n";
+        f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
+        std::string lic = license_uri(p, id);
+        if (!lic.empty())
+            f << "    doap:license <" << lic << "> ;\n";
+        else
+            fprintf(stderr, "amyx-lv2gen: %s: no doap:license for license \"%s\" (an SPDX id, or AMYX_LV2_LICENSE_URI)\n",
+                    p->name, p->license ? p->license : "");
+        f << "    doap:maintainer [ foaf:name \"" << esc(pick(id ? id->maintainer : nullptr, "AMYX")) << "\" ; foaf:homepage <"
+          << pick(id ? id->homepage : nullptr, "https://github.com/hjanetzek/amyx") << "> ] ;\n";
+        f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
+        f << "    lv2:requiredFeature urid:map ;\n";
+        f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";
+        f << "    opts:supportedOption bufsz:maxBlockLength ;\n";
+        if (p->background)
+            f << "    lv2:extensionData work:interface ;\n";
+        f << "    lv2:port ";
+        std::vector<std::string> ports(L.n_ports);
+        auto ctl = [&](uint32_t i, bool out) {
+            const amyx_dsp_param_t &q = p->params[i];
+            std::ostringstream s;
+            std::string sym = out ? std::string("mon_") + q.name : q.name;
+            s << "[\n        a lv2:" << (out ? "OutputPort" : "InputPort") << ", lv2:ControlPort ;\n";
+            s << "        lv2:index " << L.param_port[i] << " ;\n        lv2:symbol \"" << sym << "\" ;\n";
+            const amyx_dsp_param_info_t *pi = amyx_dsp_param_info(p, i);   // API v8 labels
+            s << "        lv2:name \"" << esc(pi && pi->label ? pi->label : label_of(q.name)) << "\" ;\n";
+            if (pi && (pi->short_label || pi->label))
+                s << "        lv2:shortName \"" << esc(pi->short_label ? pi->short_label : pi->label) << "\" ;\n";
+            if (const char *c = param_comment(n, q.name))
+                s << "        rdfs:comment \"" << esc(c) << "\" ;\n";
+            // lv2:default only on control inputs: hosts build a plugin's default state from every port's
+            // lv2:default (lilv_state_new_from_world on the plugin URI), and jalv then tries to set
+            // outputs and CV ports as controls ("Preset control `cv_in_1' doesn't exist")
+            if (!out)
+                s << "        lv2:default " << fnum(q.def) << " ;\n";
+            s << "        lv2:minimum " << fnum(q.min) << " ;\n        lv2:maximum " << fnum(q.max) << " ;\n";
+            if (q.group && *q.group)
+                s << "        pg:group <" << uri << "#" << group_sym(q.group) << "> ;\n";
+            if (const char *u = unit_of(q.unit))
+                s << "        units:unit " << u << " ;\n";
+            if (q.flags & AMYX_DSP_PARAM_LOG)
+                s << "        lv2:portProperty pprops:logarithmic ;\n";
+            if (q.flags & AMYX_DSP_PARAM_STEPPED) {
+                s << "        lv2:portProperty lv2:integer, lv2:enumeration ;\n";
+                for (int v = (int)std::ceil(q.min); v <= (int)std::floor(q.max) && v - (int)q.min < 256; v++) {
+                    char b[64] = "";
+                    if (const char *o = scale_label(n, q.name, v))
+                        snprintf(b, sizeof b, "%s", o);
+                    else if (p->param_str)
+                        p->param_str(mem, i, (float)v, b, sizeof b);
+                    if (!*b)
+                        snprintf(b, sizeof b, "%d", v);
+                    s << "        lv2:scalePoint [ rdfs:label \"" << esc(b) << "\" ; rdf:value " << v << " ] ;\n";
+                }
+            } else if (pi && pi->points) {   // a v8 mark on a continuous port (no lv2:enumeration)
+                // at most one: Zynthian makes any control with 2+ lv2:scalePoint a selector of just those
+                for (uint32_t k = 0; k < pi->num_points && k < 1; k++)
+                    s << "        lv2:scalePoint [ rdfs:label \"" << esc(pi->points[k].label ? pi->points[k].label : "")
+                      << "\" ; rdf:value " << fnum(pi->points[k].value) << " ] ;\n";
             }
-        } else if (pi && pi->points) {   // a v8 mark on a continuous port (no lv2:enumeration)
-            // at most one: Zynthian makes any control with 2+ lv2:scalePoint a selector of just those
-            for (uint32_t k = 0; k < pi->num_points && k < 1; k++)
-                s << "        lv2:scalePoint [ rdfs:label \"" << esc(pi->points[k].label ? pi->points[k].label : "")
-                  << "\" ; rdf:value " << fnum(pi->points[k].value) << " ] ;\n";
-        }
-        std::string r = s.str();
-        r.erase(r.size() - 2);   // the last " ;\n"
-        r += "\n    ]";
-        return r;
-    };
-    for (uint32_t i = 0; i < p->num_params; i++)
-        if (L.param_port[i] >= 0)
-            ports[(size_t)L.param_port[i]] = ctl(i, (p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) != 0);
-    auto simple = [&](int idx, const std::string &body) {
-        if (idx >= 0)
-            ports[(size_t)idx] = "[\n" + body + "\n    ]";
-    };
-    if (L.midi_in >= 0)
-        simple(L.midi_in, "        a lv2:InputPort, atom:AtomPort ;\n        atom:bufferType atom:Sequence ;\n"
-                          "        atom:supports midi:MidiEvent, time:Position ;\n        lv2:designation lv2:control ;\n"
-                          "        lv2:index " + std::to_string(L.midi_in) +
-                              " ;\n        lv2:symbol \"midi_in\" ;\n        lv2:name \"MIDI In\"");
-    auto audio = [&](int idx, bool in, bool left) {
-        std::string sym = std::string(in ? "in_" : "out_") + (left ? "l" : "r");
-        simple(idx, std::string("        a lv2:") + (in ? "InputPort" : "OutputPort") + ", lv2:AudioPort ;\n        lv2:index " +
-                        std::to_string(idx) + " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" +
-                        (in ? "In " : "Out ") + (left ? "L" : "R") + "\" ;\n        pg:group <" + uri + (in ? "#g_in" : "#g_out") +
-                        "> ;\n        lv2:designation pg:" + (left ? "left" : "right"));
-    };
-    audio(L.in_l, true, true);
-    audio(L.in_r, true, false);
-    audio(L.out_l, false, true);
-    audio(L.out_r, false, false);
-    if (L.bend_range >= 0)
-        simple(L.bend_range, "        a lv2:InputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.bend_range) +
-                                 " ;\n        lv2:symbol \"bend_range\" ;\n        lv2:name \"Bend Range\" ;\n"
-                                 "        lv2:default 2.0 ;\n        lv2:minimum 0.0 ;\n        lv2:maximum 24.0 ;\n"
-                                 "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer ;\n"
-                                 "        pg:group <" + uri + "#" + setup_sym + ">");
-    auto meter = [&](int idx, const char *sym, const char *name) {
-        simple(idx, std::string("        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index ") + std::to_string(idx) +
-                        " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" + name +
-                        "\" ;\n        lv2:minimum -60.0 ;\n        lv2:maximum 6.0 ;\n"
-                        "        units:unit units:db ;\n        pg:group <" + uri + "#g_meters>");
-    };
-    meter(L.mon_in_l, "mon_in_l", "In L");
-    meter(L.mon_in_r, "mon_in_r", "In R");
-    meter(L.mon_out_l, "mon_out_l", "Out L");
-    meter(L.mon_out_r, "mon_out_r", "Out R");
-    if (L.latency >= 0)
-        simple(L.latency, "        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.latency) +
-                              " ;\n        lv2:symbol \"latency\" ;\n        lv2:name \"Latency\" ;\n"
-                              "        lv2:designation lv2:latency ;\n        lv2:portProperty lv2:reportsLatency, lv2:integer ;\n"
-                              "        lv2:minimum 0.0 ;\n        lv2:maximum 4096.0 ;\n        units:unit units:frame");
-    // CV (volts; the board: CV outs +-10 V, CV ins -10..+6.3 V -- declared -10..+10)
-    for (int c = 0; c < 2; c++)
-        for (int out = 0; out < 2; out++) {
-            int idx = out ? L.cv_out[c] : L.cv_in[c];
-            std::string sym = std::string(out ? "cv_out_" : "cv_in_") + std::to_string(c + 1);
-            simple(idx, std::string("        a lv2:") + (out ? "OutputPort" : "InputPort") + ", lv2:CVPort ;\n        lv2:index " +
+            std::string r = s.str();
+            r.erase(r.size() - 2);   // the last " ;\n"
+            r += "\n    ]";
+            return r;
+        };
+        for (uint32_t i = 0; i < p->num_params; i++)
+            if (L.param_port[i] >= 0)
+                ports[(size_t)L.param_port[i]] = ctl(i, (p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) != 0);
+        auto simple = [&](int idx, const std::string &body) {
+            if (idx >= 0)
+                ports[(size_t)idx] = "[\n" + body + "\n    ]";
+        };
+        if (L.midi_in >= 0)
+            simple(L.midi_in, "        a lv2:InputPort, atom:AtomPort ;\n        atom:bufferType atom:Sequence ;\n"
+                              "        atom:supports midi:MidiEvent, time:Position ;\n        lv2:designation lv2:control ;\n"
+                              "        lv2:index " + std::to_string(L.midi_in) +
+                                  " ;\n        lv2:symbol \"midi_in\" ;\n        lv2:name \"MIDI In\"");
+        auto audio = [&](int idx, bool in, bool left) {
+            std::string sym = std::string(in ? "in_" : "out_") + (left ? "l" : "r");
+            simple(idx, std::string("        a lv2:") + (in ? "InputPort" : "OutputPort") + ", lv2:AudioPort ;\n        lv2:index " +
                             std::to_string(idx) + " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" +
-                            (out ? "CV Out " : "CV In ") + std::to_string(c + 1) +
-                            "\" ;\n        rdfs:comment \"Volts" +
-                            (out ? std::string(", held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
-                                 : std::string("; the plugin sees the mean over each 32-frame block, one block later (the "
-                                               "board's CV in ") + std::to_string(c + 1) + ")") +
-                            "\" ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"   // (no default: see ctl())
-                            "        pg:group <" + uri + "#g_cv>");
-        }
-    for (size_t k = 0; k < ports.size(); k++)
-        f << ports[k] << (k + 1 < ports.size() ? ", " : " .\n");
-    f.close();
+                            (in ? "In " : "Out ") + (left ? "L" : "R") + "\" ;\n        pg:group <" + uri + (in ? "#g_in" : "#g_out") +
+                            "> ;\n        lv2:designation pg:" + (left ? "left" : "right"));
+        };
+        audio(L.in_l, true, true);
+        audio(L.in_r, true, false);
+        audio(L.out_l, false, true);
+        audio(L.out_r, false, false);
+        if (L.bend_range >= 0)
+            simple(L.bend_range, "        a lv2:InputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.bend_range) +
+                                     " ;\n        lv2:symbol \"bend_range\" ;\n        lv2:name \"Bend Range\" ;\n"
+                                     "        lv2:default 2.0 ;\n        lv2:minimum 0.0 ;\n        lv2:maximum 24.0 ;\n"
+                                     "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer ;\n"
+                                     "        pg:group <" + uri + "#" + setup_sym + ">");
+        auto meter = [&](int idx, const char *sym, const char *name) {
+            simple(idx, std::string("        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index ") + std::to_string(idx) +
+                            " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" + name +
+                            "\" ;\n        lv2:minimum -60.0 ;\n        lv2:maximum 6.0 ;\n"
+                            "        units:unit units:db ;\n        pg:group <" + uri + "#g_meters>");
+        };
+        meter(L.mon_in_l, "mon_in_l", "In L");
+        meter(L.mon_in_r, "mon_in_r", "In R");
+        meter(L.mon_out_l, "mon_out_l", "Out L");
+        meter(L.mon_out_r, "mon_out_r", "Out R");
+        if (L.latency >= 0)
+            simple(L.latency, "        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.latency) +
+                                  " ;\n        lv2:symbol \"latency\" ;\n        lv2:name \"Latency\" ;\n"
+                                  "        lv2:designation lv2:latency ;\n        lv2:portProperty lv2:reportsLatency, lv2:integer ;\n"
+                                  "        lv2:minimum 0.0 ;\n        lv2:maximum 4096.0 ;\n        units:unit units:frame");
+        // CV (volts; the board: CV outs +-10 V, CV ins -10..+6.3 V -- declared -10..+10)
+        for (int c = 0; c < 2; c++)
+            for (int out = 0; out < 2; out++) {
+                int idx = out ? L.cv_out[c] : L.cv_in[c];
+                std::string sym = std::string(out ? "cv_out_" : "cv_in_") + std::to_string(c + 1);
+                simple(idx, std::string("        a lv2:") + (out ? "OutputPort" : "InputPort") + ", lv2:CVPort ;\n        lv2:index " +
+                                std::to_string(idx) + " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" +
+                                (out ? "CV Out " : "CV In ") + std::to_string(c + 1) +
+                                "\" ;\n        rdfs:comment \"Volts" +
+                                (out ? std::string(", held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
+                                     : std::string("; the plugin sees the mean over each 32-frame block, one block later (the "
+                                                   "board's CV in ") + std::to_string(c + 1) + ")") +
+                                "\" ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"   // (no default: see ctl())
+                                "        pg:group <" + uri + "#g_cv>");
+            }
+        for (size_t k = 0; k < ports.size(); k++)
+            f << ports[k] << (k + 1 < ports.size() ? ", " : " .\n");
+        f.close();
+    };
+    write_ttl(uri, n, L, nullptr);
+    for (const auto &v : vars) {
+        amyx_lv2_layout_t Lv;
+        amyx_lv2_layout_v(p, mem, cv_params ? 1 : 0, &v, &Lv);
+        write_ttl(uri + "_" + v.suffix, n + "_" + v.suffix, Lv, &v);
+        printf("  %-14s    variant %s_%s (%u ports)\n", "", n.c_str(), v.suffix, Lv.n_ports);
+    }
     // presets: the port values after load_preset (get_param), route excluded (not a port)
     if (presets) {
         std::ofstream ps(dir + "/presets.ttl");

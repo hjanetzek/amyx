@@ -111,6 +111,10 @@ list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-Wno-shadow>) 
 # set(AMYX_LV2_URI_BASE ...)                 # the per-dir LV2 settings, for this plugin only
 ```
 
+A plugin can also appear as further LV2 plugins (variants: another URI, class, name, no audio
+inputs, fixed params) with `AMYX_LV2_VARIANTS` in `plugins.cmake` or `<name>.cmake`
+(host/lv2/README.md, "Variants").
+
 LV2 URIs are `<AMYX_LV2_URI_BASE><name>`, by default `https://github.com/hjanetzek/amyx/dsp/<name>`;
 third-party repositories should set their own base in `plugins.cmake`. `doap:license` comes from
 the descriptor's `.license` when it is MIT or a common SPDX id (GPL/LGPL/AGPL, BSD, Apache-2.0,

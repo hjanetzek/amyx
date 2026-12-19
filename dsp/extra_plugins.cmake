@@ -32,7 +32,11 @@
 #   <dir>/plugins.cmake           optional, per directory: AMYX_LV2_URI_BASE (LV2 URI = <base><name>,
 #                                 default https://github.com/hjanetzek/amyx/dsp/), AMYX_LV2_MAINTAINER,
 #                                 AMYX_LV2_HOMEPAGE (the TTL's doap:maintainer), AMYX_LV2_NAME_PREFIX
-#                                 (doap:name "<prefix> <Label>", default "AMYX"), AMYX_LV2_LICENSE_URI
+#                                 (doap:name "<prefix> <Label>", default "AMYX"), AMYX_LV2_VARIANTS
+#                                 (more LV2 plugins from one plugin: list entries
+#                                 "<plugin>|<suffix>|<lv2 class>|<name>|in|none|<fixed p=v,...>", see
+#                                 host/lv2/README.md "Variants"; in <name>.cmake the plugin field may be
+#                                 empty: this plugin), AMYX_LV2_LICENSE_URI
 #                                 (doap:license; default: from the descriptor's .license when that is
 #                                 MIT or a common SPDX id; needed for LicenseRef-* ids)
 #   <dir>/fp_modes.txt            optional: "<name> strict|contract|fast" lines for this dir's plugins,
@@ -61,6 +65,7 @@
 #                                           fp_modes.txt, else the base table; callers set
 #                                           AMYX_DSP_FP_TABLE to it before using fp_modes.cmake
 #       AMYX_EXTRA_PROFILE_FRAGMENTS_DIRS   the extra dirs (for amyx_extra_profile_fragments)
+#       AMYX_EXTRA_LV2_VARIANTS             the dirs' and plugins' AMYX_LV2_VARIANTS entries
 #   amyx_extra_profile_fragments(<basename> <out>)
 #     the existing <dir>/profiles/<basename> files of all extra dirs
 include_guard(GLOBAL)
@@ -110,6 +115,7 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(AMYX_LV2_HOMEPAGE "${dir_home}")
   set(AMYX_LV2_NAME_PREFIX "${dir_prefix}")
   set(AMYX_LV2_LICENSE_URI "${dir_lic}")
+  set(AMYX_LV2_VARIANTS "")
   set(cm "")
   if(EXISTS ${pdir}/${name}.cmake AND EXISTS ${pdir}/plugin.cmake)
     message(FATAL_ERROR "extra plugin ${name}: both ${name}.cmake and plugin.cmake in ${pdir}: keep one")
@@ -194,12 +200,21 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(${P}_LV2_HOMEPAGE "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
   set(${P}_LV2_NAME_PREFIX "${AMYX_LV2_NAME_PREFIX}" PARENT_SCOPE)
   set(${P}_LV2_LICENSE_URI "${AMYX_LV2_LICENSE_URI}" PARENT_SCOPE)
+  set(vl "")
+  foreach(v ${AMYX_LV2_VARIANTS})   # an empty plugin field: this plugin
+    if(v MATCHES "^[|]")
+      set(v "${name}${v}")
+    endif()
+    list(APPEND vl "${v}")
+  endforeach()
+  set(${P}_LV2_VARIANTS "${vl}" PARENT_SCOPE)
 endfunction()
 
 # the dir-wide settings of <dir>/plugins.cmake
 function(_amyx_extra_dir_settings dir out_uri out_maint out_home out_prefix out_lic)
   set(AMYX_LV2_NAME_PREFIX "")
   set(AMYX_LV2_LICENSE_URI "")
+  set(AMYX_LV2_VARIANTS "")
   set(AMYX_LV2_URI_BASE "")
   set(AMYX_LV2_MAINTAINER "")
   set(AMYX_LV2_HOMEPAGE "")
@@ -212,6 +227,7 @@ function(_amyx_extra_dir_settings dir out_uri out_maint out_home out_prefix out_
   set(${out_home} "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
   set(${out_prefix} "${AMYX_LV2_NAME_PREFIX}" PARENT_SCOPE)
   set(${out_lic} "${AMYX_LV2_LICENSE_URI}" PARENT_SCOPE)
+  set(_AMYX_DIR_LV2_VARIANTS "${AMYX_LV2_VARIANTS}" PARENT_SCOPE)
 endfunction()
 
 # names of the "<name> ..." lines of a fragment, checked against the dir's plugin subdirectories
@@ -243,6 +259,7 @@ function(amyx_extra_plugins)
   set(names "")
   set(dirs "")
   set(fp_frags "")
+  set(variants "")
   foreach(dir ${AMYX_EXTRA_PLUGIN_DIRS})
     get_filename_component(dir ${dir} ABSOLUTE BASE_DIR ${CMAKE_SOURCE_DIR})   # (relative: to the top-level project)
     if(NOT IS_DIRECTORY ${dir})
@@ -253,6 +270,7 @@ function(amyx_extra_plugins)
     endif()
     list(APPEND dirs ${dir})
     _amyx_extra_dir_settings(${dir} d_uri d_maint d_home d_prefix d_lic)
+    list(APPEND variants ${_AMYX_DIR_LV2_VARIANTS})
     set(sel "")
     if(EXISTS ${dir}/plugins.list)
       _amyx_extra_dep(${dir}/plugins.list)
@@ -287,7 +305,8 @@ function(amyx_extra_plugins)
       endif()
       _amyx_extra_load(${n} ${dir}/${n} ${A_TARGET} "${d_uri}" "${d_maint}" "${d_home}" "${d_prefix}" "${d_lic}")
       list(APPEND names ${n})
-      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX IRAM_SOURCES FLASH_SOURCES LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
+      list(APPEND variants ${AMYX_EXTRA_${n}_LV2_VARIANTS})
+      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX IRAM_SOURCES FLASH_SOURCES LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI LV2_VARIANTS)
         set(AMYX_EXTRA_${n}_${v} "${AMYX_EXTRA_${n}_${v}}" PARENT_SCOPE)
       endforeach()
     endforeach()
@@ -316,6 +335,7 @@ function(amyx_extra_plugins)
     configure_file(${tab}.in ${tab} COPYONLY)
   endif()
   set(AMYX_EXTRA_PLUGINS ${names} PARENT_SCOPE)
+  set(AMYX_EXTRA_LV2_VARIANTS "${variants}" PARENT_SCOPE)
   set(AMYX_EXTRA_FP_TABLE ${tab} PARENT_SCOPE)
   set(AMYX_EXTRA_PROFILE_FRAGMENTS_DIRS ${dirs} PARENT_SCOPE)
   if(names)

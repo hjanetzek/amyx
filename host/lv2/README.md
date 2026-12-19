@@ -54,6 +54,28 @@ license URI (`AMYX_LV2_LICENSE_URI`, for `LicenseRef-*` ids; MIT and common SPDX
 with it. Port groups are `<uri>#g_<group>` and
 presets are `<uri>#preset_<k>`. Port symbols are the param names, which never change.
 
+**A released URI's ports never change** (indices, symbols, kinds, directions). `check_ports.py`
+(ctest `lv2_ports`, CI) compares the bundles with the lists in `host/lv2/ports/`; a different
+arrangement of the same plugin is a new URI: a variant.
+
+## Variants
+
+One amyx plugin can appear as several LV2 plugins: the same bundle and binary
+(`lv2_descriptor(0)` = the plugin, `1..` = its variants), each with its own TTL and URI
+`<uri>_<suffix>`, its own lv2 class and name, optionally no audio inputs, and params fixed to a
+value (set at instantiate, no port, like `route`; amyx_lv2_layout.h numbers the rest by the same
+rules). A variant is an entry `<plugin>|<suffix>|<lv2 class>|<name>|in|none|<param=value,...>`:
+built in (dsp-host/CMakeLists.txt), `-DAMYX_LV2_VARIANTS=...`, or `AMYX_LV2_VARIANTS` in an
+out-of-tree `plugins.cmake` / `<name>.cmake` (there the plugin field may be empty: that plugin;
+the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
+
+- **modal_res_synth** (`https://github.com/hjanetzek/amyx/dsp/modal_res_synth`, "AMYX Modal
+  Synth", `lv2:InstrumentPlugin`): modal_res as a MIDI/MPE instrument, so zynthian offers it as a
+  synth. No audio inputs; `exciter` = Internal, `strum` = Notes and `input_gain` = 1 fixed (they
+  only mean something with an audio exciter). Room is left for an audio-excited instrument
+  variant (e.g. `modal_res_excited`: `in`, exciter In L+R).
+- the test plugin's `oot_gain_fixed` (gain fixed at -6 dB) exercises the out-of-tree route.
+
 ## Ports (in index order)
 
 1. One control input per input param, in param order, with two exceptions:
@@ -133,6 +155,8 @@ The wrapper behaves like the board's slot host:
   Today only plugins that read `io->cv_in` themselves use CV (macro_osc via `cv1_dest`/`cv2_dest`).
 
 ## modal_res
+
+(Its synth variant, `modal_res_synth`: see "Variants" above.)
 
 - **Plugin class.** It is `lv2:SimulatorPlugin`, which zynthian lists as Audio Effect >
   Simulator. It is not an instrument, because zynthian makes an `InstrumentPlugin` a

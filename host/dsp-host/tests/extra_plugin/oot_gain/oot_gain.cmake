@@ -6,3 +6,6 @@ if(AMYX_TARGET STREQUAL "host")
   list(APPEND AMYX_PLUGIN_DEFINITIONS OOT_GAIN_TARGET_HOST=1)
 endif()
 list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+# an LV2 variant (host/lv2/README.md "Variants"): the same binary, its own URI (<URI>_fixed), the gain
+# fixed at -6 dB (no port); the plugin field is empty: this plugin
+list(APPEND AMYX_LV2_VARIANTS "|fixed|lv2:AmplifierPlugin|AMYX Test Gain -6 dB|in|gain=-6")

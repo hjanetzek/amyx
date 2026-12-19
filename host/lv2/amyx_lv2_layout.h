@@ -26,17 +26,58 @@
  *      board-CV-only param (amyx_lv2_board_only, e.g. macro_osc cv1_dest/cv2_dest), in param
  *      order -- appended here, not at their descriptor position, so every other index is the
  *      same with and without them
+ *
+ * Variants (amyx_lv2_variant_t): further LV2 plugins from the same amyx plugin, in the same
+ * bundle and binary (lv2_descriptor(1..)), each with its own URI (<base URI>_<suffix>), class and
+ * name, optionally without audio inputs (no_audio_in), and with params fixed to a value (fixed:
+ * "name=value,..."; set at instantiate, no port: like route). The same rules number a variant's
+ * ports; the base plugin (variant NULL) is unaffected. A released URI's ports never change, so a
+ * new arrangement is a new variant.
  */
 #ifndef AMYX_LV2_LAYOUT_H
 #define AMYX_LV2_LAYOUT_H
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "amyx_dsp.h"
 
 #define AMYX_LV2_MAX_PARAMS 64
+
+typedef struct {
+    const char *suffix;      /* URI and TTL name: <plugin>_<suffix> */
+    const char *name;        /* doap:name ("" = derived as for the base plugin) */
+    const char *lv2_class;   /* e.g. "lv2:InstrumentPlugin" ("" = as the base plugin) */
+    int no_audio_in;         /* 1: no audio input ports (the plugin's inputs read silence) */
+    const char *fixed;       /* "param=value,...": fixed, no port ("" = none) */
+} amyx_lv2_variant_t;
+
+/* the fixed value of param `name` in variant v (1, *val) or 0 */
+static inline int amyx_lv2_fixed(const amyx_lv2_variant_t *v, const char *name, float *val)
+{
+    if (!v || !v->fixed)
+        return 0;
+    size_t n = strlen(name);
+    for (const char *c = v->fixed; *c;) {
+        const char *e = strchr(c, '=');
+        if (!e)
+            break;
+        if ((size_t)(e - c) == n && !strncmp(c, name, n)) {
+            if (val) {
+                char *end;
+                *val = strtof(e + 1, &end);
+            }
+            return 1;
+        }
+        const char *nx = strchr(e, ',');
+        if (!nx)
+            break;
+        c = nx + 1;
+    }
+    return 0;
+}
 
 typedef struct {
     uint32_t n_ports;
@@ -49,7 +90,7 @@ typedef struct {
 
 static inline int amyx_lv2_has_midi(const amyx_dsp_plugin_t *p)
 {
-    return p->note_on || p->midi || p->tempo || p->pitch_bend;
+    return p->note_on || p->midi || p->tempo || p->pitch_bend || (p->api_version >= 9 && p->note_on_ex);
 }
 
 static inline int amyx_lv2_has_audio_in(const amyx_dsp_plugin_t *p)
@@ -90,9 +131,11 @@ static inline int32_t amyx_lv2_insert_route(const amyx_dsp_plugin_t *p, uint32_t
 
 /* mem: an initialized instance (for the insert route's label); cv_params: ports for the
  * board-CV-only params (after the CV ports) */
-static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv_params, amyx_lv2_layout_t *L)
+static inline void amyx_lv2_layout_v(const amyx_dsp_plugin_t *p, void *mem, int cv_params,
+                                     const amyx_lv2_variant_t *var, amyx_lv2_layout_t *L)
 {
     memset(L, 0, sizeof *L);
+    const int audio_in = amyx_lv2_has_audio_in(p) && !(var && var->no_audio_in);
     L->route_param = -1;
     uint32_t k = 0;
     uint32_t first_out = p->num_params;   /* input params after the first output: "late" (group 10) */
@@ -109,12 +152,12 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv
             L->route_param = (int32_t)i;
             continue;
         }
-        if (amyx_lv2_board_only(&p->params[i]))
+        if (amyx_lv2_board_only(&p->params[i]) || amyx_lv2_fixed(var, p->params[i].name, NULL))
             continue;
         L->param_port[i] = (int32_t)k++;
     }
     L->midi_in = amyx_lv2_has_midi(p) ? (int32_t)k++ : -1;
-    if (amyx_lv2_has_audio_in(p)) {
+    if (audio_in) {
         L->in_l = (int32_t)k++;
         L->in_r = (int32_t)k++;
     } else {
@@ -126,7 +169,7 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv
     for (uint32_t i = 0; i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
         if (p->params[i].flags & AMYX_DSP_PARAM_OUTPUT)
             L->param_port[i] = (int32_t)k++;
-    if (amyx_lv2_has_audio_in(p)) {
+    if (audio_in) {
         L->mon_in_l = (int32_t)k++;
         L->mon_in_r = (int32_t)k++;
     } else {
@@ -141,14 +184,19 @@ static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv
     L->cv_out[1] = (int32_t)k++;
     for (uint32_t i = first_out + 1; i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
         if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
-            !amyx_lv2_board_only(&p->params[i]))
+            !amyx_lv2_board_only(&p->params[i]) && !amyx_lv2_fixed(var, p->params[i].name, NULL))
             L->param_port[i] = (int32_t)k++;
     for (uint32_t i = 0; cv_params && i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
         if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
-            amyx_lv2_board_only(&p->params[i]))
+            amyx_lv2_board_only(&p->params[i]) && !amyx_lv2_fixed(var, p->params[i].name, NULL))
             L->param_port[i] = (int32_t)k++;
     L->n_ports = k;
     L->route_value = L->route_param >= 0 ? amyx_lv2_insert_route(p, (uint32_t)L->route_param, mem) : 0;
+}
+
+static inline void amyx_lv2_layout(const amyx_dsp_plugin_t *p, void *mem, int cv_params, amyx_lv2_layout_t *L)
+{
+    amyx_lv2_layout_v(p, mem, cv_params, NULL, L);
 }
 
 #endif

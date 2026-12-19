@@ -33,8 +33,8 @@ def port_blocks(text):
 def main(d):
     bad = 0
     bundles = sorted(Path(d).glob("*.lv2"))
-    for b in bundles:
-        ttl = b / f"{b.stem}.ttl"
+    for b, ttl in [(b, t) for b in bundles for t in sorted(b.glob("*.ttl"))
+                   if t.name not in ("manifest.ttl", "presets.ttl")]:   # the plugin and its variants
         text = ttl.read_text()
         ctl_in = set()
         for blk in port_blocks(text):
@@ -55,7 +55,7 @@ def main(d):
                 if s not in ctl_in:
                     print(f"FAIL {ps.name} ({b.name}): preset sets {s}, not a control input")
                     bad = 1
-        print(f"  {'ok' if not bad else '..'}    {b.name}: {len(ctl_in)} control inputs, {n} preset values")
+        print(f"  {'ok' if not bad else '..'}    {b.name}/{ttl.name}: {len(ctl_in)} control inputs, {n} preset values")
     if not bundles:
         print(f"FAIL no bundles in {d}")
         bad = 1

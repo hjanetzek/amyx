@@ -4,6 +4,8 @@
  * Compiled once per plugin with the plugin's objects linked in:
  *   -DAMYX_LV2_DESC=amyx_dsp_plugin_<name>   the descriptor symbol
  *   -DAMYX_LV2_URI="<plugin URI>"
+ *   -DAMYX_LV2_VARIANTS_H="<header>"          optional: the plugin's LV2 variants (amyx_lv2_layout.h),
+ *                                              lv2_descriptor(1..): their own URI, ports, fixed params
  * The port layout is amyx_lv2_layout.h (shared with the TTL generator, amyx-dsp lv2).
  *
  * Host model, as the board's slot host (the output is bit-identical with `amyx-dsp offline -n 32`
@@ -115,7 +117,17 @@ typedef struct {
     float *parts;
     uint32_t part_frames;
     amyx_mpe_t mpe;                    /* API v9: MIDI -> per-note events */
+    const amyx_lv2_variant_t *var;     /* NULL: the base plugin */
 } inst_t;
+
+#ifdef AMYX_LV2_VARIANTS_H
+#include AMYX_LV2_VARIANTS_H   /* amyx_lv2_var[] (0: the base), amyx_lv2_var_uri[], AMYX_LV2_NVAR */
+#else
+static const amyx_lv2_variant_t amyx_lv2_var[1] = { { NULL, NULL, NULL, 0, NULL } };
+static const char *const amyx_lv2_var_uri[1] = { AMYX_LV2_URI };
+#define AMYX_LV2_NVAR 1
+#endif
+static LV2_Descriptor descriptors[AMYX_LV2_NVAR];
 
 static void *amem(size_t n)
 {
@@ -177,7 +189,16 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
         free(s);
         return NULL;
     }
-    amyx_lv2_layout(P, s->mem, AMYX_LV2_CV_PARAMS, &s->L);
+    {
+        ptrdiff_t vi = d - descriptors;
+        s->var = vi > 0 && vi < (ptrdiff_t)AMYX_LV2_NVAR ? &amyx_lv2_var[vi] : NULL;
+    }
+    amyx_lv2_layout_v(P, s->mem, AMYX_LV2_CV_PARAMS, s->var, &s->L);
+    for (uint32_t i = 0; s->var && i < P->num_params && P->set_param; i++) {   /* a variant's fixed params */
+        float v;
+        if (amyx_lv2_fixed(s->var, P->params[i].name, &v))
+            P->set_param(s->mem, i, v);
+    }
     amyx_mpe_init(&s->mpe, 1);
     if (P->max_parts && P->num_parts && P->process_part && P->process_mix && P->max_parts <= AMYX_DSP_MAX_PARTS &&
         P->part_channels && P->part_channels <= AMYX_DSP_MAX_PART_CHANNELS) {
@@ -594,10 +615,17 @@ static const void *extension_data(const char *uri)
     return NULL;
 }
 
-static const LV2_Descriptor descriptor = {AMYX_LV2_URI, instantiate, connect_port, activate, run,
-                                          deactivate, cleanup, extension_data};
-
+/* 0: the base plugin, 1..: its variants (the same code; instantiate tells them apart by the
+ * descriptor) */
 LV2_SYMBOL_EXPORT const LV2_Descriptor *lv2_descriptor(uint32_t index)
 {
-    return index == 0 ? &descriptor : NULL;
+    if (index >= AMYX_LV2_NVAR)
+        return NULL;
+    LV2_Descriptor *d = &descriptors[index];
+    if (!d->URI) {
+        LV2_Descriptor t = {amyx_lv2_var_uri[index], instantiate, connect_port, activate, run,
+                            deactivate, cleanup, extension_data};
+        *d = t;
+    }
+    return d;
 }
