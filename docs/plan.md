@@ -603,7 +603,7 @@ What the overlay shows (`0001-…s3ve3g-full-device-tree.patch`, the kernel conf
     quantum 960; ALSA `default` → PipeWire), and that stays as it is.
   - The AMYboard card is excluded from PipeWire and opened **exclusively as `hw:`** by
     the target program (RtAudio `LINUX_ALSA`, §4.1).
-  - `amyboard-usbif` ships the udev ENV flags plus a WirePlumber rule that disables the
+  - `amyx-usbif` ships the udev ENV flags plus a WirePlumber rule that disables the
     `caf0` device.
   - `bringup-check.sh` verifies that no PipeWire node exists for it and that its PCM is
     owned only by our process.

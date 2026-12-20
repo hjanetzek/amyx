@@ -6,7 +6,7 @@ jeff@192.168.178.101`), and usb0 is down. Install on the phone only with the use
 go-ahead. `device-testing` owns the kernel and the switch-over.
 
 ## 1. Build
-- The package (`nura-builds/aports/base/amyboard-usbif`) builds this directory with CMake:
+- The package (`nura-builds/aports/lv2/amyx-usbif`) builds this directory with CMake:
   libamyx (`libamyx.so.0`, headers, `amyx.pc`, CMake package `amyx`), `amyx-test`,
   `amyboard-bringup-check`, the udev and WirePlumber rules, and the examples.
   - makedepends: `cmake samurai pkgconf alsa-lib-dev rtaudio-dev rtmidi-dev`, plus `sdl3-dev`
@@ -14,11 +14,11 @@ go-ahead. `device-testing` owns the kernel and the switch-over.
   - rtaudio ≥ 6.0.1 built with ALSA (and JACK); rtmidi ≥ 6.0 with ALSA.
   - The kernel needs the ALSA sequencer (`SND_SEQUENCER`, `snd-seq-midi`) for RtMidi.
     Without it, libamyx falls back to rawmidi (`--midi rawmidi`).
-- After tulipcc is pushed: set `_commit` in `nura-builds/aports/base/amyboard-usbif/APKBUILD`
+- After amyx is pushed: set `_commit` in `nura-builds/aports/lv2/amyx-usbif/APKBUILD`
   to a commit with the CMake build (`host/CMakeLists.txt`), run
-  `abuild checksum`, then `tools/vm-deploy.sh -d s3 -b amyboard-usbif`.
+  `abuild checksum`, then `tools/vm-deploy.sh -d s3 -b amyx-usbif`.
 - Before the push, build inside the VM from a checkout:
-  `pmbootstrap build --arch armv7 --force --src=<tulipcc>/host/ amyboard-usbif`.
+  `pmbootstrap build --arch armv7 --force --src=<amyx>/host/ amyx-usbif`.
 - Install (only with the user's OK): `apk add`, then `sudo udevadm control --reload`.
 
 ## 2. Baseline (Wi-Fi)
