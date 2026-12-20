@@ -83,7 +83,21 @@ const uint32_t kRvClearWords = 512;   // per 16-frame chunk: 2 KiB per 32-frame 
 // of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
 // coarse), Input (exciter, strum, input_gain, level), Setup (route, stereo).
 enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHORD, P_COARSE, P_EXCITER, P_STRUM,
-       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_NOTE_MODE, P_N };   // P_MODEL_ACTIVE: output (v5)
+       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_NOTE_MODE, P_VOICE_MODES, P_N_ALL };   // P_MODEL_ACTIVE: output (v5)
+
+// The polyphony levels (index = the polyphony param): 1/2/4, the module's, and with more voice
+// capacity (AMYX_RINGS_MAX_POLYPHONY, amyx-mi: 16 in the host/LV2 builds, 4 on the board) 8 and 16
+// with a per-voice budget (1.4): voice_modes modes per modal voice, 2 strings per sympathetic voice,
+// the 4-voice chords. The voice_modes param exists only in those builds.
+#if AMYX_RINGS_MAX_POLYPHONY >= 16
+const int32_t kPoly[] = {1, 2, 4, 8, 16};
+#elif AMYX_RINGS_MAX_POLYPHONY >= 8
+const int32_t kPoly[] = {1, 2, 4, 8};
+#else
+const int32_t kPoly[] = {1, 2, 4};
+#endif
+const int kPolyLevels = (int)(sizeof kPoly / sizeof kPoly[0]);
+const int P_N = kPolyLevels > 3 ? P_N_ALL : P_VOICE_MODES;
 
 const amyx_dsp_param_t kParams[P_N] = {
     {"structure", "", 0.0f, 1.0f, 0.4f, 0, "Resonator"},
@@ -91,7 +105,7 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"damping", "", 0.0f, 1.0f, 0.5f, 0, "Resonator"},
     {"position", "", 0.0f, 1.0f, 0.5f, 0, "Resonator"},
     {"model", "", 0.0f, 5.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},
-    {"polyphony", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},   // 1, 2, 4 voices
+    {"polyphony", "", 0.0f, (float)(kPolyLevels - 1), 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},   // 1, 2, 4 (8, 16) voices
     {"chord", "", 0.0f, 10.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Model"},
     {"coarse", "st", -48.0f, 48.0f, 0.0f, 0, "Model"},
     {"exciter", "", 0.0f, 2.0f, 1.0f, AMYX_DSP_PARAM_STEPPED, "Input"},     // 0 ADC L, 1 USB OUT 3+4, 2 internal
@@ -113,6 +127,11 @@ const amyx_dsp_param_t kParams[P_N] = {
     // voice rotation), queued one per chunk past the inhibit, its velocity scaling the internal
     // exciter (Modal: the pulse, the string models: the noise burst; FM Voice: not)
     {"note_mode", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Notes"},
+#if AMYX_RINGS_MAX_POLYPHONY > 4
+    // 1.4 (more than 4 voices only): the modes of each modal voice (the module shares 64 modes:
+    // 64 / polyphony - 4 per voice up to 4 voices); even, the cost per voice is about linear in it
+    {"voice_modes", "", 8.0f, 60.0f, 24.0f, AMYX_DSP_PARAM_STEPPED, "Voices"},
+#endif
 };
 
 // API v8 display labels (params order; NULL = derived from the name)
@@ -133,6 +152,9 @@ const amyx_dsp_param_info_t kParamInfo[P_N] = {
     {"Stereo", nullptr, nullptr, 0},
     {"Active Model", "Act. Model", nullptr, 0},
     {"Note Mode", nullptr, nullptr, 0},
+#if AMYX_RINGS_MAX_POLYPHONY > 4
+    {"Voice Modes", nullptr, nullptr, 0},
+#endif
 };
 
 // enumeration labels (<= 10 characters; the values are stable forever)
@@ -173,7 +195,7 @@ struct ChunkPlan {
     // API v9 per-voice expression (1.3): the voices' targets for this chunk, which voices have a
     // non-neutral target, and whether the strummed voice jumps to its new note's values
     float xt[rings::kMaxPolyphony][5];
-    uint8_t xon;
+    uint32_t xon;
     bool xsnap;
 };
 
@@ -229,6 +251,7 @@ struct St {
     float vxc[rings::kMaxPolyphony][5];  // current values (process_part)
     uint8_t vxa[rings::kMaxPolyphony];   // vxc not neutral (process_part)
     int32_t plain_id;
+    std::atomic<int> voice_modes;        // (1.4) the voice_modes param, for the background's configure
     float in[kChunk], out[kChunk], aux[kChunk];
     float out_l[kChunk], out_r[kChunk];
     uint32_t pos;
@@ -260,7 +283,6 @@ struct St {
 
 St *st(void *mem) { return static_cast<St *>(mem); }
 
-const int32_t kPoly[3] = {1, 2, 4};
 
 // API v9 per-voice expression (1.3): the kinds modal_res keeps (index into the x[] arrays) and their
 // neutral values; the mapping onto the patch is in process_part (voice_patch)
@@ -398,6 +420,7 @@ void configure(St *s, int k, int model, int poly, bool global_rng)
         for (int i = 0; i < rings::kNumStrings; i++)
             P.string_[i].set_rng(g);
     }
+    P.set_voice_modes(s->voice_modes.load(std::memory_order_relaxed));
     P.set_polyphony(kPoly[poly]);
     P.set_model((rings::ResonatorModel)model);
     rings::PerformanceState ps;
@@ -484,6 +507,7 @@ int init(void *mem, void *, float sr, uint32_t max_block)
         s->p[i] = kParams[i].def;
     s->active = 0;
     s->active_a.store(0);
+    s->voice_modes.store(24, std::memory_order_relaxed);   // (kParams[P_VOICE_MODES].def where it exists)
     s->active_model = s->target_model = (int)kParams[P_MODEL].def;
     s->active_poly = s->target_poly = (int)kParams[P_POLY].def;
     s->part[0].Init(reverb_ram(s, 0));
@@ -515,6 +539,19 @@ int init(void *mem, void *, float sr, uint32_t max_block)
     x_reset(s);
     s->plain_id = -2;
     return 0;
+}
+
+// (1.4) the voice_modes param on Part k's modal voices beyond 4 (cheap: the number of modes each
+// resonator computes); process thread, for the playing Part (at a set_param and at a swap: a
+// preparation may have used an older value)
+void apply_voice_modes(St *s, int k)
+{
+    rings::Part &P = s->part[k];
+    int n = s->voice_modes.load(std::memory_order_relaxed);
+    P.set_voice_modes(n);
+    if (P.polyphony_ > rings::kModulePolyphony && P.model_ == rings::RESONATOR_MODEL_MODAL)
+        for (int v = 0; v < P.polyphony_; v++)
+            P.resonator_[v].set_resolution(n);
 }
 
 const int32_t kPingPattern[] = {1, 0, 2, 1, 0, 2, 1, 0};   // rings/dsp/part.cc
@@ -622,7 +659,7 @@ void plan_chunk(St *s, ChunkPlan &c)
     for (int v = 0; v < rings::kMaxPolyphony; v++) {
         memcpy(c.xt[v], s->vx[v], sizeof c.xt[v]);
         if (!x_is_neutral(s->vx[v]))
-            c.xon |= (uint8_t)(1u << v);
+            c.xon |= 1u << v;
     }
     P.note_[P.active_voice_] = P.note_filter_.note();
     c.poly = P.polyphony_;
@@ -661,6 +698,7 @@ void plan_chunk(St *s, ChunkPlan &c)
             s->active = 1 - s->active;
             s->active_model = s->target_model;
             s->active_poly = s->target_poly;
+            apply_voice_modes(s, s->active);   // (prepared, maybe with an older voice_modes)
             s->active_a.store(s->active, std::memory_order_release);
             s->pending = false;
             s->swaps.fetch_add(1, std::memory_order_relaxed);
@@ -724,6 +762,7 @@ uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
                 if (s->parked && s->frames >= due && s->ready.load(std::memory_order_acquire) == w) {
                     s->parked = false;
                     s->pending = false;
+                    apply_voice_modes(s, s->active);
                     s->active_model = (int)((w >> 4) & 0xF);
                     s->active_poly = (int)(w & 0xF);
                     s->swaps.fetch_add(1, std::memory_order_relaxed);
@@ -808,7 +847,7 @@ void render_string(rings::Part &P, int32_t voice, const ChunkPlan &c, float freq
 
     if (P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING ||
         P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING_QUANTIZED) {
-        num_strings = 2 * rings::kMaxPolyphony / P.polyphony_;
+        num_strings = P.strings_per_voice();   // (2 x 4 / polyphony up to 4 voices; 2 beyond)
         float parameter = P.model_ == rings::RESONATOR_MODEL_SYMPATHETIC_STRING ? patch.structure
                                                                                : 2.0f + performance_state.chord;
         P.ComputeSympatheticStringsNotes(performance_state.tonic + performance_state.fm,
@@ -1171,6 +1210,12 @@ void set_param(void *mem, uint32_t i, float v)
     if (i >= P_N)
         return;
     s->p[i] = clampf(v, kParams[i].min, kParams[i].max);
+    if (i == P_VOICE_MODES) {   // (1.4) the playing Part's modal voices now (cheap), later configurations too
+        s->voice_modes.store((int)(s->p[i] + 0.5f), std::memory_order_relaxed);
+        if (!s->parked && !(kNumParts == 1 && s->pending))   // (single Part: not while reconfigured)
+            apply_voice_modes(s, s->active);
+        return;
+    }
     if (i != P_MODEL && i != P_POLY)
         return;
     int m = (int)s->p[P_MODEL], po = (int)s->p[P_POLY];
@@ -1237,15 +1282,15 @@ void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
         return;
     int k = (int)(v + 0.5f);
     const char *t = nullptr;
-    static const char *const kPolyS[3] = {"1", "2", "4"};
+    static const char *const kPolyS[5] = {"1", "2", "4", "8", "16"};
     if ((i == P_MODEL || i == P_MODEL_ACTIVE) && k >= 0 && k < 6) t = kModels[k];
-    else if (i == P_POLY && k >= 0 && k < 3) t = kPolyS[k];
+    else if (i == P_POLY && k >= 0 && k < kPolyLevels) t = kPolyS[k];
     else if (i == P_EXCITER && k >= 0 && k < 3) t = kExc[k];
     else if (i == P_STRUM && k >= 0 && k < 2) t = kStrum[k];
     else if (i == P_ROUTE && k >= 0 && k < 3) t = kRoute[k];
     else if (i == P_STEREO && k >= 0 && k < 3) t = kStereo[k];
     else if (i == P_NOTE_MODE && k >= 0 && k < 2) t = kNoteMode[k];
-    else if (i == P_CHORD && k >= 0 && k < 11) t = (mem && (int)st(mem)->p[P_POLY] == 2) ? kIntervals[k] : kChords[k];
+    else if (i == P_CHORD && k >= 0 && k < 11) t = (mem && (int)st(mem)->p[P_POLY] >= 2) ? kIntervals[k] : kChords[k];
     if (t) {
         strncpy(buf, t, len - 1);
         buf[len - 1] = 0;
@@ -1393,10 +1438,15 @@ void pitch_bend(void *mem, float semitones)
 extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     AMYX_DSP_API_VERSION,
     amyx_mi_name,
-    "modal/string resonator, 6 models, polyphony 1/2/4 (code by Emilie Gillet, MIT); runs at the host's "
+    "modal/string resonator, 6 models, polyphony 1/2/4"
+#if AMYX_RINGS_MAX_POLYPHONY >= 16
+    "/8/16"
+#endif
+    " (code by Emilie Gillet, MIT); runs at the host's "
     "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010301u,   // 1.3.1: note_mode poly: the global pitch bend moves every voice (was: the strummed one).
+    0x010400u,   // 1.4: up to 16 voices in the host/LV2 builds (AMYX_RINGS_MAX_POLYPHONY, amyx-mi),
+                 // voice_modes; 1/2/4 unchanged. 1.3.1: note_mode poly: the global pitch bend moves every voice (was: the strummed one).
                  // 1.3: API v9 per-note events (MPE through the hosts): per-voice tuning, pressure,
                  // brightness, release, volume; note_mode poly steals predictably (oldest released,
                  // then oldest held). 1.2.1: stereo=mono no longer cancels String+Reverb (out - aux); NO_REVERB: model 5

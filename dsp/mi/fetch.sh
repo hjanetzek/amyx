@@ -26,5 +26,5 @@ fetch() {	# dir url commit
 
 # amyx-mi: pichenettes/eurorack f4cfa769 + the amyx commits (MIT code; only plaits/ and rings/ are
 # compiled), and stmlib (unpatched) at the commit eurorack pins
-fetch eurorack "${AMYX_MI_REPO:-https://github.com/hjanetzek/amyx-mi.git}" 1fdc6e2b31010f79f9057a0e47e599a0bb8d6b39
+fetch eurorack "${AMYX_MI_REPO:-https://github.com/hjanetzek/amyx-mi.git}" 6db59b15814a8dd820b3a372e2a84aded53ce6b4
 fetch stmlib https://github.com/pichenettes/stmlib.git e3bd7c9cc00e4364166f9905c0509b6ffd0535ec

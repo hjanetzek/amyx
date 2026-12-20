@@ -30,3 +30,4 @@ name AMYX Modal Resonator
 27 cv_out_1 out cv
 28 cv_out_2 out cv
 29 note_mode in control
+30 voice_modes in control

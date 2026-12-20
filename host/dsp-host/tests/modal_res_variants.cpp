@@ -150,8 +150,47 @@ static float play(int model, int stereo, float position, bool split = false, std
     return x.run(1.0, split, trace);
 }
 
-int main()
+// --hash: an FNV-1a hash of renders at polyphony 1/2/4 (every model, notes, mono/poly note mode,
+// serial and split), for comparing builds with different voice capacity (AMYX_RINGS_MAX_POLYPHONY:
+// 1/2/4 must not change with it)
+static int hash_mode()
 {
+    uint32_t h = 2166136261u;
+    for (int model = 0; model < 6; model++)
+        for (int poly = 0; poly < 3; poly++)
+            for (int nm = 0; nm < 2; nm++)
+                for (int split = 0; split < 2; split++) {
+                    Inst x;
+                    x.set("exciter", 2.0f);
+                    x.set("model", (float)model);
+                    x.set("polyphony", (float)poly);
+                    x.set("note_mode", (float)nm);
+                    x.set("damping", 0.7f);
+                    x.run(0.2);
+                    std::vector<float> tr;
+                    for (int k = 0; k < 6; k++) {
+                        P->note_on(x.mem, (uint8_t)(48 + 5 * k), 0.8f);
+                        x.run(0.05, split != 0, &tr);
+                    }
+                    P->pitch_bend(x.mem, 1.5f);
+                    x.run(0.2, split != 0, &tr);
+                    for (float v : tr) {
+                        uint32_t u;
+                        memcpy(&u, &v, 4);
+                        for (int b = 0; b < 4; b++) {
+                            h ^= (u >> (8 * b)) & 255u;
+                            h *= 16777619u;
+                        }
+                    }
+                }
+    printf("%08x\n", h);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "--hash"))
+        return hash_mode();
     printf("modal_res variant: %s%s%s\n",
 #ifdef AMYX_MODAL_RES_NO_REVERB
            "NO_REVERB ",

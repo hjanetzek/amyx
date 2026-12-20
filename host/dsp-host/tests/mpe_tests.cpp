@@ -269,18 +269,18 @@ struct Inst {
 static amyx_dsp_note_t note(int32_t id, int key, float vel = 0.8f) { return {id, (uint8_t)key, 1, vel}; }
 
 // a poly, internal-exciter setup (polyphony 4, note_mode poly)
-static void poly_setup(Inst &x, int model = 0)
+static void poly_setup(Inst &x, int model = 0, int level = 2)
 {
     x.set("exciter", 2);
     x.set("model", (float)model);
-    x.set("polyphony", 2);   // 4 voices
+    x.set("polyphony", (float)level);   // 2: 4 voices (3: 8, 4: 16 in the 16-voice builds)
     x.set("note_mode", 1);
     x.set("damping", 0.8f);
     x.run(200);   // the swap to the configuration
 }
 
 // an MPE-ish performance: 3 notes with per-note tuning/pressure/brightness/volume, releases
-static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr)
+static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr, int extra_notes = 0)
 {
     auto on = [&](int32_t id, int key) {
         amyx_dsp_note_t n = note(id, key);
@@ -295,6 +295,11 @@ static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr
     x.run(20, mode, tr);
     on(11, 55);
     on(12, 60);
+    for (int k = 0; k < extra_notes; k++) {   // (many voices: more notes, each with its own tuning)
+        on(20 + k, 40 + 3 * k);
+        x.P->note_expr(x.mem, 20 + k, AMYX_DSP_NOTE_EXPR_TUNING, 0.1f * (float)k);
+        x.run(1, mode, tr);
+    }
     for (int b = 0; b < 60; b++) {
         if (neutral_expr) {
             ex(10, AMYX_DSP_NOTE_EXPR_TUNING, 0.0f);
@@ -384,6 +389,26 @@ static void test_modal_res(const amyx_dsp_plugin_t *P)
         snprintf(d, sizeof d, "model %d with expressions: serial == split == split on 2 threads, bit-exact", model);
         check(a == b && a == c && energy(a) > 0, d);
     }
+    // 8 and 16 voices (the host/LV2 builds): serial == split (8/16 parts) == split on 2 threads
+    float pmax = 0;
+    for (uint32_t i = 0; i < P->num_params; i++)
+        if (!strcmp(P->params[i].name, "polyphony"))
+            pmax = P->params[i].max;
+    for (int level = 3; level <= (int)pmax; level++)
+        for (int model : {0, 2, 1}) {
+            std::vector<float> a, b, c;
+            Inst x(P), y(P), z(P);
+            poly_setup(x, model, level);
+            poly_setup(y, model, level);
+            poly_setup(z, model, level);
+            perform(x, 0, &a, false, 14);
+            perform(y, 1, &b, false, 14);
+            perform(z, 2, &c, false, 14);
+            char d[140];
+            snprintf(d, sizeof d, "%d voices, model %d, 17 notes with expressions: serial == split == split on 2 threads",
+                     1 << level, model);
+            check(a == b && a == c && energy(a) > 0, d);
+        }
     // the expressions do something
     {
         std::vector<float> a, b;
@@ -586,6 +611,60 @@ static void test_host(const amyx_dsp_plugin_t *P)
     check(e == f && energy(e) > 0, "plain keyboard on ch 1: MPE on == MPE off");
 }
 
+// 16 voices: 16 notes on channels 1..16 (the master and the 15 members of the default zone), each
+// note keeps a voice: a member bend on note k's channel changes the output (the note still has
+// its voice), the master's (global) bend too
+static void test_16_voices(const amyx_dsp_plugin_t *P)
+{
+    float pmax = 0;
+    for (uint32_t i = 0; i < P->num_params; i++)
+        if (!strcmp(P->params[i].name, "polyphony"))
+            pmax = P->params[i].max;
+    if (pmax < 4) {
+        printf("16 voices: not in this build (polyphony max %g)\n", pmax);
+        return;
+    }
+    printf("16 voices: MPE, 16 notes\n");
+    auto render = [&](int bend_ch, std::vector<float> &tr) {
+        SlotHost h(kSr, kN);
+        int s = h.add(P);
+        for (auto kv : {std::make_pair("exciter", 2.0f), {"polyphony", 4.0f}, {"note_mode", 1.0f}, {"damping", 0.9f}})
+            h.set_param_now(s, (uint32_t)h.find_param(s, kv.first), kv.second);
+        std::vector<float> o[AMYX_DSP_NUM_OUT];
+        for (auto &v : o)
+            v.assign(kN, 0);
+        float *op[AMYX_DSP_NUM_OUT] = {o[0].data(), o[1].data(), o[2].data(), o[3].data()};
+        const float *ip[AMYX_DSP_NUM_IN] = {};
+        for (int b = 0; b < 300; b++)
+            h.process_block(ip, op, kN);
+        for (int ch = 0; ch < 16; ch++) {
+            uint8_t m[3] = {(uint8_t)(0x90 | ch), (uint8_t)(36 + 2 * ch), 100};
+            h.post_midi(m, 3);
+            h.process_block(ip, op, kN);
+        }
+        if (bend_ch >= 0) {
+            uint8_t m[3] = {(uint8_t)(0xE0 | bend_ch), 0, 0x50};
+            h.post_midi(m, 3);
+        }
+        for (int b = 0; b < 100; b++) {
+            h.process_block(ip, op, kN);
+            tr.insert(tr.end(), o[0].begin(), o[0].end());
+            tr.insert(tr.end(), o[1].begin(), o[1].end());
+        }
+    };
+    std::vector<float> ref;
+    render(-1, ref);
+    int moved = 0;
+    for (int ch = 0; ch < 16; ch++) {
+        std::vector<float> t;
+        render(ch, t);
+        moved += t != ref;
+    }
+    char d[120];
+    snprintf(d, sizeof d, "16 notes, a bend on each note's channel (ch 1 = global): %d/16 change the output", moved);
+    check(moved == 16 && energy(ref) > 0, d);
+}
+
 int main()
 {
     test_translator();
@@ -593,6 +672,7 @@ int main()
     if (P) {
         test_modal_res(P);
         test_host(P);
+        test_16_voices(P);
     } else {
         printf("modal_res_0 not in the registry (MI sources not fetched): skipped\n");
     }

@@ -373,6 +373,20 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.4: up to 16 voices (host/LV2 builds).** The voice capacity is amyx-mi's
+`AMYX_RINGS_MAX_POLYPHONY` (CMake `AMYX_MI_MAX_POLYPHONY`, default 16 in the host/LV2 builds; the
+board's firmware keeps 4). `polyphony` then has the levels 1/2/4/8/16; 1/2/4 render exactly as
+before (the module's shared budget: 64 / polyphony - 4 modes per modal voice, 2 x 4 / polyphony
+strings per sympathetic voice; ctest `modal_res_capacity` compares capacity 4 and 16). 8 and 16
+voices budget per voice: `voice_modes` modes per modal voice (8..60, default 24; a new param in
+these builds only, LV2 port `voice_modes`), 2 strings per sympathetic voice with the 4-voice
+chords, one string or FM voice each. Every voice is a part (`num_parts` up to 16;
+`AMYX_DSP_MAX_PARTS` is now 16, the board hosts 8). mem: ~1.0 MiB (was 352 KiB) at capacity 16.
+Host cost per 32-frame block (Threadripper 3960X, one core, serial): modal 1 voice 4.2 us, 4
+voices 4.5 us, 8 voices (24 modes) 13 us, 16 voices 26 us (voice_modes 8/16/32/60: 12/19/32/55
+us); string 16 voices 13 us, FM 16 us. A Pi 5 core is roughly 2.5x slower: 16 modal voices about
+65 us = ~10 % of a block, less with the split over cores.
+
 **modal_res 1.3.1:** in note_mode poly the global pitch bend (plain MIDI, the MPE master
 channel) moves every sounding voice, smoothed per chunk like the per-note expression; 1.2/1.3.0
 latched it into the voice being strummed (the older voices kept the bend of their strike).

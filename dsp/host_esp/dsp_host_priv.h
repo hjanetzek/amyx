@@ -28,7 +28,7 @@
 
 // Voice-parallel split (4i, API v6): inline slots of plugins with max_parts render their
 // parts on both cores in the same block (dsp_host_rt.c); s->v6 = the plugin when it splits.
-#define DSP_MAX_PARTS    AMYX_DSP_MAX_PARTS
+#define DSP_MAX_PARTS    8           // the board: <= AMYX_DSP_MAX_PARTS (16); more parts: serial
 #define DSP_MAX_PART_CH  AMYX_DSP_MAX_PART_CHANNELS
 #define DSP_SPLIT_DL_PCT 90          // barrier deadline: % of the block from the block start
 #define DSP_SPLIT_CORE0_PCT 90       // admission: core 0 (worker slots + split shares) <= 90 %

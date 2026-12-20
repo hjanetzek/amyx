@@ -387,7 +387,7 @@ static inline const amyx_dsp_param_info_t *amyx_dsp_param_info(const amyx_dsp_pl
     return p->api_version >= 8 && p->param_info && k < p->num_params ? &p->param_info[k] : NULL;
 }
 
-#define AMYX_DSP_MAX_PARTS 8
+#define AMYX_DSP_MAX_PARTS 16   // (was 8 before modal_res 1.4; the board hosts at most 8: DSP_MAX_PARTS)
 #define AMYX_DSP_MAX_PART_CHANNELS 4
 
 #define AMYX_DSP_BUS(k) (1u << (k))

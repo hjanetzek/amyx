@@ -663,6 +663,12 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                     if (t > w)
                         w = t;
                 }
+                // a configuration that simply costs more (e.g. modal_res at 16 voices) is not a
+                // spike: the excess of its settled cost over the steady one is taken off
+                d.h.run_background_sync();
+                double after = d.median(48);
+                if (after > steady)
+                    w -= after - steady;
                 k.events++;
                 return std::make_pair(w, what);
             };
@@ -682,7 +688,8 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 }
                 d.h.set_param_now(0, i, q.def);
                 d.h.run_background_sync();
-                d.run(0.02);
+                d.run(0.02 + (double)window * 32.0 / (double)g_sr);   // (back at the default, swapped)
+                d.h.run_background_sync();
             }
             for (uint32_t k = 0; k < p->num_presets; k++) {
                 Event e{};
