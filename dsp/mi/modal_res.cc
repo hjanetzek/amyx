@@ -10,10 +10,10 @@
 // the FX send, like the other fx); with exciter=internal it plays as a note-driven voice.
 //
 // Rendering: fixed 16-frame chunks (the module uses 24; the strummer, the note filter and the
-// string LFOs are set up for the chunk rate, mi_prepare.py AMYX_RINGS_CHUNK) through a FIFO: +16
+// string LFOs are set up for the chunk rate, amyx-mi AMYX_RINGS_CHUNK) through a FIFO: +16
 // frames (0.33 ms) latency, output independent of the host block size. Memory: the Part object and
 // the 64 KiB reverb RAM in mem. Sample rate: the module's kSampleRate is a runtime value
-// (mi_prepare.py), set to the host's rate at init, so 44.1 kHz runs with the module's own tuning
+// (amyx-mi), set to the host's rate at init, so 44.1 kHz runs with the module's own tuning
 // and time constants; only the reverb's delay lengths are in samples (8.8 % shorter at 44.1 kHz:
 // a slightly smaller room).
 #include <algorithm>
@@ -29,7 +29,7 @@
 #include "stmlib/dsp/units.h"
 
 namespace rings {
-float kSampleRate = 48000.0f;   // the module's rate, at run time (rings/dsp/dsp.h, mi_prepare.py)
+float kSampleRate = 48000.0f;   // the module's rate, at run time (rings/dsp/dsp.h, amyx-mi)
 }
 
 namespace {

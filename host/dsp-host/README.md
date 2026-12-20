@@ -404,7 +404,7 @@ small-host builds are tested as such: `modal_res_variant_{default,no_reverb,sing
 
 **modal_res 1.2.**
 - **Chunk-rate constants:** the note filter and the string LFOs run at the 16-frame chunk rate
-  (`AMYX_RINGS_CHUNK` in `mi_prepare.py`). The module derives them from its 24-frame calls, so
+  (`AMYX_RINGS_CHUNK` in amyx-mi's `rings/dsp/part.cc`). The module derives them from its 24-frame calls, so
   in 1.1 they ran 1.5x fast. This changes the sympathetic-string models audibly, slightly.
 - **The host's sample rate:** Rings' `kSampleRate` is a runtime value set at init. 44.1 kHz runs
   with the module's own tuning and time constants instead of a retune; only the reverb's delays
@@ -426,7 +426,7 @@ small-host builds are tested as such: `modal_res_variant_{default,no_reverb,sing
 
 **modal_res 1.1 (API v6 parts).** Each voice is a part (polyphony 1/2/4); `rings::Part::Process`
 is split into planning, per-voice renders and the mix. The voice renders are copied verbatim
-from `part.cc`, with the shared buffers moved per call; `mi_prepare.py` makes `Part`'s members
+from `part.cc`, with the shared buffers moved per call; amyx-mi (the eurorack fork) makes `Part`'s members
 public.
 
 The global `stmlib::Random`, which the plucker and the strings' dispersion use, is replaced by

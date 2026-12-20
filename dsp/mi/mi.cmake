@@ -5,8 +5,8 @@
 #   amyx_mi_build(TARGET <target> [LIST <mi.list>] [SRC <fetch dir>] [IRAM] [SNAP_PSRAM]
 #                 [EXTRA_FLAGS <target flags...>] [OUT_DESCRIPTORS <var>] [OUT_OBJECTS <var>])
 #
-# Per plugin: tools/mi_prepare.py lists the module's sources (from its test makefile) and stages
-# patched headers. The glue (macro_osc.cc, ...) and the code with state are compiled into an
+# Per plugin: tools/mi_prepare.py lists the module's sources (from its test makefile; the code is
+# amyx-mi, the eurorack fork with the amyx changes as commits: fetch.sh). The glue (macro_osc.cc, ...) and the code with state are compiled into an
 # OBJECT library, partially linked (ld -r), and turned into one object per instance by
 # ../logue/tools/logue_prefix.py: every defined symbol prefixed (lgu_<name>_<k>_...: stmlib's
 # globals become per instance), the descriptor bound to amyx_dsp_plugin_<name>_<k>, the state

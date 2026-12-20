@@ -2,16 +2,22 @@ Third-party code used by the MI-based plugins (dsp/mi: macro_osc, modal_res)
 ===========================================================================================
 
 None of it is vendored in this repository: fetch.sh fetches it at pinned commits into src/
-(gitignored), and the build compiles it from there (patched header/table copies go to the build
-directory). Builds that include these plugins must carry this notice.
+(gitignored), and the build compiles it from there. Builds that include these plugins must carry
+this notice.
 
+hjanetzek/amyx-mi -- https://github.com/hjanetzek/amyx-mi (branch amyx), a fork of
+pichenettes/eurorack: upstream @ f4cfa7697095a28d292bff758beb51deb49b5a86 plus the amyx changes
+as separate commits (const tables, Part's members public, the chunk rate, the runtime sample
+rate, per-object random streams with stmlib's utils/random.h extended and carried in amyx/,
+plaits' background engine preparation and exact 48 kHz). Same MIT license.
 pichenettes/eurorack -- https://github.com/pichenettes/eurorack
-  @ f4cfa7697095a28d292bff758beb51deb49b5a86
+  @ f4cfa7697095a28d292bff758beb51deb49b5a86 (the fork's base)
   Used: plaits/dsp/**, plaits/resources.*, plaits/user_data.h (desktop TEST variant),
         rings/dsp/**, rings/resources.*
   pichenettes/stmlib -- https://github.com/pichenettes/stmlib
   @ e3bd7c9cc00e4364166f9905c0509b6ffd0535ec
-  Used: stmlib.h, dsp/* (units.cc, headers), utils/random.cc, utils/*.h
+  Used: stmlib.h, dsp/* (units.cc, headers), utils/random.cc, utils/*.h (utils/random.h: the
+  extended copy in amyx-mi's amyx/stmlib/utils/)
 
   MIT License. Copyright 2012-2021 Emilie Gillet (emilie.o.gillet@gmail.com). Every compiled
   file carries the MIT notice in its header; the repository README states "Code (STM32F
