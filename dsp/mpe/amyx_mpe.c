@@ -93,8 +93,37 @@ static void channel_expr(const amyx_mpe_t *m, int c, int what, const amyx_mpe_ou
             per_note(m, &m->notes[i], what, o);
 }
 
+/* note_cc: a member channel's last value of a per-note CC (the most recent AMYX_MPE_CC_MEM numbers) */
+static void cc_remember(amyx_mpe_t *m, int c, uint8_t num, uint8_t val)
+{
+    int n = m->cc_n[c], k;
+    for (k = 0; k < n && m->cc_num[c][k] != num; k++) {
+    }
+    if (k == n) {   /* new: append, or drop the least recently used (index 0) */
+        if (n == AMYX_MPE_CC_MEM) {
+            for (int j = 1; j < n; j++) {
+                m->cc_num[c][j - 1] = m->cc_num[c][j];
+                m->cc_val[c][j - 1] = m->cc_val[c][j];
+            }
+            k = n - 1;
+        } else {
+            m->cc_n[c] = (uint8_t)++n;
+        }
+    } else {        /* known: move to the end (most recent) */
+        for (int j = k + 1; j < n; j++) {
+            m->cc_num[c][j - 1] = m->cc_num[c][j];
+            m->cc_val[c][j - 1] = m->cc_val[c][j];
+        }
+        k = n - 1;
+    }
+    m->cc_num[c][k] = num;
+    m->cc_val[c][k] = val;
+}
+
 static void mcm(amyx_mpe_t *m, int c, int members)
-{   /* MPE Configuration Message: zones never overlap (the other zone shrinks) */
+{
+    for (int k = 0; k < 16; k++)   /* the remembered per-note CCs start over */
+        m->cc_n[k] = 0;   /* MPE Configuration Message: zones never overlap (the other zone shrinks) */
     if (members > 15)
         members = 15;
     if (c == 0) {
@@ -160,8 +189,11 @@ void amyx_mpe_midi(amyx_mpe_t *m, const uint8_t *msg, uint32_t len, const amyx_m
         amyx_dsp_note_t e = { n->id, n->key, n->ch, (float)msg[2] / 127.0f };
         if (o->note_on)
             o->note_on(o->ctx, &e);
-        if (member)   /* the channel's current state is the note's initial expression */
+        if (member) {   /* the channel's current state is the note's initial expression */
             per_note(m, n, (m->bend[c] != 8192 ? 1 : 0) | (m->press[c] ? 2 : 0) | (m->has74[c] ? 4 : 0), o);
+            for (int k = 0; m->note_cc && o->expr && k < m->cc_n[c]; k++)
+                o->expr(o->ctx, n->id, AMYX_DSP_NOTE_EXPR_CC_BASE + m->cc_num[c][k], (float)m->cc_val[c][k] / 127.0f);
+        }
     } else if ((type == 0x80 || type == 0x90) && len >= 3) {
         amyx_mpe_note_t *n = find(m, (uint8_t)c, msg[1]);
         if (n)
@@ -189,6 +221,8 @@ void amyx_mpe_midi(amyx_mpe_t *m, const uint8_t *msg, uint32_t len, const amyx_m
         else if (num == 99 || num == 98) m->rpn_sel[c] = 0;   /* NRPN: not ours */
         else if (num == 6) { m->data_msb[c] = val; rpn_data(m, c, -1, o); }
         else if (num == 38) rpn_data(m, c, val, o);
+        if (num == 121)   /* reset all controllers: the remembered per-note CCs too */
+            m->cc_n[c] = 0;
         if (num == 120 || num == 123) {
             for (int i = 0; i < AMYX_MPE_MAX_NOTES; i++)
                 m->notes[i].used = 0;
@@ -207,6 +241,7 @@ void amyx_mpe_midi(amyx_mpe_t *m, const uint8_t *msg, uint32_t len, const amyx_m
                 uint32_t k = AMYX_DSP_NOTE_EXPR_CC_BASE + num;
                 float v = (float)val / 127.0f;
                 if (member) {
+                    cc_remember(m, c, num, val);
                     for (int i = 0; i < AMYX_MPE_MAX_NOTES; i++)
                         if (m->notes[i].used && m->notes[i].ch == c)
                             o->expr(o->ctx, m->notes[i].id, k, v);

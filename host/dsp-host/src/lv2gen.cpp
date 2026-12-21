@@ -205,17 +205,18 @@ static const char *param_comment(const std::string &n, const std::string &param)
         {"modal_res.position", "Excitation position along the string/object: changes the spectrum (comb filter)."},
         {"modal_res.model", "Resonator model; structure/brightness/damping change meaning per model (models.json). "
                             "A change is prepared in the background and crossfades in ~64 ms later."},
-        {"modal_res.polyphony", "Voices: 1, 2 or 4. More voices let notes ring on, each with fewer modes. "
-                                "Changes like model (background, ~64 ms)."},
+        {"modal_res.polyphony", "Voices: 1, 2 or 4 (and 8, 16 in the 16-voice host builds). More voices let notes "
+                                "ring on; up to 4 they share the module's 64 modes (fewer each), beyond 4 every "
+                                "voice has voice_modes modes. Changes like model (background, ~64 ms)."},
         {"modal_res.chord", "Chord of the quantized sympathetic strings (model Symp. Q; no effect on the others). "
-                            "With 4 voices the entries are two-note intervals (-Oct, M2, m3, M3, 4th, 5th, M6, m7, "
+                            "With 4 or more voices the entries are two-note intervals (-Oct, M2, m3, M3, 4th, 5th, M6, m7, "
                             "M7, Oct, +-Oct) instead of these chords."},
         {"modal_res.stereo", "The module's two outputs are odd/even partials (one voice) or odd/even voices. "
                              "Odd/Even: odd -> L, even -> R; Mono: their sum on both; Auto: mono for one voice of "
                              "Modal and FM Voice (whose even partials vanish at position 0.5), else odd/even."},
         {"modal_res.coarse", "Transposition in semitones; without notes, the pitch."},
         {"modal_res.note_mode", "Mono: the newest held note sets the pitch (the module). Poly: every note-on strums a "
-                                "voice of its own (with polyphony 2/4), its velocity setting the internal exciter's level."},
+                                "voice of its own (with polyphony 2 or more), its velocity setting the internal exciter's level."},
         {"modal_res.exciter", "What excites the resonator: In L, the mean of In L and R, or the internal exciter "
                               "(plays from notes alone)."},
         {"modal_res.strum", "What strikes the resonator: note-ons, or onsets detected in the input (no MIDI needed)."},

@@ -181,6 +181,34 @@ static void test_translator()
                   rr.ev[1].kind == 'x' && rr.ev[1].id == -1 && rr.ev[1].k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 85) &&
                   rr.ev[2].kind == 'm' && rr.ev[3].kind == 'x' && rr.ev[3].k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 1),
               "note_cc: member CC -> its note's CC kind, master CC -> note_id -1, sustain stays a plain CC");
+        // a member CC before the note-on: the note's initial value (MPE), only on that channel
+        send(&q, rr, {0xB2, 86, 100});    // ch 3, no note yet
+        send(&q, rr, {0xB4, 87, 50});     // ch 5
+        rr.ev.clear();
+        send(&q, rr, {0x92, 62, 90});     // note on ch 3
+        bool got = false, other = false;
+        for (auto &e : rr.ev) {
+            if (e.kind == 'x' && e.k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 86) && near(e.v, 100 / 127.0f))
+                got = true;
+            if (e.kind == 'x' && e.k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 87))
+                other = true;
+        }
+        check(got && !other, "note_cc: a member CC before the note-on is the note's initial value; another channel's isn't");
+        send(&q, rr, {0xB2, 121, 0});     // reset all controllers
+        rr.ev.clear();
+        send(&q, rr, {0x92, 64, 90});
+        got = false;
+        for (auto &e : rr.ev)
+            got |= e.kind == 'x' && e.k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 86);
+        check(!got, "CC 121 forgets the channel's per-note CCs");
+        send(&q, rr, {0xB4, 87, 50});
+        rpn(&q, rr, 0, 0, 6, 15);         // MCM: forgets them too
+        rr.ev.clear();
+        send(&q, rr, {0x94, 64, 90});
+        got = false;
+        for (auto &e : rr.ev)
+            got |= e.kind == 'x' && e.k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 87);
+        check(!got, "an MCM forgets them");
         rr.ev.clear();
         q.note_cc = 0;
         send(&q, rr, {0xB1, 85, 127});
@@ -798,6 +826,33 @@ static void test_host(const amyx_dsp_plugin_t *P)
     render_cc({0xB0, 85, 127}, cm);  // master: every voice
     check(c2 != c0 && c3 != c0 && c2 != c3 && c4 == c0 && cm != c0 && cm != c2 && cm != c3,
           "CC 85 per note (ch 2, ch 3 differ; ch 4 without a note: nothing) and on the master: every voice");
+    // a CC 85 before the note-on (zynthian's MPE expander: initial values first) applies to that note
+    auto render_pre = [&](std::vector<uint8_t> cc, std::vector<float> &tr) {
+        SlotHost h(kSr, kN);
+        int s = h.add(P);
+        for (auto kv : {std::make_pair("exciter", 2.0f), {"polyphony", 2.0f}, {"note_mode", 1.0f}, {"mpe_cc1_dest", 2.0f}})
+            h.set_param_now(s, (uint32_t)h.find_param(s, kv.first), kv.second);
+        std::vector<float> o[AMYX_DSP_NUM_OUT];
+        for (auto &v : o)
+            v.assign(kN, 0);
+        float *op[AMYX_DSP_NUM_OUT] = {o[0].data(), o[1].data(), o[2].data(), o[3].data()};
+        const float *ip[AMYX_DSP_NUM_IN] = {};
+        for (int b = 0; b < 200; b++)
+            h.process_block(ip, op, kN);
+        h.post_midi(cc.data(), cc.size());   // the same block as the note-on
+        uint8_t on[3] = {0x91, 48, 100};
+        h.post_midi(on, 3);
+        for (int b = 0; b < 150; b++) {
+            h.process_block(ip, op, kN);
+            tr.insert(tr.end(), o[0].begin(), o[0].end());
+            tr.insert(tr.end(), o[1].begin(), o[1].end());
+        }
+    };
+    std::vector<float> p0, p1, p2;
+    render_pre({0xB0, 7, 0}, p0);
+    render_pre({0xB1, 85, 127}, p1);   // ch 2 (the note's channel)
+    render_pre({0xB2, 85, 127}, p2);   // ch 3
+    check(p1 != p0 && p2 == p0, "a CC 85 just before the note-on on its channel applies to the note; on another channel not");
 }
 
 // 16 voices: 16 notes on channels 1..16 (the master and the 15 members of the default zone), each

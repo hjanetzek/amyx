@@ -37,6 +37,7 @@ extern "C" {
 #endif
 
 #define AMYX_MPE_MAX_NOTES 32   /* sounding notes tracked (the oldest is forgotten beyond) */
+#define AMYX_MPE_CC_MEM 8       /* per-note CCs remembered per member channel (initial values) */
 
 typedef struct {
     void *ctx;
@@ -66,6 +67,10 @@ typedef struct amyx_mpe_s {
     int32_t next_id;
     uint32_t clock;
     uint8_t note_cc;                /* the plugin takes per-note CCs (AMYX_DSP_FLAG_NOTE_CC) */
+    /* note_cc: the last values of up to AMYX_MPE_CC_MEM per-note CCs per member channel (the
+     * most recently used numbers), delivered to a note starting on that channel right after its
+     * note-on (MPE: a voice's initial values come before its note-on); reset by CC 121 and MCM */
+    uint8_t cc_num[16][AMYX_MPE_CC_MEM], cc_val[16][AMYX_MPE_CC_MEM], cc_n[16];
     float bend_range;               /* the host's member bend range (amyx_mpe_set_bend_range) */
 } amyx_mpe_t;
 

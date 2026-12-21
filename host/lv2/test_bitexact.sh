@@ -167,6 +167,7 @@ if have modal_res; then
 0.4012 midi d0 30
 0.4505 midi e0 00 60
 0.5009 midi 81 30 70
+0.5505 midi b3 55 60
 0.5507 midi 93 34 60
 0.6003 midi b3 4a 10
 0.6505 midi b1 55 7f
