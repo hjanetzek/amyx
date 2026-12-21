@@ -649,11 +649,12 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                 simple(idx, std::string("        a lv2:") + (out ? "OutputPort" : "InputPort") + ", lv2:CVPort ;\n        lv2:index " +
                                 std::to_string(idx) + " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" +
                                 (out ? "CV Out " : "CV In ") + std::to_string(c + 1) +
-                                "\" ;\n        rdfs:comment \"Volts" +
-                                (out ? std::string(", held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
-                                     : std::string("; the plugin sees the mean over each 32-frame block, one block later (the "
-                                                   "board's CV in ") + std::to_string(c + 1) + ")") +
-                                "\" ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"   // (no default: see ctl())
+                                "\" ;\n        rdfs:comment \"" +
+                                (out ? std::string("Volts, held per 32-frame block (the board's CV out ") + std::to_string(c + 1) + ")"
+                                     : std::string("-1..1 (bipolar, 1.0 = full amount; the board's CV in ") + std::to_string(c + 1) +
+                                           ": +-5 V); the plugin sees the mean over each 32-frame block, one block later") +
+                                (out ? "\" ;\n        lv2:minimum -10.0 ;\n        lv2:maximum 10.0 ;\n"
+                                     : "\" ;\n        lv2:minimum -1.0 ;\n        lv2:maximum 1.0 ;\n") +   // (no default: see ctl())
                                 "        pg:group <" + uri + "#g_cv>");
             }
         for (size_t k = 0; k < ports.size(); k++)

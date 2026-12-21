@@ -373,6 +373,16 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.6: CV routing.** `cv_in1_dest`/`cv_in1_amount`, `cv_in2_dest`/`cv_in2_amount` ("CV1
+To"/"CV1 Amt"/"CV2 To"/"CV2 Amt", group "CV In"): the CV inputs onto the MPE destinations (the same
+enum, `amyx_mpe_route.h`, `AMYX_MPE_SRC_CV`), for every voice, per 16-frame chunk (the block's CV):
+cv_in / 5 V clamped to +-1 x amount (default dest Off, amount 1; Volume: 0..1 from -1..1). `cv_strum`
+("CV Strum", Off/CV1/CV2, group "CV Strum"): a rising edge across 0.3 (1.5 V; re-armed below 0.15,
+0.75 V) strums like a note-on: poly note mode a voice of its own at the last note, mono the module's
+strum. modal_res no longer declares `AMYX_DSP_FLAG_NO_CV_IN`; `bus_in_now` reports the CV inputs it
+uses (`AMYX_DSP_BUS_CV_IN(k)`), so the board still skips it while they are off. The defaults render as
+1.5. (LV2: the cv_in ports are -1..1 now, x 5 V at the plugin.)
+
 **modal_res 1.5: per-voice MPE routing** (`dsp/mpe/amyx_mpe_route.h`, the convention for every amyx
 synth). Params (groups "MPE", "MPE CC1".."MPE CC3"; board and Linux, so also modal_res_synth):
 `mpe_pressure_dest`/`mpe_pressure_amount` ("Pressure To"/"Pressure Amt"), `mpe_timbre_dest`/

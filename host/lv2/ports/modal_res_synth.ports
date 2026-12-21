@@ -36,5 +36,10 @@ name AMYX Modal Synth
 33 mpe_cc3_number in control
 34 mpe_cc3_dest in control
 35 mpe_cc3_amount in control
-36 voice_modes in control
-37 mpe_bend_range in control
+36 cv_in1_dest in control
+37 cv_in1_amount in control
+38 cv_in2_dest in control
+39 cv_in2_amount in control
+40 cv_strum in control
+41 voice_modes in control
+42 mpe_bend_range in control

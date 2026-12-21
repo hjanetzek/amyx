@@ -9,7 +9,8 @@
  * *_dest: enum amyx_mpe_dest (labels amyx_mpe_dest_label); *_amount: -1..1 (the sign inverts).
  *
  * Sources: pressure and the CCs are unipolar (0..1, rest at 0); timbre (MPE CC 74, BRIGHTNESS) is
- * bipolar around 0.5 (pass value - 0.5). Several sources on one destination add up (amount x
+ * bipolar around 0.5 (pass value - 0.5); a CV input is bipolar -1..1 (cv_in / 5 V, clamped; the
+ * same destinations, e.g. modal_res 1.6's cv_in<k>_dest / _amount, global for every voice). Several sources on one destination add up (amount x
  * source), the plugin clamps the parameter afterwards.
  *
  * Destinations and their full-scale depth (a summed modulation S, amount 1 x source 1):
@@ -70,13 +71,15 @@ static inline void amyx_mpe_mod_init(amyx_mpe_mod_t *m)
     m->used = 0;
 }
 
-/* one source: x = its value (unipolar 0..1; bipolar: value - 0.5), bipolar = 1 for timbre */
-static inline void amyx_mpe_mod_add(amyx_mpe_mod_t *m, int dest, float amount, float x, int bipolar)
+/* one source: x = its value; kind AMYX_MPE_SRC_UNIPOLAR (0..1: pressure, CCs),
+ * AMYX_MPE_SRC_BIPOLAR (value - 0.5: timbre) or AMYX_MPE_SRC_CV (-1..1) */
+enum { AMYX_MPE_SRC_UNIPOLAR = 0, AMYX_MPE_SRC_BIPOLAR = 1, AMYX_MPE_SRC_CV = 2 };
+static inline void amyx_mpe_mod_add(amyx_mpe_mod_t *m, int dest, float amount, float x, int kind)
 {
     if (dest <= AMYX_MPE_DEST_OFF || dest >= AMYX_MPE_DEST_N || amount == 0.0f)
         return;
     if (dest == AMYX_MPE_DEST_VOLUME) {
-        float u = bipolar ? x + 0.5f : x;   /* 0..1 */
+        float u = kind == AMYX_MPE_SRC_BIPOLAR ? x + 0.5f : kind == AMYX_MPE_SRC_CV ? 0.5f * (x + 1.0f) : x;   /* 0..1 */
         float g = amount >= 0.0f ? 1.0f + amount * (u - 1.0f) : 1.0f + amount * u;
         m->gain *= g < 0.0f ? 0.0f : g;
         m->used |= (uint8_t)(1u << dest);

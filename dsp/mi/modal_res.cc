@@ -88,6 +88,8 @@ enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHOR
        // 1.5: the per-voice MPE routing (dsp/mpe/amyx_mpe_route.h)
        P_PRESS_DEST, P_PRESS_AMT, P_TIMBRE_DEST, P_TIMBRE_AMT, P_CC1_NUM, P_CC1_DEST, P_CC1_AMT, P_CC2_NUM,
        P_CC2_DEST, P_CC2_AMT, P_CC3_NUM, P_CC3_DEST, P_CC3_AMT,
+       // 1.6: the CV inputs (global), the same destinations, and a CV strum trigger
+       P_CV1_DEST, P_CV1_AMT, P_CV2_DEST, P_CV2_AMT, P_CV_STRUM,
        P_VOICE_MODES, P_N_ALL };   // P_MODEL_ACTIVE: output (v5); P_VOICE_MODES: the 16-voice builds only
 
 // The polyphony levels (index = the polyphony param): 1/2/4, the module's, and with more voice
@@ -148,6 +150,14 @@ const amyx_dsp_param_t kParams[P_N] = {
     {"mpe_cc3_number", "", 0.0f, 119.0f, 87.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC3"},
     {"mpe_cc3_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC3"},
     {"mpe_cc3_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE CC3"},
+    // 1.6: the CV inputs onto the same destinations, for every voice, per 16-frame chunk: cv_in / 5 V
+    // (+-1, the LV2 cv_in ports' -1..1) x amount; cv_strum: a rising edge (0.3 up, 0.15 down, i.e.
+    // 1.5 V / 0.75 V) strums like a note-on (poly: a new voice at the last note)
+    {"cv_in1_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "CV In"},
+    {"cv_in1_amount", "", -1.0f, 1.0f, 1.0f, 0, "CV In"},
+    {"cv_in2_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "CV In"},
+    {"cv_in2_amount", "", -1.0f, 1.0f, 1.0f, 0, "CV In"},
+    {"cv_strum", "", 0.0f, 2.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "CV Strum"},
 #if AMYX_RINGS_MAX_POLYPHONY > 4
     // 1.4 (more than 4 voices only): the modes of each modal voice (the module shares 64 modes:
     // 64 / polyphony - 4 per voice up to 4 voices); even, the cost per voice is about linear in it
@@ -186,6 +196,11 @@ const amyx_dsp_param_info_t kParamInfo[P_N] = {
     {"CC3 Number", nullptr, nullptr, 0},
     {"CC3 To", nullptr, nullptr, 0},
     {"CC3 Amt", nullptr, nullptr, 0},
+    {"CV1 To", nullptr, nullptr, 0},
+    {"CV1 Amt", nullptr, nullptr, 0},
+    {"CV2 To", nullptr, nullptr, 0},
+    {"CV2 Amt", nullptr, nullptr, 0},
+    {"CV Strum", nullptr, nullptr, 0},
 #if AMYX_RINGS_MAX_POLYPHONY > 4
     {"Voice Modes", nullptr, nullptr, 0},
 #endif
@@ -231,6 +246,8 @@ struct ChunkPlan {
     float xt[rings::kMaxPolyphony][8];
     uint32_t xon;
     bool xsnap;
+    float cv[2];                         // 1.6: the CV inputs (cv_in / 5 V, +-1) for this chunk
+    bool cv_on;                          // a CV route is on with a non-zero CV: every voice is patched
 };
 
 struct St {
@@ -285,7 +302,8 @@ struct St {
     float vxc[rings::kMaxPolyphony][8];  // current values (process_part)
     uint8_t vxa[rings::kMaxPolyphony];   // vxc not neutral (process_part)
     int32_t plain_id;
-    std::atomic<int> voice_modes;        // (1.4) the voice_modes param, for the background's configure
+    std::atomic<int> voice_modes;
+    uint8_t cv_gate;                     // 1.6: cv_strum's Schmitt trigger state        // (1.4) the voice_modes param, for the background's configure
     float in[kChunk], out[kChunk], aux[kChunk];
     float out_l[kChunk], out_r[kChunk];
     uint32_t pos;
@@ -541,7 +559,8 @@ int init(void *mem, void *, float sr, uint32_t max_block)
         s->p[i] = kParams[i].def;
     s->active = 0;
     s->active_a.store(0);
-    s->voice_modes.store(24, std::memory_order_relaxed);   // (kParams[P_VOICE_MODES].def where it exists)
+    s->voice_modes.store(24, std::memory_order_relaxed);
+    s->cv_gate = 0;   // (kParams[P_VOICE_MODES].def where it exists)
     s->active_model = s->target_model = (int)kParams[P_MODEL].def;
     s->active_poly = s->target_poly = (int)kParams[P_POLY].def;
     s->part[0].Init(reverb_ram(s, 0));
@@ -748,6 +767,8 @@ void plan_chunk(St *s, ChunkPlan &c)
     }
 }
 
+void thaw(St *s);
+
 uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
 {
     St *s = st(mem);
@@ -768,6 +789,30 @@ uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
     s->nchunks = 0;
     s->nparts = 0;
     s->idle = false;
+    // 1.6: the CV inputs (per block from the host; every chunk of this call), the strum trigger
+    float cvn[2] = {0.0f, 0.0f};
+    const bool cv_routed = s->p[P_CV1_DEST] != 0.0f || s->p[P_CV2_DEST] != 0.0f;
+    const int cv_strum = (int)s->p[P_CV_STRUM];
+    if (cv_routed || cv_strum)
+        for (int k = 0; k < 2; k++)
+            cvn[k] = clampf(io->cv_in[k] * 0.2f, -1.0f, 1.0f);   // +-5 V = full scale
+    if (cv_strum == 1 || cv_strum == 2) {   // Schmitt trigger, 0.3 up / 0.15 down
+        float v = cvn[cv_strum - 1];
+        if (!s->cv_gate && v > 0.3f) {
+            s->cv_gate = 1;
+            thaw(s);
+            s->strum_pending = true;   // mono: the module's strum at the current note
+            if ((int)s->p[P_NOTE_MODE] == 1 && s->qh - s->qt < 16u) {   // poly: a voice of its own, the last note
+                s->qnote[s->qh & 15u] = (uint8_t)(s->poly_note + 0.5f);
+                s->qvel[s->qh & 15u] = 1.0f;
+                s->qid[s->qh & 15u] = kNoNote;
+                s->qh++;
+            }
+        } else if (s->cv_gate && v < 0.15f) {
+            s->cv_gate = 0;
+        }
+    }
+    const bool cv_on = cv_routed && (cvn[0] != 0.0f || cvn[1] != 0.0f);
     if (s->quiescent.load(std::memory_order_relaxed)) {   // frozen: stays so on zero input
         bool zero = true;
         for (uint32_t i = 0; exc != 2 && i < io->n && zero; i++)
@@ -816,6 +861,9 @@ uint32_t num_parts(void *mem, const amyx_dsp_io_t *io)
             for (size_t k = 0; exc != 2 && k < kChunk && c.in_zero; k++)
                 c.in_zero = s->in[k] == 0.0f;
             plan_chunk(s, c);
+            c.cv[0] = cvn[0];
+            c.cv[1] = cvn[1];
+            c.cv_on = cv_on;
             if ((uint32_t)c.poly > s->nparts)
                 s->nparts = (uint32_t)c.poly;
             pos = 0;
@@ -1013,11 +1061,13 @@ float voice_patch_default(ChunkPlan &c, int32_t voice, const float *x)
 bool routing_default(const float *p)
 {
     return p[P_PRESS_DEST] == 1.0f && p[P_PRESS_AMT] == 1.0f && p[P_TIMBRE_DEST] == 6.0f && p[P_TIMBRE_AMT] == 1.0f &&
-           p[P_CC1_DEST] == 0.0f && p[P_CC2_DEST] == 0.0f && p[P_CC3_DEST] == 0.0f;
+           p[P_CC1_DEST] == 0.0f && p[P_CC2_DEST] == 0.0f && p[P_CC3_DEST] == 0.0f && p[P_CV1_DEST] == 0.0f &&
+           p[P_CV2_DEST] == 0.0f;
 }
 
 float voice_patch(ChunkPlan &c, int32_t voice, const float *x, const float *p)
 {
+    const float cv0 = c.cv[0], cv1 = c.cv[1];
     if (routing_default(p))
         return voice_patch_default(c, voice, x);
     rings::Patch &pa = c.pa;
@@ -1028,6 +1078,8 @@ float voice_patch(ChunkPlan &c, int32_t voice, const float *x, const float *p)
     amyx_mpe_mod_add(&m, (int)p[P_TIMBRE_DEST], p[P_TIMBRE_AMT], x[X_BRIGHT] - 0.5f, 1);
     for (int k = 0; k < 3; k++)
         amyx_mpe_mod_add(&m, (int)p[P_CC1_DEST + 3 * k], p[P_CC1_AMT + 3 * k], x[X_CC1 + k], 0);
+    amyx_mpe_mod_add(&m, (int)p[P_CV1_DEST], p[P_CV1_AMT], cv0, AMYX_MPE_SRC_CV);   // 1.6
+    amyx_mpe_mod_add(&m, (int)p[P_CV2_DEST], p[P_CV2_AMT], cv1, AMYX_MPE_SRC_CV);
     float d = pa.damping;
     if (m.used & (1u << AMYX_MPE_DEST_DAMPING))
         d = amyx_mpe_damping(d, m.sum[AMYX_MPE_DEST_DAMPING]);
@@ -1079,11 +1131,11 @@ void process_part(void *mem, const amyx_dsp_io_t *, uint32_t voice, float *const
                 cur[k] = snap || std::fabs(d) < 1e-5f ? t[k] : cur[k] + d * kXSmooth;
             }
             s->vxa[voice] = !x_is_neutral(cur);
-            if (s->vxa[voice]) {
-                cv = c0;
-                vol = voice_patch(cv, (int32_t)voice, cur, s->p);
-                cp = &cv;
-            }
+        }
+        if (s->vxa[voice] || c0.cv_on) {   // (1.6: a CV route patches every voice)
+            cv = c0;
+            vol = voice_patch(cv, (int32_t)voice, s->vxc[voice], s->p);
+            cp = &cv;
         }
         const ChunkPlan &c = *cp;
         rings::Part &P = s->part[c.part];
@@ -1245,10 +1297,16 @@ int is_silent(void *mem, uint32_t n)
 // API v7: the busses the current exciter setting reads (bus_in: all three)
 uint32_t bus_in_now(void *mem)
 {
-    int exc = (int)st(mem)->p[P_EXCITER];
-    return exc == 0 ? AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L)
-           : exc == 1 ? AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_4)
-                      : 0u;   // internal exciter: no input
+    const float *p = st(mem)->p;
+    int exc = (int)p[P_EXCITER], strum = (int)p[P_CV_STRUM];
+    uint32_t m = exc == 0 ? AMYX_DSP_BUS(AMYX_DSP_IN_ADC_L)
+                 : exc == 1 ? AMYX_DSP_BUS(AMYX_DSP_IN_USB_3) | AMYX_DSP_BUS(AMYX_DSP_IN_USB_4)
+                            : 0u;   // internal exciter: no input
+    if (p[P_CV1_DEST] != 0.0f || strum == 1)   // 1.6: the CV inputs in use
+        m |= AMYX_DSP_BUS_CV_IN(0);
+    if (p[P_CV2_DEST] != 0.0f || strum == 2)
+        m |= AMYX_DSP_BUS_CV_IN(1);
+    return m;
 }
 
 void thaw(St *s)   // any event or control call
@@ -1550,7 +1608,8 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     " (code by Emilie Gillet, MIT); runs at the host's "
     "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010500u,   // 1.5: per-voice MPE routing (mpe_* params: pressure, timbre, 3 per-note CCs ->
+    0x010600u,   // 1.6: CV routing (cv_in1/2_dest/_amount, the MPE destinations, global) and cv_strum.
+                 // 1.5: per-voice MPE routing (mpe_* params: pressure, timbre, 3 per-note CCs ->
                  // damping/brightness/position/structure/volume/bright+pos; defaults = 1.4).
                  // 1.4: up to 16 voices in the host/LV2 builds (AMYX_RINGS_MAX_POLYPHONY, amyx-mi),
                  // voice_modes; 1/2/4 unchanged. 1.3.1: note_mode poly: the global pitch bend moves every voice (was: the strummed one).
@@ -1561,8 +1620,8 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
                  // sample rate (44.1 kHz no longer retuned), swaps by frames; 1.1: API v6 parts,
                  // per-voice RNG streams
     AMYX_DSP_CAT_MODFX,
-    AMYX_DSP_FLAG_NO_CV_IN | AMYX_DSP_FLAG_NOTE_CC,   // exciter/pitch from audio and notes only (CV reaches it
-                                                      // through maps); 1.5: the per-note CCs (mpe_cc*)
+    AMYX_DSP_FLAG_NOTE_CC,   // 1.5: the per-note CCs (mpe_cc*). 1.6: reads cv_in (cv_in*_dest, cv_strum; while
+                             // they're off, bus_in_now says so: still skippable with CV noise)
     P_N,
     kParams,
     mem_req,

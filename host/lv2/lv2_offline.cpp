@@ -11,10 +11,11 @@
 // --worker sync|thread: provide the LV2 worker (sync: work() inside schedule_work, as offline
 // hosts may; thread: a worker thread, as jalv). Without it the wrapper runs background() itself.
 // --trace SYMBOL: print the frames where that output port changes.
-// CV: script lines `T cvin CH V` (CV in CH = 1|2 steps to V volts) and `T cvramp CH V0 V1 DUR`
+// CV: script lines `T cvin CH V` (CV in CH = 1|2 steps to V, port units -1..1 = +-5 V at the
+// plugin) and `T cvramp CH V0 V1 DUR`
 // (a per-sample ramp); --cv-unconnected leaves the CV inputs unconnected (NULL: 0 V).
 // --emit-cv FILE: the CV the plugin sees per block (the previous block's mean, as the wrapper
-// computes it) as `amyx-dsp offline` script lines `T cv CH-1 V`, for the reference.
+// computes it, in volts: x 5) as `amyx-dsp offline` script lines `T cv CH-1 V`, for the reference.
 //
 // --ref: compare the output with REF.wav sample by sample; exit 1 unless bit-identical.
 //
@@ -348,7 +349,7 @@ int main(int argc, char **argv)
                 double sum = 0.0;
                 for (uint64_t f = (b - 1) * B; f < b * B; f++)
                     sum += (double)cvbuf[c][f];
-                float v = (float)(sum / (double)B);
+                float v = (float)(sum / (double)B) * 5.0f;   // the wrapper: -1..1 port x 5 V (AMYX_LV2_CV_IN_VOLTS)
                 if (v != last)
                     fprintf(ef, "%.10f cv %d %.9g\n", ((double)(b * B) - 0.25) / rate, c, (double)v);
                 last = v;

@@ -48,6 +48,9 @@
 #include "amyx_dsp.h"
 
 #define AMYX_LV2_MAX_PARAMS 64
+/* the cv_in ports are -1..1 (symmetric: hosts treat them as bipolar, 1.0 = full amount); the plugin
+ * gets volts (amyx_dsp.h: +-5 V = full scale), port x AMYX_LV2_CV_IN_VOLTS */
+#define AMYX_LV2_CV_IN_VOLTS 5.0f
 
 typedef struct {
     const char *suffix;      /* URI and TTL name: <plugin>_<suffix> */

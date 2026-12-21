@@ -426,7 +426,7 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
         io.cv_in[0] = io.cv_in[1] = 0.0f;
     } else if (s->frame % s->max_block == 0 && s->cv_cnt) {   /* a block start: the last block's mean */
         for (int c = 0; c < 2; c++) {
-            s->cv_cur[c] = (float)(s->cv_sum[c] / (double)s->cv_cnt);
+            s->cv_cur[c] = (float)(s->cv_sum[c] / (double)s->cv_cnt) * AMYX_LV2_CV_IN_VOLTS;   /* -1..1 -> volts */
             s->cv_sum[c] = 0.0;
         }
         s->cv_cnt = 0;

@@ -83,7 +83,8 @@ done
 # Params only at t = 0, so any period. Unconnected CV inputs = 0 V = no CV at all.
 if grep -q '"cv1_dest"' "$B/macro_osc.lv2/macro_osc.ttl"; then
     for sr in 48000 44100; do
-        printf '0.0503 note 48 100 0.8\n0.1 cvramp 1 -5 5 2.0\n0.3011 cvin 2 0.5\n0.9 note 55 110 0.6\n1.0 cvin 2 -0.25\n1.5 note 60 90 0.6\n1.6 cvin 2 1.0\n' > cv_$sr.txt
+        # (the cv_in ports are -1..1 = +-5 V at the plugin)
+        printf '0.0503 note 48 100 0.8\n0.1 cvramp 1 -1 1 2.0\n0.3011 cvin 2 0.1\n0.9 note 55 110 0.6\n1.0 cvin 2 -0.05\n1.5 note 60 90 0.6\n1.6 cvin 2 0.2\n' > cv_$sr.txt
         cvp="--set cv1_dest=1 --set cv2_dest=3 --set timbre_mod=1 --set fm_amount=1"
         "$H" "$U/macro_osc" --rate $sr --seconds 2.5 -o o.wav --quant 1 $cvp --script cv_$sr.txt --emit-cv cvev_$sr.txt >/dev/null
         (grep -vE 'cvin|cvramp' cv_$sr.txt; cat cvev_$sr.txt) > cvoff_$sr.txt
@@ -184,6 +185,24 @@ MPE
             check "modal_res MPE $sr $m" "$U/modal_res" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
                 --set exciter=2 --set polyphony=2 --set note_mode=1 --set mpe_cc1_dest=2 --set mpe_cc2_dest=4 \
                 --set mpe_pressure_dest=5 --set mpe_pressure_amount=-0.5 --script mpe.txt --ref ref_mpe_$sr.wav
+        done
+    done
+fi
+# modal_res 1.6 CV: cv_in_1 ramp -> brightness, cv_in_2 steps -> structure and the strum trigger
+# (poly: a voice of its own at the last note), with notes; the plugin's CV from --emit-cv
+if have modal_res; then
+    for sr in 48000 44100; do
+        printf '0.0503 note 48 100 0.4\n0.1 cvramp 1 -1 1 1.5\n0.3011 cvin 2 0.5\n0.5 cvin 2 0.0\n0.7 cvin 2 0.8\n0.75 note 55 90 0.3\n0.9 cvin 2 0.1\n1.1 cvin 2 0.9\n' > mrcv_$sr.txt
+        cvp="--set exciter=2 --set polyphony=2 --set note_mode=1 --set cv_in1_dest=2 --set cv_in2_dest=4 --set cv_in2_amount=-0.6 --set cv_strum=2"
+        "$H" "$U/modal_res" --rate $sr --seconds 2.5 -o o.wav --quant 1 $cvp --script mrcv_$sr.txt --emit-cv mrcvev_$sr.txt >/dev/null
+        (grep -vE 'cvin|cvramp' mrcv_$sr.txt; cat mrcvev_$sr.txt) > mrcvoff_$sr.txt
+        "$H" --gen sil2_$sr.wav $sr silence
+        "$D" offline -i sil2_$sr.wav -o ref_mrcv_$sr.wav -p modal_res_0 --rate $sr -n 32 --set 0.route=1 --set 0.exciter=2 \
+            --set 0.polyphony=2 --set 0.note_mode=1 --set 0.cv_in1_dest=2 --set 0.cv_in2_dest=4 --set 0.cv_in2_amount=-0.6 \
+            --set 0.cv_strum=2 --script mrcvoff_$sr.txt >/dev/null 2>&1
+        for m in "-n 32" "-n 256" "-n 7" "-n 300 --var"; do
+            check "modal_res $sr CV $m" "$U/modal_res" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m $cvp \
+                --script mrcv_$sr.txt --ref ref_mrcv_$sr.wav
         done
     done
 fi

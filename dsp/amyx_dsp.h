@@ -68,7 +68,9 @@ typedef struct {
     // config (e.g. USB 1/2 -> DAC). A plugin adds to or overwrites them.
     float *out[AMYX_DSP_NUM_OUT];
     // Control-rate values, updated by the host once per block.
-    float cv_in[2];          // volts, calibrated
+    float cv_in[2];          // volts, calibrated. Convention: +-5 V is full scale for a CV
+                             // modulation (a plugin maps cv / 5, clamped to +-1); the LV2 wrapper's
+                             // cv_in ports are -1..1 and reach the plugin x 5 (volts)
     float cv_out[2];         // volts to write; NaN (default) = leave CV out alone
     uint32_t n;              // frames in this block (<= max_block given to init)
     uint64_t frame;          // running frame counter at the start of the block
@@ -372,6 +374,11 @@ typedef struct amyx_dsp_plugin {
     //   3+4, or none for the internal exciter). A pure query on the process() thread, called by hosts
     //   that skip (is_silent) to decide which inputs must be zero, right before the block. Busses
     //   outside it must not affect the output. NULL = bus_in.
+    //   For a plugin without AMYX_DSP_FLAG_NO_CV_IN, AMYX_DSP_BUS_CV_IN(k) in the answer says it
+    //   reads cv_in[k] with its current settings: hosts check only those CV inputs for zero (a
+    //   plugin whose CV use is a setting, e.g. modal_res's cv_in*_dest, stays skippable while it
+    //   is off). (Since modal_res 1.6; before, a bus_in_now plugin reading CV had NO_CV_IN unset
+    //   and every CV input was checked.)
     uint32_t (*bus_in_now)(void *mem);
 
     // ---- API v8 (optional; NULL = not provided) ----
@@ -403,6 +410,7 @@ static inline const amyx_dsp_param_info_t *amyx_dsp_param_info(const amyx_dsp_pl
 #define AMYX_DSP_MAX_PART_CHANNELS 4
 
 #define AMYX_DSP_BUS(k) (1u << (k))
+#define AMYX_DSP_BUS_CV_IN(k) (1u << (16 + (k)))   // bus_in_now only: reads cv_in[k] now (k = 0, 1)
 #define AMYX_DSP_BUS_NONE (1u << 31)   // bus_in/bus_out declared empty (e.g. an oscillator's
                                        // bus_in), as opposed to 0 = not declared
 

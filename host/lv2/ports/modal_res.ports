@@ -43,5 +43,10 @@ name AMYX Modal Resonator
 40 mpe_cc3_number in control
 41 mpe_cc3_dest in control
 42 mpe_cc3_amount in control
-43 voice_modes in control
-44 mpe_bend_range in control
+43 cv_in1_dest in control
+44 cv_in1_amount in control
+45 cv_in2_dest in control
+46 cv_in2_amount in control
+47 cv_strum in control
+48 voice_modes in control
+49 mpe_bend_range in control

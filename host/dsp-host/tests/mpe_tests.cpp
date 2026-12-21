@@ -226,6 +226,7 @@ struct Inst {
     std::vector<uint8_t> raw;
     void *mem;
     float in[AMYX_DSP_NUM_IN][kN] = {}, out[AMYX_DSP_NUM_OUT][kN] = {};
+    float cvin[2] = {0.0f, 0.0f};   // io->cv_in (volts)
     uint64_t frame = 0;
     std::vector<std::vector<std::vector<float>>> scr;
     explicit Inst(const amyx_dsp_plugin_t *p) : P(p)
@@ -259,6 +260,8 @@ struct Inst {
         io.n = kN;
         io.frame = frame;
         io.cv_out[0] = io.cv_out[1] = NAN;
+        io.cv_in[0] = cvin[0];
+        io.cv_in[1] = cvin[1];
         for (int g = 0; g < 1000 && P->background(mem); g++) {
         }
         if (mode == 0) {
@@ -497,6 +500,72 @@ static void test_modal_res(const amyx_dsp_plugin_t *P)
         std::vector<float> o;
         render(2.0f, 1.0f, AMYX_DSP_NOTE_EXPR_CC_BASE + 90, 1.0f, o);   // a CC nobody listens to
         check(o == none, "a CC that no mpe_cc<n>_number names: ignored");
+    }
+    // 1.6 CV routing: every destination does something, Off nothing; the strum trigger with its
+    // hysteresis; split == serial with CV; bus_in_now's CV bits
+    {
+        auto render = [&](float dest, float volts, std::vector<float> &tr, int mode = 0) {
+            Inst x(P);
+            poly_setup(x);
+            x.set("damping", 0.5f);
+            x.set("cv_in2_dest", dest);
+            x.set("cv_in2_amount", dest == 5 ? -1.0f : 1.0f);
+            amyx_dsp_note_t a = note(1, 48), b = note(2, 55);
+            P->note_on_ex(x.mem, &a);
+            P->note_on_ex(x.mem, &b);
+            x.run(10, mode);
+            x.cvin[1] = volts;
+            x.run(200, mode, &tr);
+        };
+        std::vector<float> none;
+        render(0.0f, 0.0f, none);
+        const char *names[7] = {"Off", "Damping", "Brightness", "Position", "Structure", "Volume", "Bright+Pos"};
+        bool all = true;
+        std::string why;
+        for (int dest = 0; dest < 7; dest++) {
+            std::vector<float> a;
+            render((float)dest, 2.5f, a);
+            if ((a != none) != (dest != 0)) {
+                all = false;
+                why += std::string(" ") + names[dest];
+            }
+        }
+        check(all, "CV in 2 (+2.5 V) to every destination changes the output, Off doesn't" + why);
+        std::vector<float> s0, s1, s2;
+        render(3.0f, 4.0f, s0, 0);
+        render(3.0f, 4.0f, s1, 1);
+        render(3.0f, 4.0f, s2, 2);
+        check(s0 == s1 && s0 == s2, "CV to Position: serial == split == split on 2 threads");
+        // strum: a rising edge across 1.5 V (0.3) strums; back to 1 V (above 0.75 V) and up again doesn't
+        auto strum = [&](std::initializer_list<float> volts, std::vector<float> &tr) {
+            Inst x(P);
+            poly_setup(x);
+            x.set("cv_strum", 1);
+            amyx_dsp_note_t a = note(1, 48);
+            P->note_on_ex(x.mem, &a);
+            x.run(10);
+            P->note_off_ex(x.mem, &a);
+            for (float v : volts) {
+                x.cvin[0] = v;
+                x.run(40, 0, &tr);
+            }
+        };
+        std::vector<float> t0, t1, t2, t3;
+        strum({0.0f, 0.0f, 0.0f}, t0);
+        strum({3.0f, 3.0f, 3.0f}, t1);   // one strum
+        strum({3.0f, 1.0f, 3.0f}, t2);   // 1 V: not below 0.75 V, still one strum
+        strum({3.0f, 0.5f, 3.0f}, t3);   // 0.5 V: re-armed, a second strum
+        check(t1 != t0 && t2 == t1 && t3 != t1, "cv_strum: a rising edge strums, the hysteresis (1.5 V up, 0.75 V down) holds");
+        Inst x(P);
+        uint32_t m0 = P->bus_in_now(x.mem);
+        x.set("cv_in1_dest", 2);
+        uint32_t m1 = P->bus_in_now(x.mem);
+        x.set("cv_in1_dest", 0);
+        x.set("cv_strum", 2);
+        uint32_t m2 = P->bus_in_now(x.mem);
+        check(!(m0 & (AMYX_DSP_BUS_CV_IN(0) | AMYX_DSP_BUS_CV_IN(1))) && (m1 & AMYX_DSP_BUS_CV_IN(0)) &&
+                  !(m1 & AMYX_DSP_BUS_CV_IN(1)) && (m2 & AMYX_DSP_BUS_CV_IN(1)) && !(m2 & AMYX_DSP_BUS_CV_IN(0)),
+              "bus_in_now: the CV inputs only while used (a dest or the strum)");
     }
     // the expressions do something
     {
