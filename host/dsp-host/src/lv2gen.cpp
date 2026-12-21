@@ -517,7 +517,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
             setup_sym = "g_host_setup";
             setup_label = "Host Setup";
         }
-        if (L.bend_range >= 0)
+        if (L.bend_range >= 0 || L.mpe_bend_range >= 0)
             f << "<" << uri << "#" << setup_sym << ">\n    a pg:Group ;\n    lv2:symbol \"" << setup_sym
               << "\" ;\n    rdfs:label \"" << setup_label << "\" .\n\n";
         f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
@@ -619,6 +619,13 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                                      "        lv2:default 2.0 ;\n        lv2:minimum 0.0 ;\n        lv2:maximum 24.0 ;\n"
                                      "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer ;\n"
                                      "        pg:group <" + uri + "#" + setup_sym + ">");
+        if (L.mpe_bend_range >= 0)
+            simple(L.mpe_bend_range, "        a lv2:InputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.mpe_bend_range) +
+                                         " ;\n        lv2:symbol \"mpe_bend_range\" ;\n        lv2:name \"MPE Bend Range\" ;\n"
+                                         "        rdfs:comment \"The MPE member channels' pitch bend range (an RPN 0 overrides it until this changes).\" ;\n"
+                                         "        lv2:default 48.0 ;\n        lv2:minimum 0.0 ;\n        lv2:maximum 96.0 ;\n"
+                                         "        units:unit units:semitone12TET ;\n        lv2:portProperty lv2:integer ;\n"
+                                         "        pg:group <" + uri + "#" + setup_sym + ">");
         auto meter = [&](int idx, const char *sym, const char *name) {
             simple(idx, std::string("        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index ") + std::to_string(idx) +
                             " ;\n        lv2:symbol \"" + sym + "\" ;\n        lv2:name \"" + name +

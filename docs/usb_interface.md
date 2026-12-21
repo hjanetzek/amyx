@@ -355,7 +355,11 @@ stress phase; `spike`: reconfigurations such as model/engine changes cost more t
   channels outside the zones) play ordinary voices, their bend is the global bend (`bend=`
   range), their pressure every voice's PRESSURE; poly aftertouch -> that key's PRESSURE. With
   mpe=1 the slot listens on every channel (the channel filter is ignored). mpe=0 (the default):
-  plain MIDI with synthesized note ids, as before for the sound.
+  plain MIDI with synthesized note ids, as before for the sound. `mpe_bend=` sets the member
+  channels' bend range (default 48; an RPN 0 overrides it). Plugins with `AMYX_DSP_FLAG_NOTE_CC`
+  (modal_res 1.5) get the CCs (but bank, data entry/RPN/NRPN, sustain, member CC 74 and the
+  channel-mode CCs) as per-note CC kinds: a member channel's per note, the others' for every
+  voice, instead of raw `midi()`.
 - A plugin's `cv_out` values go to the CV outs through the CV writer (a cable-2 mapping on
   that output wins).
 
@@ -401,7 +405,7 @@ request in flight per board.
 | `D` `A` | `<slot> <plugin> [core=0\|1] [mode=par] [fwd=1] [measure=1] [mpe=1] [<param>=<value>...]` | `ok slot=.. est=<%>` or `error: over budget ...` / `needs mem ...`; `measure=1` (profiling runs): admission ignores the profile (noise estimate only), worker limit 100 % |
 | `D` `U` / `Z` | `<slot>` | unload / reset the plugin's state (tails) |
 | `D` `V` / `G` | `<slot> <param> <value>` / `<slot>` | all values `name=<v>\|<text>;...` (current values: `get_param` when available). `V` on an output param: `error: '<p>' is an output (read-only) param` `G <slot> meters=1` appends `;@in_l=;@in_r=;@out_l=;@out_r=` (dBFS, one decimal, floor -90): per-block peaks held ~0.5 s, then falling ~20 dB/s, computed by the executing thread (audio task, worker, split path). in = the slot's input pair (mod/del/rev fx: the first declared `bus_in` pair, USB OUT 3/4 > 1/2 > ADC; inserts (masterfx, util), osc/synth or nothing declared: the DAC bus before the slot, i.e. the pre-fill); out = the DAC bus after the slot. Metering runs only while polled (idle after ~3 s without `meters=1`; the first poll after that reads the floor) |
-| `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1> [ch] [mpe=0\|1]` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding (`mpe=`: API v9 plugins, MPE zones; `D S` `mpe=` -1 = not a v9 plugin) / load preset |
+| `D` `B` / `F` / `K` | `<slot> <0\|1>` / `<slot> <0\|1> [ch] [mpe=0\|1] [mpe_bend=<0..96>]` / `<slot> <preset>` | bypass (0 also clears an auto-bypass) / MIDI forwarding (`mpe=`: API v9 plugins, MPE zones; `D S` `mpe=` -1 = not a v9 plugin) / load preset |
 | `D` `T` | `fp [n]` / `<plugin> <blocks> [split=1] [dump=<block>] [<param>=<v>...]` | deterministic test renders in the control task, for host/board arithmetic parity (host side: the same algorithm). `fp`: FNV-1a hashes of sqrtf, x/y, 1/x, 1/sqrtf, expf, logf, sinf, cosf, powf, tanhf over n LCG inputs (`n=;sqrt=;div=;...`). `<plugin>`: a scratch instance (own memory), every in bus fed LCG noise bursts (960 of every 24000 frames, ±1e-20 offset), out busses zeroed per block, background() run to completion before each block, process() or (split=1) num_parts/parts in order/process_mix; cumulative FNV-1a over all out busses every 100 blocks: `b100=;...;plugin=;blocks=;split=;hash=;ms=` (blocks the control task for ~1 s per 2000 modal_res blocks) |
 | `D` `E` | `<plugin> <param>` | enum labels of a stepped param: `plugin=;param=;from=<min>;n=;truncated=0\|1;src=slot<i>\|scratch\|none;v0=<text>;v1=...` (`v<k>` = value from+k; at most 64 steps, `truncated=1` beyond; text from `param_str`, the number when it returns nothing). Uses a loaded slot's instance, else a scratch instance (init only); if that can't be allocated: `error: ... load it in a slot first` |
 | `D` `N` | | memory: `int_free=;int_largest=;int_min=;psram_free=;psram_largest=;hwm=<task>:<free stack bytes>,...` (task stack high-water marks) |

@@ -26,6 +26,9 @@
  *      board-CV-only param (amyx_lv2_board_only, e.g. macro_osc cv1_dest/cv2_dest), in param
  *      order -- appended here, not at their descriptor position, so every other index is the
  *      same with and without them
+ *  12. "mpe_bend_range": control input (semitones, 0..96, default 48), if the plugin has the API v9
+ *      per-note events: the MPE member channels' bend range (an RPN 0 overrides it until the port
+ *      changes); in the wrapper's Setup group with bend_range
  *
  * Variants (amyx_lv2_variant_t): further LV2 plugins from the same amyx plugin, in the same
  * bundle and binary (lv2_descriptor(1..)), each with its own URI (<base URI>_<suffix>), class and
@@ -83,7 +86,7 @@ typedef struct {
     uint32_t n_ports;
     int32_t param_port[AMYX_LV2_MAX_PARAMS];   /* port of param i (input or output), -1 = none */
     int32_t route_param, route_value;          /* the fixed route (-1 = none) */
-    int32_t midi_in, in_l, in_r, out_l, out_r, bend_range;
+    int32_t midi_in, in_l, in_r, out_l, out_r, bend_range, mpe_bend_range;
     int32_t mon_in_l, mon_in_r, mon_out_l, mon_out_r, latency;
     int32_t cv_in[2], cv_out[2];
 } amyx_lv2_layout_t;
@@ -190,6 +193,7 @@ static inline void amyx_lv2_layout_v(const amyx_dsp_plugin_t *p, void *mem, int 
         if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
             amyx_lv2_board_only(&p->params[i]) && !amyx_lv2_fixed(var, p->params[i].name, NULL))
             L->param_port[i] = (int32_t)k++;
+    L->mpe_bend_range = p->api_version >= 9 && p->note_on_ex ? (int32_t)k++ : -1;
     L->n_ports = k;
     L->route_value = L->route_param >= 0 ? amyx_lv2_insert_route(p, (uint32_t)L->route_param, mem) : 0;
 }

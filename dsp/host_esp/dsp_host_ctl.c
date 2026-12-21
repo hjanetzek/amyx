@@ -514,6 +514,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, i
     s->measure = meas ? 1 : 0;
     s->fwd_ch = 0;
     s->mpe_want = mpe ? 1 : 0;
+    s->mpe_bend = 48;
     s->mpe_reinit = 1;
     if (p->note_on_ex && !s->mpe) {   // API v9: the MIDI translator (MIDI task; PSRAM, kept)
         s->mpe = heap_caps_malloc(sizeof(amyx_mpe_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -868,7 +869,7 @@ static bool mpe_fwd(const uint8_t *m, uint32_t n) {
         amyx_mpe_t *x = (amyx_mpe_t *)s->mpe;
         if (s->mpe_reinit) {
             s->mpe_reinit = 0;
-            amyx_mpe_init(x, s->mpe_want);
+            amyx_mpe_init_for(x, s->mpe_want, s->pl, (float)s->mpe_bend);
         }
         const amyx_mpe_out_t o = { s, mx_on, mx_off, mx_expr, mx_bend, mx_all_off, mx_midi };
         amyx_mpe_midi(x, m, n, &o);
@@ -1561,6 +1562,12 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 const char *mp = strstr(t, "mpe=");
                 if (mp) {   // API v9 plugins: MPE zones (all channels: the channel filter is ignored)
                     s->mpe_want = atoi(mp + 4) ? 1 : 0;
+                    s->mpe_reinit = 1;
+                }
+                const char *mb = strstr(t, "mpe_bend=");   // the member bend range (0..96, default 48)
+                if (mb) {
+                    int b = atoi(mb + 9);
+                    s->mpe_bend = (uint8_t)(b < 0 ? 0 : b > 96 ? 96 : b);
                     s->mpe_reinit = 1;
                 }
             }

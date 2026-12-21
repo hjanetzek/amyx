@@ -360,7 +360,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
     }
     r.check(params_ok, nm, "descriptor: parameter table (min <= def <= max)");
     // API v5 conventions (4h, LV2/Zynthian): output params after all inputs and only with
-    // get_param; groups of <= 4 consecutive params; names <= 16 characters, [a-z0-9_]
+    // get_param; groups of <= 4 consecutive params; names <= 24 characters, [a-z0-9_] (the board: 32-byte buffers)
     {
         bool seen_out = false, late_in = false, order_ok = true, names_ok = true, groups_ok = true;
         std::string why;
@@ -378,7 +378,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
                 late_in = true;
             seen_out |= out;
             std::string n = q.name ? q.name : "";
-            bool nm_ok = !n.empty() && n.size() <= 16 && strspn(n.c_str(), "abcdefghijklmnopqrstuvwxyz0123456789_") == n.size();
+            bool nm_ok = !n.empty() && n.size() <= 24 && strspn(n.c_str(), "abcdefghijklmnopqrstuvwxyz0123456789_") == n.size();
             if (!nm_ok) {
                 names_ok = false;
                 why += " name '" + n + "'";
@@ -406,7 +406,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         }
         r.check(order_ok && names_ok && groups_ok, nm,
                 "descriptor: v5 conventions (outputs after the inputs, appended inputs after them, groups <= 4 consecutive, "
-                "names [a-z0-9_] <= 16)", why);
+                "names [a-z0-9_] <= 24)", why);
     }
     // API v8 param_info: num_params entries (all of them are read here: a shorter table is an ASan
     // error in the sanitizer build), labels <= 16, short labels <= 10 characters, no '"' or
@@ -680,7 +680,10 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             for (uint32_t i = 0; i < p->num_params; i++) {
                 const amyx_dsp_param_t &q = p->params[i];
                 if (q.flags & AMYX_DSP_PARAM_STEPPED) {
-                    for (int v = (int)ceilf(q.min); v <= (int)floorf(q.max) && v - (int)ceilf(q.min) < 64; v++)
+                    // every value of a mode select; a wide stepped range (e.g. a CC number 0..119):
+                    // 16 values across it, the last included
+                    int lo = (int)ceilf(q.min), hi = (int)floorf(q.max), step = (hi - lo) / 16 + 1;
+                    for (int v = lo; v <= hi; v = v < hi && v + step > hi ? hi : v + step)
                         rec(0, event(kinds[0], fmt("%s=%d", q.name, v), [&] { d.h.set_param_now(0, i, (float)v); }));
                 } else {
                     for (float v : {q.min, q.max, q.def})

@@ -373,6 +373,21 @@ line, and the board/host ratio: the number the calibration should converge to.
 
 ## MI-based plugins (`macro_osc`, `modal_res`; Phase 4f)
 
+**modal_res 1.5: per-voice MPE routing** (`dsp/mpe/amyx_mpe_route.h`, the convention for every amyx
+synth). Params (groups "MPE", "MPE CC1".."MPE CC3"; board and Linux, so also modal_res_synth):
+`mpe_pressure_dest`/`mpe_pressure_amount` ("Pressure To"/"Pressure Amt"), `mpe_timbre_dest`/
+`mpe_timbre_amount` ("Timbre To"/"Timbre Amt"), `mpe_cc<n>_number`/`_dest`/`_amount` ("CC<n>
+Number"/"CC<n> To"/"CC<n> Amt", n = 1..3, CC 85/86/87). Destinations: 0 Off, 1 Damping,
+2 Brightness, 3 Position, 4 Structure, 5 Volume, 6 Bright+Pos; amounts -1..1 (the sign inverts).
+Pressure and the CCs are unipolar from 0, timbre (CC 74) bipolar around 0.5; sources on one
+destination add up, then clamp. Full-scale depths: Damping 0.85 of the way toward 0.995 (amount < 0:
+toward 0), Brightness/Position/Structure +-0.5, Volume a gain per source (amount > 0 swells from
+1 - amount at rest to unity, < 0 attenuates to 1 + amount), Bright+Pos brightness 0.9 x, position
+0.15 x (+-0.45/+-0.075 for timbre). The defaults (pressure -> Damping, timbre -> Bright+Pos, amount
+1, the CCs Off) render exactly as 1.4 (the 1.4 code path, also in the fast-math build). The CCs
+arrive as per-note CC kinds (`AMYX_DSP_FLAG_NOTE_CC`, `AMYX_DSP_NOTE_EXPR_CC_BASE + cc`): a member
+channel's CC its notes', the master's every voice's.
+
 **modal_res 1.4: up to 16 voices (host/LV2 builds).** The voice capacity is amyx-mi's
 `AMYX_RINGS_MAX_POLYPHONY` (CMake `AMYX_MI_MAX_POLYPHONY`, default 16 in the host/LV2 builds; the
 board's firmware keeps 4). `polyphony` then has the levels 1/2/4/8/16; 1/2/4 render exactly as

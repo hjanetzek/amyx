@@ -23,6 +23,7 @@
 #include <new>
 
 #include "amyx_dsp.h"
+#include "amyx_mpe_route.h"
 #include "mi_glue.h"
 #include "rings/dsp/part.h"
 #include "rings/dsp/strummer.h"
@@ -83,7 +84,11 @@ const uint32_t kRvClearWords = 512;   // per 16-frame chunk: 2 KiB per 32-frame 
 // of <= 4: Resonator (structure, brightness, damping, position), Model (model, polyphony, chord,
 // coarse), Input (exciter, strum, input_gain, level), Setup (route, stereo).
 enum { P_STRUCTURE, P_BRIGHTNESS, P_DAMPING, P_POSITION, P_MODEL, P_POLY, P_CHORD, P_COARSE, P_EXCITER, P_STRUM,
-       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_NOTE_MODE, P_VOICE_MODES, P_N_ALL };   // P_MODEL_ACTIVE: output (v5)
+       P_IN_GAIN, P_LEVEL, P_ROUTE, P_STEREO, P_MODEL_ACTIVE, P_NOTE_MODE,
+       // 1.5: the per-voice MPE routing (dsp/mpe/amyx_mpe_route.h)
+       P_PRESS_DEST, P_PRESS_AMT, P_TIMBRE_DEST, P_TIMBRE_AMT, P_CC1_NUM, P_CC1_DEST, P_CC1_AMT, P_CC2_NUM,
+       P_CC2_DEST, P_CC2_AMT, P_CC3_NUM, P_CC3_DEST, P_CC3_AMT,
+       P_VOICE_MODES, P_N_ALL };   // P_MODEL_ACTIVE: output (v5); P_VOICE_MODES: the 16-voice builds only
 
 // The polyphony levels (index = the polyphony param): 1/2/4, the module's, and with more voice
 // capacity (AMYX_RINGS_MAX_POLYPHONY, amyx-mi: 16 in the host/LV2 builds, 4 on the board) 8 and 16
@@ -127,6 +132,22 @@ const amyx_dsp_param_t kParams[P_N] = {
     // voice rotation), queued one per chunk past the inhibit, its velocity scaling the internal
     // exciter (Modal: the pulse, the string models: the noise burst; FM Voice: not)
     {"note_mode", "", 0.0f, 1.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "Notes"},
+    // 1.5: per-voice MPE routing (amyx_mpe_route.h): a destination (Off, Damping, Brightness,
+    // Position, Structure, Volume, Bright+Pos) and an amount (-1..1, the sign inverts) per
+    // source; the defaults are 1.3's fixed mapping (pressure -> damping, timbre -> Bright+Pos)
+    {"mpe_pressure_dest", "", 0.0f, 6.0f, 1.0f, AMYX_DSP_PARAM_STEPPED, "MPE"},
+    {"mpe_pressure_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE"},
+    {"mpe_timbre_dest", "", 0.0f, 6.0f, 6.0f, AMYX_DSP_PARAM_STEPPED, "MPE"},
+    {"mpe_timbre_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE"},
+    {"mpe_cc1_number", "", 0.0f, 119.0f, 85.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC1"},
+    {"mpe_cc1_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC1"},
+    {"mpe_cc1_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE CC1"},
+    {"mpe_cc2_number", "", 0.0f, 119.0f, 86.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC2"},
+    {"mpe_cc2_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC2"},
+    {"mpe_cc2_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE CC2"},
+    {"mpe_cc3_number", "", 0.0f, 119.0f, 87.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC3"},
+    {"mpe_cc3_dest", "", 0.0f, 6.0f, 0.0f, AMYX_DSP_PARAM_STEPPED, "MPE CC3"},
+    {"mpe_cc3_amount", "", -1.0f, 1.0f, 1.0f, 0, "MPE CC3"},
 #if AMYX_RINGS_MAX_POLYPHONY > 4
     // 1.4 (more than 4 voices only): the modes of each modal voice (the module shares 64 modes:
     // 64 / polyphony - 4 per voice up to 4 voices); even, the cost per voice is about linear in it
@@ -152,6 +173,19 @@ const amyx_dsp_param_info_t kParamInfo[P_N] = {
     {"Stereo", nullptr, nullptr, 0},
     {"Active Model", "Act. Model", nullptr, 0},
     {"Note Mode", nullptr, nullptr, 0},
+    {"Pressure To", nullptr, nullptr, 0},
+    {"Pressure Amt", nullptr, nullptr, 0},
+    {"Timbre To", nullptr, nullptr, 0},
+    {"Timbre Amt", nullptr, nullptr, 0},
+    {"CC1 Number", nullptr, nullptr, 0},
+    {"CC1 To", nullptr, nullptr, 0},
+    {"CC1 Amt", nullptr, nullptr, 0},
+    {"CC2 Number", nullptr, nullptr, 0},
+    {"CC2 To", nullptr, nullptr, 0},
+    {"CC2 Amt", nullptr, nullptr, 0},
+    {"CC3 Number", nullptr, nullptr, 0},
+    {"CC3 To", nullptr, nullptr, 0},
+    {"CC3 Amt", nullptr, nullptr, 0},
 #if AMYX_RINGS_MAX_POLYPHONY > 4
     {"Voice Modes", nullptr, nullptr, 0},
 #endif
@@ -194,7 +228,7 @@ struct ChunkPlan {
     float g0, g1;                        // the gain ramp (g0 == g1 when not fading)
     // API v9 per-voice expression (1.3): the voices' targets for this chunk, which voices have a
     // non-neutral target, and whether the strummed voice jumps to its new note's values
-    float xt[rings::kMaxPolyphony][5];
+    float xt[rings::kMaxPolyphony][8];
     uint32_t xon;
     bool xsnap;
 };
@@ -239,16 +273,16 @@ struct St {
         int32_t id;
         uint8_t key, used, held;
         uint32_t age;
-        float x[5];
+        float x[8];
     } nr[16];
     int32_t note_id[16];                 // the ids of notes[] (the held keys, mono note_mode)
     int32_t qid[16];                     // the ids of the poly queue's notes
     int32_t vid[rings::kMaxPolyphony];   // the note each voice plays (kNoNote: none)
     uint8_t vheld[rings::kMaxPolyphony];
     uint32_t vton[rings::kMaxPolyphony], vtoff[rings::kMaxPolyphony], xclock;
-    float vx[rings::kMaxPolyphony][5];   // targets
-    float gx[5];                         // note_id -1: every voice, and new notes start from it
-    float vxc[rings::kMaxPolyphony][5];  // current values (process_part)
+    float vx[rings::kMaxPolyphony][8];   // targets
+    float gx[8];                         // note_id -1: every voice, and new notes start from it
+    float vxc[rings::kMaxPolyphony][8];  // current values (process_part)
     uint8_t vxa[rings::kMaxPolyphony];   // vxc not neutral (process_part)
     int32_t plain_id;
     std::atomic<int> voice_modes;        // (1.4) the voice_modes param, for the background's configure
@@ -286,8 +320,8 @@ St *st(void *mem) { return static_cast<St *>(mem); }
 
 // API v9 per-voice expression (1.3): the kinds modal_res keeps (index into the x[] arrays) and their
 // neutral values; the mapping onto the patch is in process_part (voice_patch)
-enum { X_TUN = 0, X_PRESS, X_BRIGHT, X_VOL, X_REL, X_N };
-const float kXNeutral[X_N] = {0.0f, 0.0f, 0.5f, 1.0f, 0.0f};
+enum { X_TUN = 0, X_PRESS, X_BRIGHT, X_VOL, X_REL, X_CC1, X_CC2, X_CC3, X_N };   // X_CC*: 1.5, the mpe_cc<n> CCs
+const float kXNeutral[X_N] = {0.0f, 0.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 const int32_t kNoNote = (int32_t)0x80000000;
 const float kXSmooth = 0.15f;   // per 16-frame chunk: ~2 ms at 48 kHz (bend glides, no zipper)
 
@@ -304,7 +338,7 @@ bool x_is_neutral(const float *x)
             return false;
     return true;
 }
-static_assert(X_N == 5, "ChunkPlan::xt / St: 5 expression kinds");
+static_assert(X_N == 8, "ChunkPlan::xt / St: 8 expression kinds");
 
 void x_reset(St *s)   // init, reset: every note and voice neutral
 {
@@ -953,7 +987,12 @@ void render_string(rings::Part &P, int32_t voice, const ChunkPlan &c, float freq
 //               amount = (velocity - 0.5) x 2); 0.5 (no release velocity) changes nothing
 //   VOLUME      the voice's output gain (in process_part, before the mix)
 // The strike velocity scales the internal exciter (note_mode poly, as in 1.2).
-void voice_patch(ChunkPlan &c, int32_t voice, const float *x)
+// 1.5: pressure, timbre and the three per-note CCs through the routing params (amyx_mpe_route.h;
+// the defaults render as 1.3/1.4: pressure -> Damping, timbre -> Bright+Pos, amount 1). Returns the
+// voice's gain (VOLUME x the Volume destination).
+// the defaults: 1.3/1.4's fixed mapping, verbatim (bit-exact also in the fast-math build: the general
+// path below computes the same values, but the compiler may reassociate it differently)
+float voice_patch_default(ChunkPlan &c, int32_t voice, const float *x)
 {
     rings::Patch &pa = c.pa;
     c.note[voice] += x[X_TUN];
@@ -968,6 +1007,52 @@ void voice_patch(ChunkPlan &c, int32_t voice, const float *x)
         pa.brightness = clampf(pa.brightness + 0.9f * b, 0.0f, 1.0f);
         pa.position = clampf(pa.position + 0.15f * b, 0.0f, 1.0f);
     }
+    return x[X_VOL];
+}
+
+bool routing_default(const float *p)
+{
+    return p[P_PRESS_DEST] == 1.0f && p[P_PRESS_AMT] == 1.0f && p[P_TIMBRE_DEST] == 6.0f && p[P_TIMBRE_AMT] == 1.0f &&
+           p[P_CC1_DEST] == 0.0f && p[P_CC2_DEST] == 0.0f && p[P_CC3_DEST] == 0.0f;
+}
+
+float voice_patch(ChunkPlan &c, int32_t voice, const float *x, const float *p)
+{
+    if (routing_default(p))
+        return voice_patch_default(c, voice, x);
+    rings::Patch &pa = c.pa;
+    c.note[voice] += x[X_TUN];
+    amyx_mpe_mod_t m;
+    amyx_mpe_mod_init(&m);
+    amyx_mpe_mod_add(&m, (int)p[P_PRESS_DEST], p[P_PRESS_AMT], clampf(x[X_PRESS], 0.0f, 1.0f), 0);
+    amyx_mpe_mod_add(&m, (int)p[P_TIMBRE_DEST], p[P_TIMBRE_AMT], x[X_BRIGHT] - 0.5f, 1);
+    for (int k = 0; k < 3; k++)
+        amyx_mpe_mod_add(&m, (int)p[P_CC1_DEST + 3 * k], p[P_CC1_AMT + 3 * k], x[X_CC1 + k], 0);
+    float d = pa.damping;
+    if (m.used & (1u << AMYX_MPE_DEST_DAMPING))
+        d = amyx_mpe_damping(d, m.sum[AMYX_MPE_DEST_DAMPING]);
+    if (x[X_REL] != 0.0f)
+        d *= 1.0f - 0.6f * x[X_REL];
+    pa.damping = clampf(d, 0.0f, 1.0f);
+    const uint8_t u = m.used;
+    if (u & ((1u << AMYX_MPE_DEST_BRIGHT_POS) | (1u << AMYX_MPE_DEST_BRIGHTNESS) | (1u << AMYX_MPE_DEST_POSITION))) {
+        float b = pa.brightness, po = pa.position, sbp = m.sum[AMYX_MPE_DEST_BRIGHT_POS];
+        if (u & (1u << AMYX_MPE_DEST_BRIGHT_POS)) {
+            b = b + AMYX_MPE_DEPTH_BP_BRIGHTNESS * sbp;
+            po = po + AMYX_MPE_DEPTH_BP_POSITION * sbp;
+        }
+        if (u & (1u << AMYX_MPE_DEST_BRIGHTNESS))
+            b += AMYX_MPE_DEPTH_PARAM * m.sum[AMYX_MPE_DEST_BRIGHTNESS];
+        if (u & (1u << AMYX_MPE_DEST_POSITION))
+            po += AMYX_MPE_DEPTH_PARAM * m.sum[AMYX_MPE_DEST_POSITION];
+        if (u & ((1u << AMYX_MPE_DEST_BRIGHT_POS) | (1u << AMYX_MPE_DEST_BRIGHTNESS)))
+            pa.brightness = clampf(b, 0.0f, 1.0f);
+        if (u & ((1u << AMYX_MPE_DEST_BRIGHT_POS) | (1u << AMYX_MPE_DEST_POSITION)))
+            pa.position = clampf(po, 0.0f, 1.0f);
+    }
+    if (u & (1u << AMYX_MPE_DEST_STRUCTURE))
+        pa.structure = clampf(pa.structure + AMYX_MPE_DEPTH_PARAM * m.sum[AMYX_MPE_DEST_STRUCTURE], 0.0f, 1.0f);
+    return (u & (1u << AMYX_MPE_DEST_VOLUME)) ? x[X_VOL] * m.gain : x[X_VOL];
 }
 
 void process_part(void *mem, const amyx_dsp_io_t *, uint32_t voice, float *const *scratch)
@@ -996,8 +1081,7 @@ void process_part(void *mem, const amyx_dsp_io_t *, uint32_t voice, float *const
             s->vxa[voice] = !x_is_neutral(cur);
             if (s->vxa[voice]) {
                 cv = c0;
-                voice_patch(cv, (int32_t)voice, cur);
-                vol = cur[X_VOL];
+                vol = voice_patch(cv, (int32_t)voice, cur, s->p);
                 cp = &cv;
             }
         }
@@ -1290,6 +1374,9 @@ void param_str(void *mem, uint32_t i, float v, char *buf, uint32_t len)
     else if (i == P_ROUTE && k >= 0 && k < 3) t = kRoute[k];
     else if (i == P_STEREO && k >= 0 && k < 3) t = kStereo[k];
     else if (i == P_NOTE_MODE && k >= 0 && k < 2) t = kNoteMode[k];
+    else if ((i == P_PRESS_DEST || i == P_TIMBRE_DEST || i == P_CC1_DEST || i == P_CC2_DEST || i == P_CC3_DEST) &&
+             k >= 0 && k < AMYX_MPE_DEST_N)
+        t = amyx_mpe_dest_label(k);
     else if (i == P_CHORD && k >= 0 && k < 11) t = (mem && (int)st(mem)->p[P_POLY] >= 2) ? kIntervals[k] : kChords[k];
     if (t) {
         strncpy(buf, t, len - 1);
@@ -1366,6 +1453,18 @@ void note_off_ex(void *mem, const amyx_dsp_note_t *n)
         }
 }
 
+void note_expr_set(St *s, int32_t id, int k, float value)
+{
+    if (id == -1)
+        s->gx[k] = value;
+    for (auto &r : s->nr)
+        if (r.used && (id == -1 || r.id == id))
+            r.x[k] = value;
+    for (int v = 0; v < rings::kMaxPolyphony; v++)
+        if (id == -1 || (s->vid[v] == id && id != kNoNote))
+            s->vx[v][k] = value;
+}
+
 void note_expr(void *mem, int32_t id, uint32_t expr, float value)
 {
     St *s = st(mem);
@@ -1375,17 +1474,23 @@ void note_expr(void *mem, int32_t id, uint32_t expr, float value)
         case AMYX_DSP_NOTE_EXPR_PRESSURE: k = X_PRESS; value = clampf(value, 0.0f, 1.0f); break;
         case AMYX_DSP_NOTE_EXPR_BRIGHTNESS: k = X_BRIGHT; value = clampf(value, 0.0f, 1.0f); break;
         case AMYX_DSP_NOTE_EXPR_VOLUME: k = X_VOL; value = clampf(value, 0.0f, 4.0f); break;
-        default: return;   // PAN, VIBRATO, EXPRESSION: not used (1.3)
+        default: {   // 1.5: the per-note CCs (AMYX_DSP_FLAG_NOTE_CC) mpe_cc1..3_number listen to
+            if (expr < AMYX_DSP_NOTE_EXPR_CC_BASE || expr >= AMYX_DSP_NOTE_EXPR_CC_BASE + 128u)
+                return;   // PAN, VIBRATO, EXPRESSION: not used (1.3)
+            int cc = (int)(expr - AMYX_DSP_NOTE_EXPR_CC_BASE);
+            bool hit = false;
+            for (int j = 0; j < 3; j++)
+                if ((int)(s->p[P_CC1_NUM + 3 * j] + 0.5f) == cc) {
+                    note_expr_set(s, id, X_CC1 + j, clampf(value, 0.0f, 1.0f));
+                    hit = true;
+                }
+            if (hit)
+                thaw(s);
+            return;
+        }
     }
     thaw(s);
-    if (id == -1)
-        s->gx[k] = value;
-    for (auto &r : s->nr)
-        if (r.used && (id == -1 || r.id == id))
-            r.x[k] = value;
-    for (int v = 0; v < rings::kMaxPolyphony; v++)
-        if (id == -1 || (s->vid[v] == id && id != kNoNote))
-            s->vx[v][k] = value;
+    note_expr_set(s, id, k, value);
 }
 
 int32_t plain_id(St *s)
@@ -1445,7 +1550,9 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
     " (code by Emilie Gillet, MIT); runs at the host's "
     "rate (48 or 44.1 kHz); latency 16 frames",
     "MIT",
-    0x010400u,   // 1.4: up to 16 voices in the host/LV2 builds (AMYX_RINGS_MAX_POLYPHONY, amyx-mi),
+    0x010500u,   // 1.5: per-voice MPE routing (mpe_* params: pressure, timbre, 3 per-note CCs ->
+                 // damping/brightness/position/structure/volume/bright+pos; defaults = 1.4).
+                 // 1.4: up to 16 voices in the host/LV2 builds (AMYX_RINGS_MAX_POLYPHONY, amyx-mi),
                  // voice_modes; 1/2/4 unchanged. 1.3.1: note_mode poly: the global pitch bend moves every voice (was: the strummed one).
                  // 1.3: API v9 per-note events (MPE through the hosts): per-voice tuning, pressure,
                  // brightness, release, volume; note_mode poly steals predictably (oldest released,
@@ -1454,7 +1561,8 @@ extern "C" const amyx_dsp_plugin_t amyx_dsp_plugin_modal_res = {
                  // sample rate (44.1 kHz no longer retuned), swaps by frames; 1.1: API v6 parts,
                  // per-voice RNG streams
     AMYX_DSP_CAT_MODFX,
-    AMYX_DSP_FLAG_NO_CV_IN,   // exciter/pitch from audio and notes only (CV reaches it through maps)
+    AMYX_DSP_FLAG_NO_CV_IN | AMYX_DSP_FLAG_NOTE_CC,   // exciter/pitch from audio and notes only (CV reaches it
+                                                      // through maps); 1.5: the per-note CCs (mpe_cc*)
     P_N,
     kParams,
     mem_req,

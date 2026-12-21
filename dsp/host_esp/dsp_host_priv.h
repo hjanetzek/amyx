@@ -100,6 +100,7 @@ typedef struct {
     // the MIDI task to re-initialize it
     struct amyx_mpe_s *mpe;
     uint8_t mpe_want;
+    uint8_t mpe_bend;         // the MPE member bend range (D F ... mpe_bend=, default 48)
     volatile uint8_t mpe_reinit;
     volatile uint8_t bypass;  // requested by control
     volatile uint8_t autob;   // auto-bypassed (overruns / misses)

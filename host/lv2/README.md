@@ -93,6 +93,9 @@ the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
    controls like this one sit in the wrapper's own group "Setup" (`<uri>#g_setup`), or "Host
    Setup" (`#g_host_setup`) when the plugin has a "Setup" group itself (macro_osc, modal_res):
    never merged into the plugin's group, so its <= 4 controls per group stay as declared.
+   Plugins with the API v9 per-note events also get `mpe_bend_range` ("MPE Bend Range",
+   semitones 0..96, default 48, the last port, in the same group): the MPE member channels' bend
+   range; an RPN 0 on a member overrides it until the port changes.
 6. `mon_<name>`: one control output per output param, for example `mon_model_active`.
 7. Meters computed by the wrapper: `mon_in_l`, `mon_in_r` (when there is audio in),
    `mon_out_l`, `mon_out_r`. Peak dBFS over -60..+6, held for 300 ms, then falling at 60 dB/s.

@@ -117,6 +117,7 @@ typedef struct {
     float *parts;
     uint32_t part_frames;
     amyx_mpe_t mpe;                    /* API v9: MIDI -> per-note events */
+    float mpe_bend;                    /* the mpe_bend_range port value applied (-1: none yet) */
     const amyx_lv2_variant_t *var;     /* NULL: the base plugin */
 } inst_t;
 
@@ -199,7 +200,8 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
         if (amyx_lv2_fixed(s->var, P->params[i].name, &v))
             P->set_param(s->mem, i, v);
     }
-    amyx_mpe_init(&s->mpe, 1);
+    amyx_mpe_init_for(&s->mpe, 1, P, 48.0f);
+    s->mpe_bend = -1.0f;
     if (P->max_parts && P->num_parts && P->process_part && P->process_mix && P->max_parts <= AMYX_DSP_MAX_PARTS &&
         P->part_channels && P->part_channels <= AMYX_DSP_MAX_PART_CHANNELS) {
         s->part_frames = (s->max_block + P->part_extra_frames + 3u) & ~3u;
@@ -492,6 +494,11 @@ static void apply_controls(inst_t *s)
         s->last[i] = v;
     }
     s->first_run = 0;
+    /* the MPE member bend range: on a port change (an RPN 0 overrides it until the next one) */
+    if (L->mpe_bend_range >= 0 && s->port[L->mpe_bend_range] && *s->port[L->mpe_bend_range] != s->mpe_bend) {
+        s->mpe_bend = *s->port[L->mpe_bend_range];
+        amyx_mpe_set_bend_range(&s->mpe, s->mpe_bend < 0.0f ? 0.0f : s->mpe_bend > 96.0f ? 96.0f : s->mpe_bend);
+    }
 }
 
 /* an event after the period's last block boundary: kept for the next boundary (next run) */

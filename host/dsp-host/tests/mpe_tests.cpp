@@ -164,6 +164,41 @@ static void test_translator()
           "MCM ch 16: upper zone 10 members (ch 6..15), lower zone shrinks to 4 (ch 2..5)");
     rpn(&m, r, 15, 0, 6, 0);
     check(m.upper == 0 && !amyx_mpe_is_member(&m, 10), "MCM 0 members: no upper zone");
+    // per-note CCs (note_cc: plugins with AMYX_DSP_FLAG_NOTE_CC)
+    {
+        amyx_mpe_t q;
+        Rec rr;
+        amyx_mpe_init(&q, 1);
+        q.note_cc = 1;
+        send(&q, rr, {0x91, 60, 100});                    // member ch 2, id 0
+        rr.ev.clear();
+        send(&q, rr, {0xB1, 85, 127});                    // member CC 85 -> that note
+        send(&q, rr, {0xB0, 85, 64});                     // master CC 85 -> every voice
+        send(&q, rr, {0xB1, 64, 127});                    // sustain: kept (plain)
+        send(&q, rr, {0xB1, 1, 10});                      // mod wheel on a member: per note
+        check(rr.ev.size() == 4 && rr.ev[0].kind == 'x' && rr.ev[0].id == 0 &&
+                  rr.ev[0].k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 85) && near(rr.ev[0].v, 1.0f) &&
+                  rr.ev[1].kind == 'x' && rr.ev[1].id == -1 && rr.ev[1].k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 85) &&
+                  rr.ev[2].kind == 'm' && rr.ev[3].kind == 'x' && rr.ev[3].k == (int)(AMYX_DSP_NOTE_EXPR_CC_BASE + 1),
+              "note_cc: member CC -> its note's CC kind, master CC -> note_id -1, sustain stays a plain CC");
+        rr.ev.clear();
+        q.note_cc = 0;
+        send(&q, rr, {0xB1, 85, 127});
+        check(rr.ev.size() == 1 && rr.ev[0].kind == 'm', "no note_cc: CCs stay plain (midi), as before");
+        // the host's member bend range, and an RPN 0 over it
+        amyx_mpe_set_bend_range(&q, 24.0f);
+        rr.ev.clear();
+        bend(&q, rr, 1, 16383);
+        check(!rr.ev.empty() && near(rr.ev.back().v, 24.0f * 8191.0f / 8192.0f), "the host's member bend range (24)");
+        rpn(&q, rr, 1, 0, 0, 2);
+        rr.ev.clear();
+        bend(&q, rr, 1, 16383);
+        check(!rr.ev.empty() && near(rr.ev.back().v, 2.0f * 8191.0f / 8192.0f), "an RPN 0 overrides it (2)");
+        amyx_mpe_set_bend_range(&q, 12.0f);
+        rr.ev.clear();
+        bend(&q, rr, 1, 16383);
+        check(!rr.ev.empty() && near(rr.ev.back().v, 12.0f * 8191.0f / 8192.0f), "until the host's range changes (12)");
+    }
     // mpe off: plain MIDI with ids
     amyx_mpe_init(&m, 0);
     r.ev.clear();
@@ -280,8 +315,19 @@ static void poly_setup(Inst &x, int model = 0, int level = 2)
 }
 
 // an MPE-ish performance: 3 notes with per-note tuning/pressure/brightness/volume, releases
-static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr, int extra_notes = 0)
+static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr, int extra_notes = 0,
+                    bool routed = false)
 {
+    if (routed) {   // 1.5: every route somewhere, with CC expressions
+        x.set("mpe_pressure_dest", 4);
+        x.set("mpe_pressure_amount", -0.7f);
+        x.set("mpe_timbre_dest", 2);
+        x.set("mpe_cc1_dest", 5);
+        x.set("mpe_cc1_amount", 0.8f);
+        x.set("mpe_cc2_dest", 1);
+        x.set("mpe_cc2_amount", -0.5f);
+        x.set("mpe_cc3_dest", 3);
+    }
     auto on = [&](int32_t id, int key) {
         amyx_dsp_note_t n = note(id, key);
         x.P->note_on_ex(x.mem, &n);
@@ -312,6 +358,11 @@ static void perform(Inst &x, int mode, std::vector<float> *tr, bool neutral_expr
             ex(12, AMYX_DSP_NOTE_EXPR_PRESSURE, 1.0f - (float)b / 60.0f);
             ex(12, AMYX_DSP_NOTE_EXPR_VOLUME, 0.5f);
             ex(-1, AMYX_DSP_NOTE_EXPR_PRESSURE, 0.2f);
+            if (routed) {
+                ex(10, AMYX_DSP_NOTE_EXPR_CC_BASE + 85, (float)b / 60.0f);
+                ex(11, AMYX_DSP_NOTE_EXPR_CC_BASE + 86, 1.0f - (float)b / 60.0f);
+                ex(-1, AMYX_DSP_NOTE_EXPR_CC_BASE + 87, 0.5f);
+            }
         }
         x.run(1, mode, tr);
     }
@@ -376,19 +427,21 @@ static void test_modal_res(const amyx_dsp_plugin_t *P)
         check(a == b, "plain note_on == note_on_ex, bit-exact");
     }
     // split == serial, with expressions (and the parts on two threads: the TSan case)
-    for (int model : {0, 2, 3}) {
-        std::vector<float> a, b, c;
-        Inst x(P), y(P), z(P);
-        poly_setup(x, model);
-        poly_setup(y, model);
-        poly_setup(z, model);
-        perform(x, 0, &a, false);
-        perform(y, 1, &b, false);
-        perform(z, 2, &c, false);
-        char d[120];
-        snprintf(d, sizeof d, "model %d with expressions: serial == split == split on 2 threads, bit-exact", model);
-        check(a == b && a == c && energy(a) > 0, d);
-    }
+    for (int routed : {0, 1})
+        for (int model : {0, 2, 3}) {
+            std::vector<float> a, b, c;
+            Inst x(P), y(P), z(P);
+            poly_setup(x, model);
+            poly_setup(y, model);
+            poly_setup(z, model);
+            perform(x, 0, &a, false, 0, routed != 0);
+            perform(y, 1, &b, false, 0, routed != 0);
+            perform(z, 2, &c, false, 0, routed != 0);
+            char d[140];
+            snprintf(d, sizeof d, "model %d with expressions%s: serial == split == split on 2 threads, bit-exact", model,
+                     routed ? " (routed, CCs)" : "");
+            check(a == b && a == c && energy(a) > 0, d);
+        }
     // 8 and 16 voices (the host/LV2 builds): serial == split (8/16 parts) == split on 2 threads
     float pmax = 0;
     for (uint32_t i = 0; i < P->num_params; i++)
@@ -401,14 +454,50 @@ static void test_modal_res(const amyx_dsp_plugin_t *P)
             poly_setup(x, model, level);
             poly_setup(y, model, level);
             poly_setup(z, model, level);
-            perform(x, 0, &a, false, 14);
-            perform(y, 1, &b, false, 14);
-            perform(z, 2, &c, false, 14);
+            perform(x, 0, &a, false, 14, true);
+            perform(y, 1, &b, false, 14, true);
+            perform(z, 2, &c, false, 14, true);
             char d[140];
-            snprintf(d, sizeof d, "%d voices, model %d, 17 notes with expressions: serial == split == split on 2 threads",
+            snprintf(d, sizeof d, "%d voices, model %d, 17 notes, routed expressions + CCs: serial == split == 2 threads",
                      1 << level, model);
             check(a == b && a == c && energy(a) > 0, d);
         }
+    // 1.5 MPE routing: every destination does something (pressure 1 on a held note routed there),
+    // a route Off does nothing, a CC routed per note
+    {
+        auto render = [&](float dest, float amount, uint32_t kind, float value, std::vector<float> &tr) {
+            Inst x(P);
+            poly_setup(x);
+            x.set("damping", 0.5f);
+            x.set("mpe_pressure_dest", 0.0f);
+            x.set("mpe_timbre_dest", 0.0f);
+            x.set("mpe_cc1_dest", dest);
+            x.set("mpe_cc1_amount", amount);
+            x.set("mpe_pressure_dest", kind == AMYX_DSP_NOTE_EXPR_PRESSURE ? dest : 0.0f);
+            x.set("mpe_pressure_amount", amount);
+            amyx_dsp_note_t a = note(1, 48), b = note(2, 55);
+            P->note_on_ex(x.mem, &a);
+            P->note_on_ex(x.mem, &b);
+            x.run(10);
+            P->note_expr(x.mem, 1, kind, value);   // note 1 only
+            x.run(200, 0, &tr);
+        };
+        std::vector<float> none;
+        render(0.0f, 1.0f, AMYX_DSP_NOTE_EXPR_PRESSURE, 0.0f, none);
+        const char *names[7] = {"Off", "Damping", "Brightness", "Position", "Structure", "Volume", "Bright+Pos"};
+        for (int dest = 0; dest < 7; dest++) {
+            std::vector<float> a, c;
+            render((float)dest, dest == 5 ? -1.0f : 1.0f, AMYX_DSP_NOTE_EXPR_PRESSURE, 1.0f, a);
+            render((float)dest, dest == 5 ? -1.0f : 1.0f, AMYX_DSP_NOTE_EXPR_CC_BASE + 85, 1.0f, c);   // mpe_cc1 (85)
+            char d[120];
+            snprintf(d, sizeof d, "route to %s: pressure %s, per-note CC 85 %s", names[dest],
+                     (a != none) == (dest != 0) ? "ok" : "WRONG", (c != none) == (dest != 0) ? "ok" : "WRONG");
+            check((a != none) == (dest != 0) && (c != none) == (dest != 0), d);
+        }
+        std::vector<float> o;
+        render(2.0f, 1.0f, AMYX_DSP_NOTE_EXPR_CC_BASE + 90, 1.0f, o);   // a CC nobody listens to
+        check(o == none, "a CC that no mpe_cc<n>_number names: ignored");
+    }
     // the expressions do something
     {
         std::vector<float> a, b;
@@ -609,6 +698,37 @@ static void test_host(const amyx_dsp_plugin_t *P)
     render(1, {{0x90, 48, 100}, {0x90, 55, 100}}, e);
     render(0, {{0x90, 48, 100}, {0x90, 55, 100}}, f);
     check(e == f && energy(e) > 0, "plain keyboard on ch 1: MPE on == MPE off");
+    // per-note CCs through the MIDI path: mpe_cc1 (CC 85) -> Brightness
+    auto render_cc = [&](std::vector<uint8_t> cc, std::vector<float> &tr) {
+        SlotHost h(kSr, kN);
+        int s = h.add(P);
+        for (auto kv : {std::make_pair("exciter", 2.0f), {"polyphony", 2.0f}, {"note_mode", 1.0f}, {"mpe_cc1_dest", 2.0f}})
+            h.set_param_now(s, (uint32_t)h.find_param(s, kv.first), kv.second);
+        std::vector<float> o[AMYX_DSP_NUM_OUT];
+        for (auto &v : o)
+            v.assign(kN, 0);
+        float *op[AMYX_DSP_NUM_OUT] = {o[0].data(), o[1].data(), o[2].data(), o[3].data()};
+        const float *ip[AMYX_DSP_NUM_IN] = {};
+        for (int b = 0; b < 200; b++)
+            h.process_block(ip, op, kN);
+        for (auto m : std::vector<std::vector<uint8_t>>{{0x91, 48, 100}, {0x92, 55, 100}, cc}) {
+            h.post_midi(m.data(), m.size());
+            h.process_block(ip, op, kN);
+        }
+        for (int b = 0; b < 150; b++) {
+            h.process_block(ip, op, kN);
+            tr.insert(tr.end(), o[0].begin(), o[0].end());   // (voices alternate L/R: both)
+            tr.insert(tr.end(), o[1].begin(), o[1].end());
+        }
+    };
+    std::vector<float> c0, c2, c4, cm, c3;
+    render_cc({0xB0, 7, 0}, c0);     // (no listener)
+    render_cc({0xB1, 85, 127}, c2);  // member ch 2: its note
+    render_cc({0xB2, 85, 127}, c3);  // member ch 3: the other note
+    render_cc({0xB3, 85, 127}, c4);  // member ch 4: no note there
+    render_cc({0xB0, 85, 127}, cm);  // master: every voice
+    check(c2 != c0 && c3 != c0 && c2 != c3 && c4 == c0 && cm != c0 && cm != c2 && cm != c3,
+          "CC 85 per note (ch 2, ch 3 differ; ch 4 without a note: nothing) and on the master: every voice");
 }
 
 // 16 voices: 16 notes on channels 1..16 (the master and the 15 members of the default zone), each

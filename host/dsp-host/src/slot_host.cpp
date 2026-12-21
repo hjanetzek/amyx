@@ -308,7 +308,7 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
         s.values.push_back(p->params[i].def);
     if (p->note_on_ex) {   // API v9: MIDI reaches it through the MPE translator
         s.mpe = std::make_shared<amyx_mpe_t>();
-        amyx_mpe_init(s.mpe.get(), mpe);
+        amyx_mpe_init_for(s.mpe.get(), mpe, p, mpe_bend_range);
     }
     if (p->max_parts) {   // API v6: validate and allocate the part scratch
         if (!p->num_parts || !p->process_part || !p->process_mix || p->max_parts > AMYX_DSP_MAX_PARTS ||
@@ -538,7 +538,7 @@ void SlotHost::post_param(int slot, uint32_t idx, float v)
 void SlotHost::set_mpe(int slot, int on)
 {
     if (slot >= 0 && (size_t)slot < slots_.size() && slots_[(size_t)slot].mpe)
-        amyx_mpe_init(slots_[(size_t)slot].mpe.get(), on);
+        amyx_mpe_init_for(slots_[(size_t)slot].mpe.get(), on, slots_[(size_t)slot].p, mpe_bend_range);
 }
 
 namespace {

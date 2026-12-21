@@ -153,7 +153,7 @@ else
 fi
 # MPE (API v9: the hosts' translator -> modal_res's per-note expression): member channels 2..4
 # with per-note bend (TUNING), pressure, CC 74 (BRIGHTNESS), a master-channel note and global
-# pressure, release velocity; MIDI only, so any host period
+# pressure, release velocity, per-note CCs 85/86 (routed, 1.5); MIDI only, so any host period
 if have modal_res; then
     cat > mpe.txt <<'MPE'
 0.0503 midi 91 30 64
@@ -168,6 +168,9 @@ if have modal_res; then
 0.5009 midi 81 30 70
 0.5507 midi 93 34 60
 0.6003 midi b3 4a 10
+0.6505 midi b1 55 7f
+0.6802 midi b3 56 30
+0.7505 midi b0 56 40
 0.7011 midi e3 00 30
 0.9007 midi 82 37 00
 1.0003 midi 80 3c 40
@@ -175,10 +178,12 @@ MPE
     for sr in 48000 44100; do
         "$H" --gen sil_mpe_$sr.wav $sr silence
         "$D" offline -i sil_mpe_$sr.wav -o ref_mpe_$sr.wav -p modal_res_0 --rate $sr -n 32 --set 0.exciter=2 \
-            --set 0.polyphony=2 --set 0.note_mode=1 --script mpe.txt >/dev/null 2>&1
+            --set 0.polyphony=2 --set 0.note_mode=1 --set 0.mpe_cc1_dest=2 --set 0.mpe_cc2_dest=4 \
+            --set 0.mpe_pressure_dest=5 --set 0.mpe_pressure_amount=-0.5 --script mpe.txt >/dev/null 2>&1
         for m in "-n 32" "-n 256" "-n 7" "-n 300 --var"; do
             check "modal_res MPE $sr $m" "$U/modal_res" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
-                --set exciter=2 --set polyphony=2 --set note_mode=1 --script mpe.txt --ref ref_mpe_$sr.wav
+                --set exciter=2 --set polyphony=2 --set note_mode=1 --set mpe_cc1_dest=2 --set mpe_cc2_dest=4 \
+                --set mpe_pressure_dest=5 --set mpe_pressure_amount=-0.5 --script mpe.txt --ref ref_mpe_$sr.wav
         done
     done
 fi

@@ -18,6 +18,12 @@
  * So the default is harmless for plain keyboards: notes on any channel play; only bend/pressure/
  * CC 74 on channels 2..16 become per-note expression.
  * With mpe = 0 there are no zones (the MCM is ignored): plain MIDI with synthesized note ids.
+ * note_cc (plugins with AMYX_DSP_FLAG_NOTE_CC: amyx_mpe_init_for): the CCs other than the ones
+ * kept here (amyx_mpe_cc_kept: bank, data entry/RPN/NRPN, sustain, channel mode, member CC 74)
+ * become note_expr kinds AMYX_DSP_NOTE_EXPR_CC_BASE + cc (value / 127): a member channel's per
+ * note, the others' with note_id -1; they then don't reach out->midi.
+ * The member channels' bend range: 48 by default, amyx_mpe_set_bend_range() (the hosts' MPE
+ * bend range setting) sets every member's; an RPN 0 on a member overrides its zone's until then.
  * Note ids are 0, 1, 2, ... (never reused while the table runs; wrap at 2^31).
  * SPDX-License-Identifier: MIT */
 #ifndef AMYX_MPE_H
@@ -59,9 +65,17 @@ typedef struct amyx_mpe_s {
     amyx_mpe_note_t notes[AMYX_MPE_MAX_NOTES];
     int32_t next_id;
     uint32_t clock;
+    uint8_t note_cc;                /* the plugin takes per-note CCs (AMYX_DSP_FLAG_NOTE_CC) */
+    float bend_range;               /* the host's member bend range (amyx_mpe_set_bend_range) */
 } amyx_mpe_t;
 
 void amyx_mpe_init(amyx_mpe_t *m, int mpe);
+/* amyx_mpe_init + the plugin's options (note_cc from AMYX_DSP_FLAG_NOTE_CC) and a member bend range */
+void amyx_mpe_init_for(amyx_mpe_t *m, int mpe, const amyx_dsp_plugin_t *p, float bend_range);
+/* every member channel's bend range (semitones); overrides earlier RPN 0 */
+void amyx_mpe_set_bend_range(amyx_mpe_t *m, float semitones);
+/* 1: a CC the translator keeps as before (never a per-note CC kind) */
+int amyx_mpe_cc_kept(int cc, int member);
 /* one MIDI message (status byte first; running status is not supported) */
 void amyx_mpe_midi(amyx_mpe_t *m, const uint8_t *msg, uint32_t len, const amyx_mpe_out_t *out);
 /* 0 = an ordinary channel (master, outside the zones, mpe off), 1 = a member channel (ch 0..15) */

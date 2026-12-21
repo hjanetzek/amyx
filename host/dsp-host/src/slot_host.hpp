@@ -119,6 +119,7 @@ class SlotHost {
     float bend_range = 2.0f;       // semitones
     int mpe = 1;                   // v9 plugins added from now on: 1 = MPE zones (default lower zone,
                                    // 15 members), 0 = plain MIDI (synthesized note ids)
+    float mpe_bend_range = 48.0f;  // the MPE member channels' bend range (an RPN 0 overrides it)
     void set_mpe(int slot, int on);   // re-initializes that slot's translator
     std::vector<CcMap> cc_maps;
     // CV in -> param maps, as the board's D M src=cv0|cv1 (lin): x = (V + 5) / 10, clamped, applied

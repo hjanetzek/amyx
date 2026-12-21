@@ -152,6 +152,13 @@ enum amyx_dsp_note_expr {
     AMYX_DSP_NOTE_EXPR_PRESSURE,       // 0..1 (MPE channel pressure, poly aftertouch)
     AMYX_DSP_NOTE_EXPR_N
 };
+// amyx's own kinds beyond CLAP's: per-note MIDI CCs. AMYX_DSP_NOTE_EXPR_CC_BASE + cc (cc 0..127),
+// value 0..1 (cc value / 127), for plugins with AMYX_DSP_FLAG_NOTE_CC: an MPE member channel's CCs
+// go to that channel's notes, the other channels' CCs to every voice (note_id -1). The CCs the
+// hosts keep for themselves never come this way: 0/32 (bank), 6/38/96..101 (data entry,
+// RPN/NRPN), 64 (sustain), 74 on a member channel (BRIGHTNESS), 120..127 (channel mode). A CLAP
+// front end would map them to per-note parameter modulation.
+#define AMYX_DSP_NOTE_EXPR_CC_BASE 0x100u
 
 // ---- Memory -----------------------------------------------------------------
 // A plugin never allocates. The host asks for sizes, then provides two zeroed,
@@ -200,6 +207,11 @@ enum amyx_dsp_category {
 // CV-in averaging). Host-side CV maps onto the plugin's params are control calls as before (they
 // thaw/process it). Absent (older plugins, 0): the plugin may read io->cv_in.
 #define AMYX_DSP_FLAG_NO_CV_IN   (1u << 1)
+// NOTE_CC (with the v9 per-note events): the plugin takes MIDI CCs as note_expr kinds
+// (AMYX_DSP_NOTE_EXPR_CC_BASE + cc): per note from MPE member channels, note_id -1 from the
+// others; they then don't also reach midi() (the host's CC -> param maps still come first).
+// Without it, CCs reach midi() as before.
+#define AMYX_DSP_FLAG_NOTE_CC    (1u << 2)
 
 typedef struct amyx_dsp_plugin {
     uint32_t api_version;                    // AMYX_DSP_API_VERSION

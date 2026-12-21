@@ -8,7 +8,26 @@
 static void zones_reset_ranges(amyx_mpe_t *m)
 {
     for (int c = 0; c < 16; c++)
-        m->range[c] = MEMBER_RANGE;
+        m->range[c] = m->bend_range;
+}
+
+void amyx_mpe_set_bend_range(amyx_mpe_t *m, float semitones)
+{
+    m->bend_range = semitones;
+    zones_reset_ranges(m);
+}
+
+int amyx_mpe_cc_kept(int cc, int member)
+{
+    return cc == 0 || cc == 32 || cc == 6 || cc == 38 || (cc >= 96 && cc <= 101) || cc == 64 || cc >= 120 ||
+           (member && cc == 74);
+}
+
+void amyx_mpe_init_for(amyx_mpe_t *m, int mpe, const amyx_dsp_plugin_t *p, float bend_range)
+{
+    amyx_mpe_init(m, mpe);
+    m->note_cc = p && p->api_version >= 9 && (p->flags & AMYX_DSP_FLAG_NOTE_CC) ? 1 : 0;
+    amyx_mpe_set_bend_range(m, bend_range);
 }
 
 void amyx_mpe_init(amyx_mpe_t *m, int mpe)
@@ -17,6 +36,7 @@ void amyx_mpe_init(amyx_mpe_t *m, int mpe)
     m->mpe = mpe ? 1 : 0;
     m->lower = m->mpe ? 15 : 0;
     m->upper = 0;
+    m->bend_range = MEMBER_RANGE;
     for (int c = 0; c < 16; c++) {
         m->rpn_msb[c] = m->rpn_lsb[c] = 127;
         m->bend[c] = 8192;
@@ -180,6 +200,20 @@ void amyx_mpe_midi(amyx_mpe_t *m, const uint8_t *msg, uint32_t len, const amyx_m
             m->cc74[c] = val;
             m->has74[c] = 1;
             channel_expr(m, c, 4, o);
+            return;
+        }
+        if (m->note_cc && !amyx_mpe_cc_kept(num, member)) {   /* per-note CCs: the channel's notes / every voice */
+            if (o->expr) {
+                uint32_t k = AMYX_DSP_NOTE_EXPR_CC_BASE + num;
+                float v = (float)val / 127.0f;
+                if (member) {
+                    for (int i = 0; i < AMYX_MPE_MAX_NOTES; i++)
+                        if (m->notes[i].used && m->notes[i].ch == c)
+                            o->expr(o->ctx, m->notes[i].id, k, v);
+                } else {
+                    o->expr(o->ctx, -1, k, v);
+                }
+            }
             return;
         }
         if (o->midi)
