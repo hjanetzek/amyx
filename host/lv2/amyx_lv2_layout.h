@@ -16,8 +16,9 @@
  *   7. meters (computed by the wrapper): "mon_in_l", "mon_in_r" (with audio inputs),
  *      "mon_out_l", "mon_out_r": peak dBFS, -60..+6, 300 ms hold then 60 dB/s decay
  *   8. "latency": control output (lv2:reportsLatency), if latency > 0
- *   9. "cv_in_1", "cv_in_2": CV inputs, "cv_out_1", "cv_out_2": CV outputs (volts, -10..+10),
- *      every bundle (the board's two CV ins and outs; group "CV")
+ *   9. "cv_in_1", "cv_in_2": CV inputs (-1..1), unless the plugin declares AMYX_DSP_FLAG_NO_CV_IN;
+ *      "cv_out_1", "cv_out_2": CV outputs (volts, -10..+10), only with AMYX_DSP_FLAG_CV_OUT (the
+ *      board's two CV ins and outs; group "CV")
  *  10. "late" input params: input params that come after an output param in the descriptor (a
  *      plugin's outputs are its last params, so these are params appended in a later version,
  *      e.g. modal_res 1.2 note_mode): one control input each, in param order -- here, so every
@@ -184,10 +185,11 @@ static inline void amyx_lv2_layout_v(const amyx_dsp_plugin_t *p, void *mem, int 
     L->mon_out_l = (int32_t)k++;
     L->mon_out_r = (int32_t)k++;
     L->latency = p->latency ? (int32_t)k++ : -1;
-    L->cv_in[0] = (int32_t)k++;
-    L->cv_in[1] = (int32_t)k++;
-    L->cv_out[0] = (int32_t)k++;
-    L->cv_out[1] = (int32_t)k++;
+    const int cv_in = !(p->flags & AMYX_DSP_FLAG_NO_CV_IN), cv_out = (p->flags & AMYX_DSP_FLAG_CV_OUT) != 0;
+    L->cv_in[0] = cv_in ? (int32_t)k++ : -1;
+    L->cv_in[1] = cv_in ? (int32_t)k++ : -1;
+    L->cv_out[0] = cv_out ? (int32_t)k++ : -1;
+    L->cv_out[1] = cv_out ? (int32_t)k++ : -1;
     for (uint32_t i = first_out + 1; i < p->num_params && i < AMYX_LV2_MAX_PARAMS; i++)
         if (!(p->params[i].flags & AMYX_DSP_PARAM_OUTPUT) && strcmp(p->params[i].name, "route") &&
             !amyx_lv2_board_only(&p->params[i]) && !amyx_lv2_fixed(var, p->params[i].name, NULL))

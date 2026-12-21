@@ -522,7 +522,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
             f << "<" << uri << "#" << setup_sym << ">\n    a pg:Group ;\n    lv2:symbol \"" << setup_sym
               << "\" ;\n    rdfs:label \"" << setup_label << "\" .\n\n";
         f << "<" << uri << "#g_meters>\n    a pg:Group ;\n    lv2:symbol \"g_meters\" ;\n    rdfs:label \"Meters\" .\n\n";
-        f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
+        if (L.cv_in[0] >= 0 || L.cv_out[0] >= 0)
+            f << "<" << uri << "#g_cv>\n    a pg:Group ;\n    lv2:symbol \"g_cv\" ;\n    rdfs:label \"CV\" .\n\n";
         // the plugin
         uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
         f << "<" << uri << ">\n    a lv2:Plugin, " << (var && var->lv2_class && *var->lv2_class ? std::string(var->lv2_class) : lv2_class(p, n)) << " ;\n";

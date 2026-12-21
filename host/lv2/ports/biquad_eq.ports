@@ -25,7 +25,3 @@ name AMYX Biquad EQ
 22 mon_in_r out control
 23 mon_out_l out control
 24 mon_out_r out control
-25 cv_in_1 in cv
-26 cv_in_2 in cv
-27 cv_out_1 out cv
-28 cv_out_2 out cv

@@ -101,8 +101,9 @@ the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
    `mon_out_l`, `mon_out_r`. Peak dBFS over -60..+6, held for 300 ms, then falling at 60 dB/s.
 8. `latency` (`lv2:reportsLatency`): present if the plugin reports a latency; macro_osc
    reports 16.
-9. `cv_in_1`, `cv_in_2`, `cv_out_1`, `cv_out_2`: `lv2:CVPort`s in every bundle, in group
-   "CV". The ins are declared -1..1 (symmetric: hosts such as zynthian's zynmod treat them as
+9. `cv_in_1`, `cv_in_2`, `cv_out_1`, `cv_out_2`: `lv2:CVPort`s in group "CV": the ins only for
+   plugins that read CV (no `AMYX_DSP_FLAG_NO_CV_IN`: macro_osc, modal_res), the outs only for
+   plugins that declare `AMYX_DSP_FLAG_CV_OUT` (none so far, so no bundle has them). The ins are declared -1..1 (symmetric: hosts such as zynthian's zynmod treat them as
    bipolar; 1.0 = full amount) and reach the plugin x 5, in volts (`amyx_dsp.h`: +-5 V is full
    scale; the board's CV ins read -10..+6.3 V); the outs are volts, -10..+10 (the board's +-10 V).
    (Before modal_res 1.6 the ins were volts, -10..+10.) The plugin's `io->cv_in` for a block is the mean of
@@ -110,8 +111,7 @@ the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
    but it aliases less than a single sample, and it is the same at any host period (a block's
    own mean would be split across two periods). Unconnected CV inputs read 0 V. `io->cv_out`
    is written to the CV outputs and held per block; NaN keeps the last value, and the start
-   is 0 V. Plugins that declare `AMYX_DSP_FLAG_NO_CV_IN` (biquad_eq, am_reverb, gain) keep the
-   ports for a uniform layout, but the wrapper ignores their CV inputs.
+   is 0 V. (Until amyx 1.6 every bundle had all four ports.)
 10. Input params appended in a later plugin version (after its output params, e.g. modal_res
     1.2's `note_mode`): their control ports come here, so every older port keeps its index.
 11. The CV-only params (`AMYX_DSP_PARAM_CV`, for example macro_osc's `cv1_dest`/`cv2_dest`)

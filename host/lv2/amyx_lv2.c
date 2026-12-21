@@ -432,7 +432,7 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
         s->cv_cnt = 0;
     }
     for (int c = 0; c < 2 && !(P->flags & AMYX_DSP_FLAG_NO_CV_IN); c++) {
-        const float *x = s->port[L->cv_in[c]];
+        const float *x = L->cv_in[c] >= 0 ? s->port[L->cv_in[c]] : NULL;
         io.cv_in[c] = s->cv_cur[c];
         if (x)   /* unconnected: 0 V */
             for (uint32_t i = 0; i < n; i++)
@@ -464,7 +464,7 @@ static void process_chunk(inst_t *s, uint32_t off, uint32_t n)
         P->process(s->mem, &io);
     }
     for (int c = 0; c < 2; c++) {
-        float *y = s->port[L->cv_out[c]];
+        float *y = L->cv_out[c] >= 0 ? s->port[L->cv_out[c]] : NULL;
         if (!isnan(io.cv_out[c]))
             s->cv_hold[c] = io.cv_out[c];
         if (y)

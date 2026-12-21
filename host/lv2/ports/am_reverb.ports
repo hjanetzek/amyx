@@ -13,7 +13,3 @@ name AMYX Plate Reverb
 10 mon_in_r out control
 11 mon_out_l out control
 12 mon_out_r out control
-13 cv_in_1 in cv
-14 cv_in_2 in cv
-15 cv_out_1 out cv
-16 cv_out_2 out cv

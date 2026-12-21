@@ -22,7 +22,5 @@ name AMYX Macro Oscillator
 19 latency out control
 20 cv_in_1 in cv
 21 cv_in_2 in cv
-22 cv_out_1 out cv
-23 cv_out_2 out cv
-24 cv1_dest in control
-25 cv2_dest in control
+22 cv1_dest in control
+23 cv2_dest in control

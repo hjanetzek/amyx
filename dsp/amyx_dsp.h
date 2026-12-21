@@ -214,6 +214,10 @@ enum amyx_dsp_category {
 // others; they then don't also reach midi() (the host's CC -> param maps still come first).
 // Without it, CCs reach midi() as before.
 #define AMYX_DSP_FLAG_NOTE_CC    (1u << 2)
+// CV_OUT: the plugin writes io->cv_out (opt-in): hosts that offer CV outputs per plugin (the LV2
+// bundles' cv_out_1/2 ports) give them only to these. The board's CV outs take io->cv_out of any
+// plugin (NaN = untouched) regardless.
+#define AMYX_DSP_FLAG_CV_OUT     (1u << 3)
 
 typedef struct amyx_dsp_plugin {
     uint32_t api_version;                    // AMYX_DSP_API_VERSION
