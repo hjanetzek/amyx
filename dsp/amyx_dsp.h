@@ -201,7 +201,7 @@ typedef struct {
 // '/'. A plugin keeps its files in a folder of its own, by convention its data name in capitals
 // (JV880/jv880_rom2.bin, the folder names PicoVintageSynthCollection uses), and may share a
 // folder with another plugin. Roots: LV2 $AMYX_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/amyx;
-// amyx-dsp --data-dir; MDT its SD card's /VINTAGE; the board none (stubs).
+// amyx-dsp --data-dir; MDT its SD card's /Vintage; the board none (stubs).
 //   file_size: bytes, or -1 (missing, unreadable, a directory)
 //   read_file: reads n bytes at offset into dst; returns the bytes read, or -1 (an error). It
 //              returns fewer than n only at the end of the file (a host loops over short device
