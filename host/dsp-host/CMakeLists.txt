@@ -192,14 +192,16 @@ foreach(p ${AMYX_DSP_PLUGINS} ${AMYX_EXTRA_PLUGINS})
 endforeach()
 add_library(amyx_dsp_host STATIC
   src/slot_host.cpp src/schedule.cpp src/wav.cpp src/checks.cpp src/count_rt.c ${DSP_DIR}/kernels/kernels.c
-  ${DSP_DIR}/mpe/amyx_mpe.c ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
-target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} ${DSP_DIR}/kernels ${DSP_DIR}/mpe src)
+  ${DSP_DIR}/mpe/amyx_mpe.c ${DSP_DIR}/host_posix/amyx_host_svc.c ${CMAKE_CURRENT_BINARY_DIR}/registry.c ${_plugin_objs})
+target_include_directories(amyx_dsp_host PUBLIC ${DSP_DIR} ${DSP_DIR}/kernels ${DSP_DIR}/mpe ${DSP_DIR}/host_posix src)
 target_compile_options(amyx_dsp_host PRIVATE ${SAN})
 if(AMYX_DSP_SANITIZE)
   target_compile_definitions(amyx_dsp_host PRIVATE AMYX_DSP_SANITIZED=1)
 endif()
 target_link_options(amyx_dsp_host PUBLIC ${SAN})
-target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS})
+find_package(Threads REQUIRED)
+target_link_libraries(amyx_dsp_host PUBLIC m ${CMAKE_DL_LIBS} Threads::Threads)
+set_source_files_properties(${DSP_DIR}/host_posix/amyx_host_svc.c PROPERTIES COMPILE_OPTIONS "-std=c11")
 set_source_files_properties(${DSP_DIR}/kernels/kernels.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
 set_source_files_properties(${DSP_DIR}/mpe/amyx_mpe.c PROPERTIES COMPILE_OPTIONS "${PLUGIN_FLAGS}")
 
@@ -306,19 +308,19 @@ endforeach()
 # LV2 identity of the out-of-tree plugins with their own URI base / maintainer (lv2gen.cpp)
 set(_lv2id "")
 foreach(p ${AMYX_EXTRA_PLUGINS})
-  if(NOT "${AMYX_EXTRA_${p}_LV2_URI_BASE}${AMYX_EXTRA_${p}_LV2_MAINTAINER}${AMYX_EXTRA_${p}_LV2_HOMEPAGE}${AMYX_EXTRA_${p}_LV2_NAME_PREFIX}${AMYX_EXTRA_${p}_LV2_LICENSE_URI}" STREQUAL "")
-    foreach(v LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI)
+  if(NOT "${AMYX_EXTRA_${p}_LV2_URI_BASE}${AMYX_EXTRA_${p}_LV2_MAINTAINER}${AMYX_EXTRA_${p}_LV2_HOMEPAGE}${AMYX_EXTRA_${p}_LV2_NAME_PREFIX}${AMYX_EXTRA_${p}_LV2_LICENSE_URI}${AMYX_EXTRA_${p}_LV2_NAME}" STREQUAL "")
+    foreach(v LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI LV2_NAME)
       string(REPLACE "\\" "\\\\" _q "${AMYX_EXTRA_${p}_${v}}")
       string(REPLACE "\"" "\\\"" _q_${v} "${_q}")
     endforeach()
-    string(APPEND _lv2id "    { &amyx_dsp_plugin_${p}, \"${_q_LV2_URI_BASE}\", \"${_q_LV2_MAINTAINER}\", \"${_q_LV2_HOMEPAGE}\", \"${_q_LV2_NAME_PREFIX}\", \"${_q_LV2_LICENSE_URI}\" },\n")
+    string(APPEND _lv2id "    { &amyx_dsp_plugin_${p}, \"${_q_LV2_URI_BASE}\", \"${_q_LV2_MAINTAINER}\", \"${_q_LV2_HOMEPAGE}\", \"${_q_LV2_NAME_PREFIX}\", \"${_q_LV2_LICENSE_URI}\", \"${_q_LV2_NAME}\" },\n")
   endif()
 endforeach()
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/registry.c.in
   "/* generated from plugins.list, AMYX_EXTRA_PLUGIN_DIRS, mi/mi.list and logue/logue.list */\n#include \"amyx_dsp.h\"\n#include <stddef.h>\n${_decl}const amyx_dsp_plugin_t *const amyx_dsp_registry[] = {\n${_tab}    NULL\n};\n"
   "/* LV2 URI base / maintainer / homepage / doap:name prefix / license URI overrides (\"\": the amyx default) */\n"
-  "typedef struct { const amyx_dsp_plugin_t *plugin; const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri; } amyx_dsp_lv2_id_t;\n"
-  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL }\n};\n"
+  "typedef struct { const amyx_dsp_plugin_t *plugin; const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri, *name; } amyx_dsp_lv2_id_t;\n"
+  "const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[] = {\n${_lv2id}    { NULL, NULL, NULL, NULL, NULL, NULL, NULL }\n};\n"
   "/* the out-of-tree plugins' directories (profile --write: <dir>/profiles/) */\n"
   "typedef struct { const char *name, *dir; } amyx_dsp_extra_dir_t;\n"
   "const amyx_dsp_extra_dir_t amyx_dsp_extra_dirs[] = {\n${_xdirs}    { NULL, NULL }\n};\n"
@@ -421,6 +423,18 @@ target_link_options(amyx-mpe-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOU
 target_link_libraries(amyx-mpe-test PRIVATE amyx_dsp_host Threads::Threads)
 target_compile_options(amyx-mpe-test PRIVATE ${SAN})
 add_test(NAME dsp_mpe COMMAND amyx-mpe-test)
+# API v10: the host services (dsp/host_posix) + the oot_rom test plugin; dsp/rate (resampler,
+# fixed-block adapter)
+add_executable(amyx-svc-test tests/host_svc_tests.cpp)
+target_link_options(amyx-svc-test PRIVATE -Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/count_exports.list)
+target_link_libraries(amyx-svc-test PRIVATE amyx_dsp_host Threads::Threads)
+target_compile_options(amyx-svc-test PRIVATE ${SAN})
+add_test(NAME dsp_host_svc COMMAND amyx-svc-test)
+add_executable(amyx-rate-test tests/rate_tests.cpp)
+target_include_directories(amyx-rate-test PRIVATE ${DSP_DIR})
+target_compile_options(amyx-rate-test PRIVATE ${SAN} ${AMYX_DSP_FP_SHARED})
+target_link_options(amyx-rate-test PRIVATE ${SAN})
+add_test(NAME dsp_rate COMMAND amyx-rate-test)
 # modal_res as a small host vendors it (unprefixed, MicroDexed-touch), in its build variants:
 # default, AMYX_MODAL_RES_NO_REVERB, AMYX_MODAL_RES_SINGLE_PART, both (tests/modal_res_variants.cpp)
 if(AMYX_DSP_MI)

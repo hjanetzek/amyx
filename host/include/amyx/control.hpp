@@ -109,6 +109,7 @@ struct DspParam {
 
 struct DspPluginInfo {
     std::string name, category, version, license, description;
+    std::string display_name;      // API v10 descriptor display_name ("" = none)
     std::string events;            // supported optional calls: n(ote) b(end) t(empo) m(idi) s(tr) r(eset)
     unsigned api = 0;
     std::vector<std::string> presets;

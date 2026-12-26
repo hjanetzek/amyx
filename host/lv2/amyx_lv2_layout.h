@@ -15,7 +15,8 @@
  *   6. one control output "mon_<name>" per output param (AMYX_DSP_PARAM_OUTPUT), in param order
  *   7. meters (computed by the wrapper): "mon_in_l", "mon_in_r" (with audio inputs),
  *      "mon_out_l", "mon_out_r": peak dBFS, -60..+6, 300 ms hold then 60 dB/s decay
- *   8. "latency": control output (lv2:reportsLatency), if latency > 0
+ *   8. "latency": control output (lv2:reportsLatency), if latency > 0 or the plugin has the API
+ *      v10 latency_now (the port then follows it)
  *   9. "cv_in_1", "cv_in_2": CV inputs (-1..1), unless the plugin declares AMYX_DSP_FLAG_NO_CV_IN;
  *      "cv_out_1", "cv_out_2": CV outputs (volts, -10..+10), only with AMYX_DSP_FLAG_CV_OUT (the
  *      board's two CV ins and outs; group "CV")
@@ -30,6 +31,9 @@
  *  12. "mpe_bend_range": control input (semitones, 0..96, default 48), if the plugin has the API v9
  *      per-note events: the MPE member channels' bend range (an RPN 0 overrides it until the port
  *      changes); in the wrapper's Setup group with bend_range
+ *  13. "status": control output (0/1), if the plugin has the API v10 init_ex: 1 while the plugin
+ *      reports a status (amyx_dsp_host_t.status: "MISSING: ...", "loading 40%"; the text goes to
+ *      the host's log)
  *
  * Variants (amyx_lv2_variant_t): further LV2 plugins from the same amyx plugin, in the same
  * bundle and binary (lv2_descriptor(1..)), each with its own URI (<base URI>_<suffix>), class and
@@ -48,7 +52,8 @@
 
 #include "amyx_dsp.h"
 
-#define AMYX_LV2_MAX_PARAMS 64
+#define AMYX_LV2_MAX_PARAMS 256
+#define AMYX_LV2_MAX_PORTS (AMYX_LV2_MAX_PARAMS + 32)
 /* the cv_in ports are -1..1 (symmetric: hosts treat them as bipolar, 1.0 = full amount); the plugin
  * gets volts (amyx_dsp.h: +-5 V = full scale), port x AMYX_LV2_CV_IN_VOLTS */
 #define AMYX_LV2_CV_IN_VOLTS 5.0f
@@ -93,6 +98,7 @@ typedef struct {
     int32_t midi_in, in_l, in_r, out_l, out_r, bend_range, mpe_bend_range;
     int32_t mon_in_l, mon_in_r, mon_out_l, mon_out_r, latency;
     int32_t cv_in[2], cv_out[2];
+    int32_t status;
 } amyx_lv2_layout_t;
 
 static inline int amyx_lv2_has_midi(const amyx_dsp_plugin_t *p)
@@ -184,7 +190,7 @@ static inline void amyx_lv2_layout_v(const amyx_dsp_plugin_t *p, void *mem, int 
     }
     L->mon_out_l = (int32_t)k++;
     L->mon_out_r = (int32_t)k++;
-    L->latency = p->latency ? (int32_t)k++ : -1;
+    L->latency = p->latency || (p->api_version >= 10 && p->latency_now) ? (int32_t)k++ : -1;
     const int cv_in = !(p->flags & AMYX_DSP_FLAG_NO_CV_IN), cv_out = (p->flags & AMYX_DSP_FLAG_CV_OUT) != 0;
     L->cv_in[0] = cv_in ? (int32_t)k++ : -1;
     L->cv_in[1] = cv_in ? (int32_t)k++ : -1;
@@ -199,6 +205,7 @@ static inline void amyx_lv2_layout_v(const amyx_dsp_plugin_t *p, void *mem, int 
             amyx_lv2_board_only(&p->params[i]) && !amyx_lv2_fixed(var, p->params[i].name, NULL))
             L->param_port[i] = (int32_t)k++;
     L->mpe_bend_range = p->api_version >= 9 && p->note_on_ex ? (int32_t)k++ : -1;
+    L->status = p->api_version >= 10 && p->init_ex ? (int32_t)k++ : -1;
     L->n_ports = k;
     L->route_value = L->route_param >= 0 ? amyx_lv2_insert_route(p, (uint32_t)L->route_param, mem) : 0;
 }

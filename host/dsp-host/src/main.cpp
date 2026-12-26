@@ -111,7 +111,8 @@ static void usage()
         "  --tail S            run S seconds past the input   --s16  quantize I/O to S16 like the board\n"
         "  --split on|off      API v6 parts: split (default) or process()   --parts-threads 2  parts on 2 threads\n"
         "  --pcm16             write PCM16 instead of float32  --bend-range ST  --tempo BPM  --midi-ch C\n"
-        "  --mpe 0|1           API v9 plugins: MPE zones (1, default: lower zone, 15 members) or plain MIDI\n",
+        "  --mpe 0|1           API v9 plugins: MPE zones (1, default: lower zone, 15 members) or plain MIDI\n"
+        "  --data-dir DIR      API v10 plugins' data root (default $AMYX_DATA_DIR, ${XDG_DATA_HOME:-~/.local/share}/amyx)\n",
         AMYX_DSP_API_VERSION);
 }
 
@@ -178,6 +179,7 @@ static Opts parse(int argc, char **argv)
         else if (a == "--cv-params") o.lv2_cv_params = true;
         else if (a == "--no-cv-params") o.lv2_cv_params = false;
         else if (a == "--dsp-dir") o.dsp_dir = val();
+        else if (a == "--data-dir") SlotHost::default_data_dir = val();   // API v10 host services
         else if (a == "-v" || a == "--verbose") o.verbose = true;
         else if (a.size() > 1 && a[0] == '-') throw std::runtime_error("unknown option " + a);
         else o.pos.push_back(a);

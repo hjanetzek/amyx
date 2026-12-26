@@ -351,6 +351,7 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
 {
     const char *nm = p->name;
     const double budget_ns = 32.0 / (double)g_sr * 1e9;
+    const unsigned long svc_v0 = amyx_hsvc_violations();
     // ---- descriptor
     r.check(p->api_version == AMYX_DSP_API_VERSION, nm, "descriptor: api_version");
     bool params_ok = true;
@@ -359,6 +360,10 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
         params_ok &= q.name && q.unit && q.min <= q.def && q.def <= q.max;
     }
     r.check(params_ok, nm, "descriptor: parameter table (min <= def <= max)");
+    if (p->num_params > 128)   // dsp_host_priv.h DSP_MAX_PARAMS (the board's per-slot value mirror)
+        r.warning(nm, "descriptor: more than 128 params",
+                  fmt("%u: the board's D P / D G show the default for params 128 and up (set_param still works)",
+                      (unsigned)p->num_params));
     // API v5 conventions (4h, LV2/Zynthian): output params after all inputs and only with
     // get_param; groups of <= 4 consecutive params; names <= 24 characters, [a-z0-9_] (the board: 32-byte buffers)
     {
@@ -874,6 +879,12 @@ void run_checks(const amyx_dsp_plugin_t *p, CheckReport &r, const CheckOpts &o)
             r.warning(nm, "ESP ESTIMATE over 70% of the block", d);
         else
             r.info(nm, "ESP ESTIMATE (estimate only: caches, PSRAM, IRAM placement differ)", d);
+    }
+    // ---- API v10 host services: only from init_ex / background (the harness marks process and parts)
+    if (p->init_ex) {
+        unsigned long v = amyx_hsvc_violations() - svc_v0;
+        r.check(v == 0, nm, "host services (v10): never called from process()/parts",
+                fmt("%lu calls from the audio side", v));
     }
 }
 

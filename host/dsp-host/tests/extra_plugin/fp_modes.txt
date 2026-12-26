@@ -1,2 +1,3 @@
 # merged after dsp/fp_modes.txt (dsp/extra_plugins.cmake): only this dir's plugins
 oot_gain       strict
+oot_rom        strict

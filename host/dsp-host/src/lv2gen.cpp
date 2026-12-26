@@ -13,7 +13,7 @@ extern "C" {
 // their own (AMYX_LV2_URI_BASE ...), "" = the amyx default; ends with plugin == NULL
 typedef struct {
     const amyx_dsp_plugin_t *plugin;
-    const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri;
+    const char *uri_base, *maintainer, *homepage, *name_prefix, *license_uri, *name;
 } amyx_dsp_lv2_id_t;
 extern const amyx_dsp_lv2_id_t amyx_dsp_lv2_ids[];
 // generated registry.c: the LV2 variants (AMYX_LV2_VARIANTS; amyx_lv2_layout.h), plugin NULL ends
@@ -153,14 +153,34 @@ static std::string label_of(const std::string &name)
     return r.size() > 10 ? r.substr(0, 10) : r;
 }
 
-static std::string pretty(const std::string &n, const char *prefix)
+// the LV2 doap:name: AMYX_LV2_NAME (whole), else "<prefix> <display_name>" (API v10), else
+// "<prefix> <words of the id>" (not cut: label_of's 10 characters are for params)
+static std::string pretty(const std::string &n, const char *prefix, const amyx_dsp_plugin_t *p = nullptr,
+                          const char *whole = nullptr)
 {
+    if (whole && *whole)
+        return whole;
     static const std::map<std::string, std::string> fixed = {
         {"biquad_eq", "Biquad EQ"}, {"am_reverb", "Plate Reverb"}, {"macro_osc", "Macro Oscillator"},
         {"modal_res", "Modal Resonator"}, {"gain", "Gain"}};
-    auto it = fixed.find(n);
     std::string pre = prefix && *prefix ? prefix : "AMYX";
-    return pre + " " + (it != fixed.end() ? it->second : label_of(n));
+    if (p && p->api_version >= 10 && p->display_name && *p->display_name)
+        return pre + " " + p->display_name;
+    auto it = fixed.find(n);
+    if (it != fixed.end())
+        return pre + " " + it->second;
+    std::string r;
+    bool up = true;
+    for (char c : n) {
+        if (c == '_') {
+            r += ' ';
+            up = true;
+        } else {
+            r += up ? (char)toupper((unsigned char)c) : c;
+            up = false;
+        }
+    }
+    return pre + " " + r;
 }
 
 // rdfs:comment per param (4h; a generator side table: LV2/UI text, no descriptor field).
@@ -442,6 +462,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
     mkdir(dir.c_str(), 0755);
     // an instance for param_str/get_param (labels, scale points, presets)
     SlotHost h(48000.0f, 32);
+    h.data_dir = "/dev/null/amyx-lv2gen";   // API v10: no user data at generation (RUNTIME_LABELS get no labels)
+    h.quiet_status = true;
     h.add(p, "0");
     void *mem = h.slot(0).mem;
     amyx_lv2_layout_t L;
@@ -527,7 +549,7 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
         // the plugin
         uint32_t maj = p->version >> 16, mi = (p->version >> 8) & 255, pa = p->version & 255;
         f << "<" << uri << ">\n    a lv2:Plugin, " << (var && var->lv2_class && *var->lv2_class ? std::string(var->lv2_class) : lv2_class(p, n)) << " ;\n";
-        f << "    doap:name \"" << esc(var && var->name && *var->name ? std::string(var->name) : pretty(n, id ? id->name_prefix : nullptr)) << "\" ;\n";
+        f << "    doap:name \"" << esc(var && var->name && *var->name ? std::string(var->name) : pretty(n, id ? id->name_prefix : nullptr, p, id ? id->name : nullptr)) << "\" ;\n";
         f << "    rdfs:comment \"" << esc(p->description ? p->description : "") << "\" ;\n";
         std::string lic = license_uri(p, id);
         if (!lic.empty())
@@ -539,7 +561,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
           << pick(id ? id->homepage : nullptr, "https://github.com/hjanetzek/amyx") << "> ] ;\n";
         f << "    lv2:minorVersion " << 2 * maj << " ;\n    lv2:microVersion " << mi * 100 + pa << " ;\n";
         f << "    lv2:requiredFeature urid:map ;\n";
-        f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "") << " ;\n";
+        f << "    lv2:optionalFeature lv2:hardRTCapable, opts:options" << (p->background ? ", work:schedule" : "")
+          << (p->init_ex ? ", <http://lv2plug.in/ns/ext/log#log>" : "") << " ;\n";
         f << "    opts:supportedOption bufsz:maxBlockLength ;\n";
         if (p->background)
             f << "    lv2:extensionData work:interface ;\n";
@@ -569,7 +592,9 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                 s << "        units:unit " << u << " ;\n";
             if (q.flags & AMYX_DSP_PARAM_LOG)
                 s << "        lv2:portProperty pprops:logarithmic ;\n";
-            if (q.flags & AMYX_DSP_PARAM_STEPPED) {
+            if ((q.flags & AMYX_DSP_PARAM_STEPPED) && (q.flags & AMYX_DSP_PARAM_RUNTIME_LABELS)) {
+                s << "        lv2:portProperty lv2:integer ;\n";   // v10: names from the user's data, not static
+            } else if (q.flags & AMYX_DSP_PARAM_STEPPED) {
                 s << "        lv2:portProperty lv2:integer, lv2:enumeration ;\n";
                 for (int v = (int)std::ceil(q.min); v <= (int)std::floor(q.max) && v - (int)q.min < 256; v++) {
                     char b[64] = "";
@@ -643,6 +668,12 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
                                   " ;\n        lv2:symbol \"latency\" ;\n        lv2:name \"Latency\" ;\n"
                                   "        lv2:designation lv2:latency ;\n        lv2:portProperty lv2:reportsLatency, lv2:integer ;\n"
                                   "        lv2:minimum 0.0 ;\n        lv2:maximum 4096.0 ;\n        units:unit units:frame");
+        if (L.status >= 0)
+            simple(L.status, "        a lv2:OutputPort, lv2:ControlPort ;\n        lv2:index " + std::to_string(L.status) +
+                                 " ;\n        lv2:symbol \"status\" ;\n        lv2:name \"Status\" ;\n"
+                                 "        rdfs:comment \"1 while the plugin reports a status (e.g. a missing data file; the text is in the "
+                                 "host's log)\" ;\n"
+                                 "        lv2:minimum 0.0 ;\n        lv2:maximum 1.0 ;\n        lv2:portProperty lv2:integer, lv2:toggled");
         // CV (volts; the board: CV outs +-10 V, CV ins -10..+6.3 V -- declared -10..+10)
         for (int c = 0; c < 2; c++)
             for (int out = 0; out < 2; out++) {
@@ -677,6 +708,8 @@ static void write_bundle(const amyx_dsp_plugin_t *p, const std::string &out, boo
               "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n";
         for (uint32_t k = 0; k < p->num_presets; k++) {
             SlotHost hp(48000.0f, 32);
+            hp.data_dir = h.data_dir;
+            hp.quiet_status = true;
             hp.add(p, "0");
             p->load_preset(hp.slot(0).mem, k);
             ps << "<" << uri << "#preset_" << k << ">\n    a pset:Preset ;\n    lv2:appliesTo <" << uri

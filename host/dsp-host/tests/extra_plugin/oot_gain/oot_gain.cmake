@@ -9,3 +9,6 @@ list(APPEND AMYX_PLUGIN_COMPILE_OPTIONS $<$<COMPILE_LANGUAGE:CXX>:-fno-exception
 # an LV2 variant (host/lv2/README.md "Variants"): the same binary, its own URI (<URI>_fixed), the gain
 # fixed at -6 dB (no port); the plugin field is empty: this plugin
 list(APPEND AMYX_LV2_VARIANTS "|fixed|lv2:AmplifierPlugin|AMYX Test Gain -6 dB|in|gain=-6")
+# the whole LV2 doap:name (no prefix added; oot_rom shows the other route: the descriptor's
+# API v10 display_name after the dir's AMYX_LV2_NAME_PREFIX)
+set(AMYX_LV2_NAME "AMYX Test Gain")

@@ -40,3 +40,12 @@ def test_param_info():   # API v8 labels (D I, paged)
     a, b = s.params
     assert (a.label, a.short_label, a.points) == ("Mix", "", [(0.0, "Dry"), (1.0, "Wet")])
     assert (b.label, b.short_label, b.points) == ("Decay Time", "Time", [])
+
+
+def test_plugin_pages():   # D P <plugin> <from> (params paged, API v10 boards) and display=
+    t0 = "name=vs;api=10;display=Prophet Pad;np=3;from=0;p0=a,,0,1,0,0,,in,;p1=b,,0,1,0,0,,in,;next=2"
+    s = P.parse_plugin(t0)
+    assert s.display_name == "Prophet Pad" and P.next_page(t0) == 2 and len(s.params) == 2
+    t1 = "name=vs;api=10;np=3;from=2;p2=c,,0,1,0,0,,in,"
+    P.merge_plugin_page(s, t1)
+    assert [p.name for p in s.params] == ["a", "b", "c"] and P.next_page(t1) is None

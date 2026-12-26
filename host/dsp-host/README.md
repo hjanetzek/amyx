@@ -42,6 +42,17 @@ make -C host/ esp-lint                              # ESP32-S3 cross-check (dock
    PRESSURE per note, note_id -1 = every voice). The hosts translate MIDI and MPE into them
    (`dsp/mpe/amyx_mpe.h`; the board with `mpe=1`, LV2 always, `amyx-dsp --mpe 0|1`, default 1);
    a plugin never sees MPE. It still keeps plain `note_on`/`note_off` for older hosts.
+   Optional (API v10): `init_ex(mem, fast, sr, max_block, host)`, the host services
+   (`amyx_dsp_host_t`): read-only files under the host's data root (`file_size`, `read_file`,
+   `list_dir`; LV2 `$AMYX_DATA_DIR` or `~/.local/share/amyx`, `amyx-dsp --data-dir`, the board
+   none), refcounted shared read-only blocks (`shared_get`/`shared_put`: two instances, one ROM),
+   a `status` line ("MISSING: JV880/jv880_rom2.bin"). Only from `init_ex`/`background()`; load in
+   `background()` (init_ex returns quickly). Program lists from the data: a stepped param with
+   `AMYX_DSP_PARAM_RUNTIME_LABELS` (names via `param_str`, published by a pointer swap). Also
+   `latency_now` and `display_name`. Example: `tests/extra_plugin/oot_rom`. Engines at their own
+   rate or block size: `dsp/rate/amyx_resample.h` (a native-rate FIFO with a 4-point Hermite
+   interpolator, exact fraction; the fixed-block adapter; bit-identical for any host block size,
+   no added latency; tests `dsp_rate`).
    Optional (API v8): `param_info`, a table parallel to `params[]` with display labels
    (`label` <= 16 chars, `short_label` <= 10, NULL = derived from the name) and scale points
    (at most one mark on a continuous param, e.g. `{0.015f, "Gate"}`: Zynthian turns 2+ scale points

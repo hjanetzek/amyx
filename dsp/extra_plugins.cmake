@@ -26,6 +26,9 @@
 #                                                                macro (skips the configure-time grep)
 #                                   AMYX_LV2_URI_BASE, AMYX_LV2_MAINTAINER, AMYX_LV2_HOMEPAGE,
 #                                   AMYX_LV2_NAME_PREFIX, AMYX_LV2_LICENSE_URI  (this plugin only; see plugins.cmake)
+#                                   AMYX_LV2_NAME                the whole LV2 doap:name (no prefix added); default
+#                                                                "<prefix> <descriptor display_name>" (API v10),
+#                                                                else "<prefix> <Name From The Id>"
 #   <dir>/plugins.list            optional: which subdirectories are plugins, in this order (same
 #                                 format as dsp/plugins.list). Without it every subdirectory is one,
 #                                 except profiles/ and names starting with '.' or '_'.
@@ -59,7 +62,8 @@
 #       AMYX_EXTRA_<name>_DEFINITIONS
 #       AMYX_EXTRA_<name>_CXX               ON if it has C++ sources
 #       AMYX_EXTRA_<name>_IRAM_SOURCES / _FLASH_SOURCES   absolute, a subset of _SOURCES
-#       AMYX_EXTRA_<name>_LV2_URI_BASE / _LV2_MAINTAINER / _LV2_HOMEPAGE / _LV2_NAME_PREFIX / _LV2_LICENSE_URI
+#       AMYX_EXTRA_<name>_LV2_URI_BASE / _LV2_MAINTAINER / _LV2_HOMEPAGE / _LV2_NAME_PREFIX / _LV2_LICENSE_URI /
+#       AMYX_EXTRA_<name>_LV2_NAME
 #                                           (empty: the amyx defaults)
 #       AMYX_EXTRA_FP_TABLE                 the merged fp_modes table (in GEN_DIR) when any dir has an
 #                                           fp_modes.txt, else the base table; callers set
@@ -115,6 +119,7 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(AMYX_LV2_HOMEPAGE "${dir_home}")
   set(AMYX_LV2_NAME_PREFIX "${dir_prefix}")
   set(AMYX_LV2_LICENSE_URI "${dir_lic}")
+  set(AMYX_LV2_NAME "")
   set(AMYX_LV2_VARIANTS "")
   set(cm "")
   if(EXISTS ${pdir}/${name}.cmake AND EXISTS ${pdir}/plugin.cmake)
@@ -200,6 +205,7 @@ function(_amyx_extra_load name pdir target dir_uri dir_maint dir_home dir_prefix
   set(${P}_LV2_HOMEPAGE "${AMYX_LV2_HOMEPAGE}" PARENT_SCOPE)
   set(${P}_LV2_NAME_PREFIX "${AMYX_LV2_NAME_PREFIX}" PARENT_SCOPE)
   set(${P}_LV2_LICENSE_URI "${AMYX_LV2_LICENSE_URI}" PARENT_SCOPE)
+  set(${P}_LV2_NAME "${AMYX_LV2_NAME}" PARENT_SCOPE)
   set(vl "")
   foreach(v ${AMYX_LV2_VARIANTS})   # an empty plugin field: this plugin
     if(v MATCHES "^[|]")
@@ -306,7 +312,7 @@ function(amyx_extra_plugins)
       _amyx_extra_load(${n} ${dir}/${n} ${A_TARGET} "${d_uri}" "${d_maint}" "${d_home}" "${d_prefix}" "${d_lic}")
       list(APPEND names ${n})
       list(APPEND variants ${AMYX_EXTRA_${n}_LV2_VARIANTS})
-      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX IRAM_SOURCES FLASH_SOURCES LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI LV2_VARIANTS)
+      foreach(v DIR SOURCES INCLUDE_DIRS COMPILE_OPTIONS DEFINITIONS CXX IRAM_SOURCES FLASH_SOURCES LV2_URI_BASE LV2_MAINTAINER LV2_HOMEPAGE LV2_NAME_PREFIX LV2_LICENSE_URI LV2_NAME LV2_VARIANTS)
         set(AMYX_EXTRA_${n}_${v} "${AMYX_EXTRA_${n}_${v}}" PARENT_SCOPE)
       endforeach()
     endforeach()

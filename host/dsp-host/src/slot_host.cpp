@@ -69,7 +69,7 @@ const amyx_dsp_plugin_t *find_plugin(const std::string &name)
     return nullptr;
 }
 
-// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..9 from .so files)
+// older descriptor layouts (amyx_dsp.h: hosts accept api_version 2..10 from .so files)
 namespace {
 struct ParamV4 {   // amyx_dsp_param_t before v5 (no group)
     const char *name, *unit;
@@ -129,6 +129,11 @@ static const amyx_dsp_plugin_t *upgrade(const void *raw, std::string *err)
     auto *p = new amyx_dsp_plugin_t();
     if (api == 5) {   // v5 = the current layout without the v6 tail (max_parts..process_mix)
         memcpy(p, raw, offsetof(amyx_dsp_plugin_t, max_parts));
+        p->api_version = AMYX_DSP_API_VERSION;
+        return p;
+    }
+    if (api == 9) {   // v9 = the current layout without the v10 tail (init_ex, latency_now)
+        memcpy(p, raw, offsetof(amyx_dsp_plugin_t, init_ex));
         p->api_version = AMYX_DSP_API_VERSION;
         return p;
     }
@@ -248,7 +253,9 @@ void *aligned_zalloc(size_t n)
 }
 void aligned_free(void *p) { free(p); }
 
-SlotHost::SlotHost(float sr, uint32_t block) : sr_(sr), block_(block), q_(1024)
+std::string SlotHost::default_data_dir;
+
+SlotHost::SlotHost(float sr, uint32_t block) : data_dir(default_data_dir), sr_(sr), block_(block), q_(1024)
 {
     if (block < 1 || block > 4096)
         throw std::runtime_error("block size 1..4096");
@@ -298,7 +305,16 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
     s.fast_size = r.fast_mem;
     s.mem = aligned_zalloc(r.mem);
     s.fast = aligned_zalloc(r.fast_mem);
-    int e = p->init(s.mem, s.fast, sr_, block_);
+    if (p->init_ex) {   // API v10: with the host services
+        s.svc = std::shared_ptr<amyx_hsvc_t>(new amyx_hsvc_t, [](amyx_hsvc_t *h) {
+            amyx_hsvc_release(h);
+            delete h;
+        });
+        amyx_hsvc_init(s.svc.get(), data_dir.c_str(), s.label.c_str());
+        if (quiet_status)
+            s.svc->on_status = [](void *, const char *, const char *) {};
+    }
+    int e = s.svc ? p->init_ex(s.mem, s.fast, sr_, block_, &s.svc->table) : p->init(s.mem, s.fast, sr_, block_);
     if (e != 0) {
         aligned_free(s.mem);
         aligned_free(s.fast);
@@ -322,6 +338,17 @@ int SlotHost::add(const amyx_dsp_plugin_t *p, const std::string &label)
         s.part_buf.assign((size_t)p->max_parts * p->part_channels * s.part_stride + 4, kCanaryValue);
     }
     slots_.push_back(s);
+    if (p->init_ex && p->background) {   // API v10: background() after init_ex (the plugin's loading)
+        if (bg_async_.load())
+            bg_wake_.store(true, std::memory_order_release);
+        else if (!bg_manual) {
+            int guard = 0;
+            Slot &ns = slots_.back();
+            while (ns.p->background(ns.mem) && ++guard < 100000)
+                bg_calls++;
+            bg_calls++;
+        }
+    }
     return (int)slots_.size() - 1;
 }
 
@@ -723,10 +750,12 @@ void SlotHost::process_block(const float *const in[AMYX_DSP_NUM_IN], float *cons
     for (auto &s : slots_) {
         io.cv_out[0] = io.cv_out[1] = NAN;
         in_process_.store(true, std::memory_order_relaxed);
+        amyx_hsvc_audio_enter();   // API v10: no host services from here (checks)
         if (split && s.p->max_parts)
             run_split(s, io);
         else
             s.p->process(s.mem, &io);
+        amyx_hsvc_audio_leave();
         in_process_.store(false, std::memory_order_relaxed);
         for (int c = 0; c < 2; c++)
             if (!std::isnan(io.cv_out[c]))
@@ -782,6 +811,7 @@ void SlotHost::run_split(Slot &s, amyx_dsp_io_t &io)
     if (parts_threads >= 2 && k > 1) {
         if (!part_thread_.joinable())
             part_thread_ = std::thread([this] {
+                amyx_hsvc_audio_enter();   // the part thread only runs parts
                 std::unique_lock<std::mutex> lk(part_mu_);
                 uint64_t seen = 0;
                 for (;;) {

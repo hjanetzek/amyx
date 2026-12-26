@@ -173,6 +173,7 @@ void amyx_dsp_host_init(void) {
              DSP_SLOTS, (unsigned)(mem_total / 1024), mem_in_psram ? "PSRAM" : "internal",
              (unsigned)(fast_total / 1024), DSP_B, (unsigned long)DSP_BLOCK_CYCLES,
              (unsigned)(amyx_dsp_registry_n + N_BUILTINS));
+    dsp_svc_init();
     dsp_rt_init();
     ESP_LOGI(TAG, "internal heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -268,6 +269,7 @@ static void unload(int i) {
     }
     s->state = SL_EMPTY;
     split_free(s);
+    dsp_svc_release(&s->svc);   // API v10: the shared blocks it held
     s->pl = NULL;
     slot_mem_len[i] = slot_fast_len[i] = 0;   // free its arena blocks
     update_wdelay();
@@ -303,7 +305,12 @@ static int instance_init(dsp_slot_t *s) {
     int i = (int)(s - dsp_slot);
     memset(s->mem, 0, slot_mem_len[i]);
     if (s->fast && slot_fast_len[i]) memset(s->fast, 0, slot_fast_len[i]);
-    if (p->init(s->mem, s->fast, DSP_SR, DSP_B) != 0) return -1;
+    // API v10: init_ex with the board's services (re-opened: drops what an earlier init held)
+    if (p->api_version >= 10 && p->init_ex) {
+        if (p->init_ex(s->mem, s->fast, DSP_SR, DSP_B, dsp_svc_open(&s->svc, i)) != 0) return -1;
+    } else if (p->init(s->mem, s->fast, DSP_SR, DSP_B) != 0) {
+        return -1;
+    }
     for (uint32_t k = 0; k < p->num_params; k++) {
         if (p->set_param && !dsp_param_is_out(p, k)) p->set_param(s->mem, k, p->params[k].def);
         if (k < DSP_MAX_PARAMS) s->values[k] = p->params[k].def;
@@ -538,6 +545,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, i
     s->fade = 0;
     if (instance_init(s) != 0) {
         s->state = SL_EMPTY;
+        dsp_svc_release(&s->svc);
         s->pl = NULL;
         slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: '%s' init failed", name);
@@ -666,6 +674,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, i
         split_free(s);
         s->est0 = 0;
         s->state = SL_EMPTY;
+        dsp_svc_release(&s->svc);
         s->pl = NULL;
         slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: over budget: %s needs %.1f %%, core %d would be at %.1f %% (limit %d %%)%s",
@@ -677,6 +686,7 @@ static int load(int i, const char *name, int core, int par, int fwd, int meas, i
         split_free(s);
         s->est0 = 0;
         s->state = SL_EMPTY;
+        dsp_svc_release(&s->svc);
         s->pl = NULL;
         slot_mem_len[i] = slot_fast_len[i] = 0;
         snprintf(out, outlen, "error: '%s' init failed", name);
@@ -1300,6 +1310,11 @@ static void slot_text(int i, char *out, size_t outlen) {
     APPEND(",frames_load=%llu,frames_reset=%llu,reset_at=%lld,stream0_y=%lld,marker_y=%lld,reset_frame=%lld,s0_frame=%lld",
            (unsigned long long)frames_snap.load[i], (unsigned long long)frames_snap.reset[i], (long long)s->reset_at,
            (long long)s->stream0_y, (long long)s->marker_y, (long long)s->reset_frame, (long long)s->s0_slot_frame);
+    if (s->pl->api_version >= 10 && s->pl->init_ex) {   // API v10: the plugin's status line ("" = none)
+        char st[AMYX_DSP_STATUS_MAX];
+        dsp_svc_status(&s->svc, st, sizeof st);
+        APPEND(",status=%s", st);
+    }
     dsp_split_t *sp = s->v6 ? s->sp : NULL;
     if (sp) {   // split slots (4i): est = core 1's share (critical path), est0 = core 0's
         uint32_t nb = sp->n ? sp->n : 1;
@@ -1362,6 +1377,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
                 }
                 APPEND(":fp=%s", plugin_fp_mode(p->name));
                 if (p->flags & AMYX_DSP_FLAG_NO_CV_IN) APPEND(":nocv");   // never reads io->cv_in
+                if (p->api_version >= 10 && p->init_ex) APPEND(":svc");      // API v10 host services (data files)
                 if (pr)   // :prof=<mean>/<p99>/<sp99>/<max>/c<core>/w<wdelay>[/heavy][/spike=<cyc>] (cycles per block;
                 {         //  sp99 = the admission value: the stress-phase p99, or p99 when the profile has none)
                     APPEND(":prof=%lu/%lu/%lu/%lu/c%d/w%d%s", (unsigned long)pr->mean, (unsigned long)pr->p99,
@@ -1413,14 +1429,25 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             }
             return 0;
         }
-        case 'P': {   // plugin info + params: pN=name,unit,min,max,def,flags,group,in|out,value
-            const amyx_dsp_plugin_t *p = dsp_find_plugin(t);
-            if (!p) { snprintf(out, outlen, "error: no plugin '%s'", t); return -1; }
+        case 'P': {   // P <plugin> [<from>]: plugin info + params: pN=name,unit,min,max,def,flags,group,in|out,value
+            // paged: params from <from> (default 0) while they fit, then ;next=<k> (the client asks
+            // again from there; the plugin fields come with every page)
+            char pname[40] = "";
+            int from = 0;
+            sscanf(t, "%39s %d", pname, &from);
+            if (from < 0) from = 0;
+            const amyx_dsp_plugin_t *p = dsp_find_plugin(pname);
+            if (!p) { snprintf(out, outlen, "error: no plugin '%s'", pname); return -1; }
             char d[96];
             sanitize(d, p->description, sizeof(d));
             APPEND("name=%s;cat=%s;ver=%lu.%lu.%lu;license=%s;desc=%s;api=%lu", p->name, cat_name(p->category),
                    (unsigned long)(p->version >> 16), (unsigned long)((p->version >> 8) & 0xFF),
                    (unsigned long)(p->version & 0xFF), p->license ? p->license : "", d, (unsigned long)p->api_version);
+            if (p->api_version >= 10 && p->display_name) {   // API v10
+                char dn[AMYX_DSP_DISPLAY_NAME_MAX];
+                sanitize(dn, p->display_name, sizeof(dn));
+                APPEND(";display=%s", dn);
+            }
             APPEND(";events=%s%s%s%s%s%s%s%s", p->note_on ? "n" : "", p->pitch_bend ? "b" : "", p->tempo ? "t" : "",
                    p->midi ? "m" : "", p->param_str ? "s" : "", p->reset ? "r" : "", p->background ? "g" : "",
                    p->api_version >= 9 && p->note_on_ex ? "x" : "");   // x: API v9 per-note events (MPE)
@@ -1438,16 +1465,23 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
             for (int i = 0; i < DSP_SLOTS && !inst; i++)
                 if (dsp_slot[i].state == SL_ACTIVE && dsp_slot[i].pl == p) inst = &dsp_slot[i];
             if (inst) APPEND(";slot=%d", (int)(inst - dsp_slot));
-            for (uint32_t k = 0; k < p->num_params; k++) {
+            APPEND(";np=%lu;from=%d", (unsigned long)p->num_params, from);
+            for (uint32_t k = (uint32_t)from; k < p->num_params; k++) {
                 const amyx_dsp_param_t *q = &p->params[k];
-                char g[16] = "";
+                char g[16] = "", ent[160];
                 if (p->api_version >= 5 && q->group) {
                     sanitize(g, q->group, sizeof(g));
                     for (char *c = g; *c; c++) if (*c == ',') *c = ' ';
                 }
-                APPEND(";p%lu=%s,%s,%g,%g,%g,%lu,%s,%s,", (unsigned long)k, q->name, q->unit ? q->unit : "", (double)q->min,
-                       (double)q->max, (double)q->def, (unsigned long)q->flags, g, dsp_param_is_out(p, k) ? "out" : "in");
-                if (inst) APPEND("%g", (double)cur_value(inst, k));
+                int m = snprintf(ent, sizeof(ent), ";p%lu=%s,%s,%g,%g,%g,%lu,%s,%s,", (unsigned long)k, q->name,
+                                 q->unit ? q->unit : "", (double)q->min, (double)q->max, (double)q->def,
+                                 (unsigned long)q->flags, g, dsp_param_is_out(p, k) ? "out" : "in");
+                if (inst && m > 0 && m < (int)sizeof(ent)) snprintf(ent + m, sizeof(ent) - (size_t)m, "%g", (double)cur_value(inst, k));
+                if (n + strlen(ent) + 16 >= outlen) {   // full: the client asks again from here
+                    APPEND(";next=%lu", (unsigned long)k);
+                    break;
+                }
+                APPEND("%s", ent);
             }
             return 0;
         }
@@ -1455,7 +1489,7 @@ int amyx_dsp_ctrl(const char *text, char *out, size_t outlen) {
         case 0: {
             bool sampled = dsp_frames_snapshot(&frames_snap);
             for (int i = 0; i < DSP_SLOTS; i++) {
-                char b[420];
+                char b[520];
                 slot_text(i, b, sizeof(b));
                 APPEND("%s%s", i ? ";" : "", b);
             }

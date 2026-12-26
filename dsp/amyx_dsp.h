@@ -20,13 +20,15 @@
 extern "C" {
 #endif
 
-#define AMYX_DSP_API_VERSION 9u   // 2: categories, events, param_str, presets (logue-style); 3: flags;
+#define AMYX_DSP_API_VERSION 10u  // 2: categories, events, param_str, presets (logue-style); 3: flags;
                                   // 4: background; 5: get_param, bus masks, param groups, latency;
                                   // 6: voice-parallel parts (num_parts, process_part, process_mix)
                                   // 7: swap_frames, is_silent, bus_in_now
                                   // 8: param_info (labels, short labels, scale points)
                                   // 9: per-note events (note_on_ex, note_off_ex, note_expr; CLAP-shaped)
-// Hosts must accept api_version 2..9 for plugins they did not build themselves (the dlopen
+                                  // 10: host services (init_ex: files, shared data, status), latency_now,
+                                  //     display_name
+// Hosts must accept api_version 2..10 for plugins they did not build themselves (the dlopen
 // front end of the host harness may meet older .so files; the static registries rebuild):
 //   2 -> 3: `flags` was inserted after `category` (the v2 layout differs from there on)
 //   3 -> 4: `background`, `swap_blocks`, `swap_stats` appended
@@ -37,6 +39,8 @@ extern "C" {
 //   6 -> 7: `swap_frames`, `is_silent`, `bus_in_now` appended to the descriptor
 //   7 -> 8: `param_info` appended to the descriptor (amyx_dsp_param_t unchanged)
 //   8 -> 9: `note_on_ex`, `note_off_ex`, `note_expr` appended to the descriptor
+//   9 -> 10: `init_ex`, `latency_now`, `display_name` appended to the descriptor;
+//            AMYX_DSP_PARAM_RUNTIME_LABELS
 // A host translates an older descriptor into the current layout (missing fields = 0/NULL).
 
 // ---- Audio busses -----------------------------------------------------------
@@ -111,6 +115,7 @@ typedef struct {
 } amyx_dsp_param_info_t;
 
 #define AMYX_DSP_LABEL_MAX       16
+#define AMYX_DSP_DISPLAY_NAME_MAX 33   // display_name (API v10): <= 32 chars
 #define AMYX_DSP_SHORT_LABEL_MAX 10
 
 #define AMYX_DSP_PARAM_LOG      (1u << 0)   // host UIs/mappings use a log curve
@@ -123,6 +128,14 @@ typedef struct {
 #define AMYX_DSP_PARAM_CV       (1u << 3)   // only meaningful with the board's CV inputs (e.g. a
                                             // CV destination); hosts without CV (LV2) give it no
                                             // control and leave it at its default
+#define AMYX_DSP_PARAM_RUNTIME_LABELS (1u << 4)  // API v10, stepped params: param_str's labels come
+                                            // from data the instance loads (a Program param named
+                                            // from the user's ROM / .syx files), so they may change
+                                            // after init (hosts re-read them when status() is
+                                            // called). Static generators (lv2gen's scale points,
+                                            // presets TTL) emit no labels for it, only the number.
+                                            // Runtime program lists use this, not presets: see
+                                            // "Programs" below.
 
 // ---- Per-note events (API v9) -------------------------------------------------
 // Shaped like CLAP's note events (clap_event_note_t, clap_event_note_expression_t), so a CLAP front
@@ -173,6 +186,78 @@ typedef struct {
     size_t mem;
     size_t fast_mem;
 } amyx_dsp_mem_req_t;
+
+// ---- Host services (API v10) ----------------------------------------------------
+// A table the host passes to init_ex. The plugin keeps the pointer (in mem); it stays valid, with
+// the same ctx, until the instance is freed. Every function is set (a host without files has
+// stubs that fail: file_size -1, list_dir -1, shared_get may still work, status logs).
+//
+// Threads: every call below is for init_ex() and background() only, never process(), the
+// events, set_param or the v6 part calls (they may block for seconds: a 4 MB ROM read). Hosts
+// may check this (amyx-dsp check fails a call from the audio side). init_ex itself runs off the
+// audio thread in every v10 host (LV2 instantiate, the board's control task, the harness).
+//
+// Files: read-only, paths relative to the host's data root, '/'-separated, no "..", no leading
+// '/'. A plugin keeps its files in a folder of its own, by convention its data name in capitals
+// (JV880/jv880_rom2.bin, the folder names PicoVintageSynthCollection uses), and may share a
+// folder with another plugin. Roots: LV2 $AMYX_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/amyx;
+// amyx-dsp --data-dir; MDT its SD card's /VINTAGE; the board none (stubs).
+//   file_size: bytes, or -1 (missing, unreadable, a directory)
+//   read_file: reads n bytes at offset into dst; returns the bytes read, or -1 (an error). It
+//              returns fewer than n only at the end of the file (a host loops over short device
+//              reads itself, so plugins needn't loop); a read starting at or past the end returns 0
+//   list_dir:  calls cb once per entry of dir ("" = the root; no "." / ".."; any order), size -1
+//              for a subdirectory; returns the number of entries, or -1 (no such directory)
+//
+// Shared read-only data: one block per key per host process (LV2: per .so loaded into the host
+// process; board/MDT: per image), refcounted, so two instances of a ROM engine cost one ROM.
+//   shared_get(ctx, key, size, fill, fill_ctx): the block for key. The first caller's host
+//     allocates size bytes (16-byte aligned, zeroed; board/MDT: PSRAM) and calls fill(mem,
+//     fill_ctx) on the calling thread; fill returns 0 when the block is complete, nonzero on
+//     failure (then shared_get frees it and returns NULL, and a later call tries again). Later
+//     callers get the same block without fill (a concurrent caller waits for the fill to finish);
+//     a different size for an existing key returns NULL. The block is read-only after fill, for
+//     every thread (process() reads it freely). NULL also when out of memory.
+//   shared_put(ctx, key): drops this instance's reference (e.g. a program change to another
+//     ROM); the last one frees the block. A plugin must not read it after its put. There is no
+//     deinit call: the host drops whatever references an instance still holds when it frees it.
+//   Keys: "<plugin name>/<what>" (e.g. "jv880/rom2"), <= AMYX_DSP_KEY_MAX - 1 chars; a key
+//     names the same contents for every caller (two plugins may share a key on purpose).
+//
+// status(ctx, text): one line for the user, <= AMYX_DSP_STATUS_MAX - 1 chars (the host copies
+//   it; longer is cut), e.g. "MISSING: JV880/jv880_rom2.bin" or "loading 40%"; NULL or "" clears.
+//   Hosts show the last one (LV2: the log, and on the bundles of init_ex plugins a `status`
+//   output port, 1 while a status is set; board: D L / D A replies; amyx-dsp: stderr).
+//   A status() call also tells hosts that RUNTIME_LABELS labels may have changed.
+//   A plugin without its files still inits (init_ex returns 0), renders silence and says why.
+//
+// Programs from data: a stepped `program` param with AMYX_DSP_PARAM_RUNTIME_LABELS, its max the
+//   largest count the plugin can have (JV: 191), param_str giving the loaded names ("" for an
+//   index with nothing loaded; hosts may hide those), get_param the current one. It is state,
+//   automation and CC like any param, and maps 1:1 onto MDT's value_name. num_presets /
+//   preset_name stay for static, plugin-defined sets.
+//   param_str of a RUNTIME_LABELS param may be called at any time from any non-audio thread,
+//   also while background() is loading (a host's UI redraws while its background thread runs).
+//   The plugin publishes its names consistently without locks: it builds a new list off to the
+//   side, then swaps a pointer to it (an atomic / release store) before its status() call, so a
+//   reader sees either the old or the new complete list (and never frees a list a reader may
+//   still use: keep two, or keep the old one until the next init).
+#define AMYX_DSP_KEY_MAX    48
+#define AMYX_DSP_STATUS_MAX 64
+
+typedef struct amyx_dsp_host {
+    uint32_t size;           // sizeof(amyx_dsp_host_t) of the host: fields appended later are
+                             // present only if size covers them
+    void *ctx;               // the host's, per instance; first argument of every call
+    int64_t (*file_size)(void *ctx, const char *path);
+    int64_t (*read_file)(void *ctx, const char *path, void *dst, uint64_t offset, size_t n);
+    int (*list_dir)(void *ctx, const char *dir,
+                    void (*cb)(void *cb_ctx, const char *name, int64_t size), void *cb_ctx);
+    const void *(*shared_get)(void *ctx, const char *key, size_t size,
+                              int (*fill)(void *mem, void *fill_ctx), void *fill_ctx);
+    void (*shared_put)(void *ctx, const char *key);
+    void (*status)(void *ctx, const char *text);
+} amyx_dsp_host_t;
 
 // ---- Plugin descriptor ------------------------------------------------------
 // Threading/ordering contract (both hosts guarantee this):
@@ -399,15 +484,43 @@ typedef struct amyx_dsp_plugin {
     // value in the kind's range (enum amyx_dsp_note_expr); note_id -1 = every voice. Unknown kinds
     // are ignored. Plugins smooth the values themselves, as parameters.
     void (*note_expr)(void *mem, int32_t note_id, uint32_t expr, float value);
-    // Reserved for API v10 (per-note parameter modulation, CLAP's param_mod with a note_id):
+
+    // ---- API v10 (optional; NULL = not provided) ----
+    // init_ex: init with the host services (see amyx_dsp_host_t). A v10 host calls init_ex
+    //   instead of init when it is set. init stays required for v2..v9 hosts (a ROM plugin's init
+    //   may call its init_ex with a table of stubs: it inits, renders silence). host is never
+    //   NULL. Runs off the audio thread and may block (file reads, shared_get fills), but should
+    //   return quickly: LV2 hosts instantiate on their UI/main thread. Where it can, a plugin
+    //   loads its data in background() (v10 hosts call background() after init_ex, as after any
+    //   control call), renders silence meanwhile and reports progress through
+    //   status ("loading 40%").
+    int (*init_ex)(void *mem, void *fast_mem, float sample_rate, uint32_t max_block,
+                   const amyx_dsp_host_t *host);
+    // latency_now: the current algorithmic latency in frames at the host rate, for plugins whose
+    //   latency follows a setting (a resampled engine whose native rate changes with the program:
+    //   dsp/rate/amyx_resample.h). A pure query on the process() thread; hosts report it after
+    //   control calls (LV2: the latency port each block). NULL = the latency field.
+    uint32_t (*latency_now)(void *mem);
+    // display_name: the plugin's name for people, <= AMYX_DSP_DISPLAY_NAME_MAX - 1 chars, without
+    //   a host's prefix ("Juno Pad", "ROM Wave"; avoid '"' '\\' ';' '=' ',' '|' ':'). Hosts show it
+    //   where they show a plugin (LV2 doap:name "<prefix> <display_name>", unless the build sets
+    //   AMYX_LV2_NAME; the board's D L). NULL = derived from name.
+    const char *display_name;
+    // Reserved for a later version (per-note parameter modulation, CLAP's param_mod with a
+    // note_id):
     //   void (*param_mod)(void *mem, int32_t note_id, uint32_t param, float amount);
-    // not part of v9: v10 appends it here.
 } amyx_dsp_plugin_t;
 
 // the v8 info of param k, or NULL (older descriptors, no table)
 static inline const amyx_dsp_param_info_t *amyx_dsp_param_info(const amyx_dsp_plugin_t *p, uint32_t k)
 {
     return p->api_version >= 8 && p->param_info && k < p->num_params ? &p->param_info[k] : NULL;
+}
+
+// the v10 latency of a plugin (latency_now, else the latency field)
+static inline uint32_t amyx_dsp_latency(const amyx_dsp_plugin_t *p, void *mem)
+{
+    return p->api_version >= 10 && p->latency_now ? p->latency_now(mem) : p->latency;
 }
 
 #define AMYX_DSP_MAX_PARTS 16   // (was 8 before modal_res 1.4; the board hosts at most 8: DSP_MAX_PARTS)

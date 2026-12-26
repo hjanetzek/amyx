@@ -306,7 +306,15 @@ class BoardBackend(Backend):
             self.t.request("D", f"F {slot} 1 mpe=1")   # MPE: every channel (zones)
         else:
             self.t.request("D", f"F {slot} 1 {chan + 1}")
-        spec = P.parse_plugin(self.t.request("D", f"P {plugin}"))
+        text = self.t.request("D", f"P {plugin}")
+        spec = P.parse_plugin(text)
+        nxt, guard = P.next_page(text), 0
+        while nxt is not None and guard < 64:   # the params in pages (D P <plugin> <from>)
+            text = self.t.request("D", f"P {plugin} {nxt}")
+            P.merge_plugin_page(spec, text)
+            n2 = P.next_page(text)
+            nxt = n2 if n2 is not None and n2 > nxt else None
+            guard += 1
         if spec.raw.get("info") == "1":   # API v8 labels, paged
             nxt, guard = 0, 0
             while nxt is not None and guard < 64:

@@ -39,6 +39,12 @@
  *     the same for any host period, which a block's own mean -- split over two periods -- would
  *     not be); unconnected inputs read 0 V. io->cv_out is written to the CV outputs, held per
  *     block (NaN = keep the last value; 0 V at the start).
+ *   - API v10 host services (plugins with init_ex): dsp/host_posix/amyx_host_svc.c -- files under
+ *     $AMYX_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/amyx; shared blocks per process image
+ *     (per bundle binary); status -> the host's log (LV2 log feature, else stderr) and the
+ *     "status" output port (1 while set). run() is marked as the audio side (services called
+ *     there fail and are logged), except the synchronous background() pass without a worker.
+ *     The latency port follows latency_now.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -52,12 +58,14 @@
 #include <lv2/atom/util.h>
 #include <lv2/buf-size/buf-size.h>
 #include <lv2/core/lv2.h>
+#include <lv2/log/log.h>
 #include <lv2/midi/midi.h>
 #include <lv2/options/options.h>
 #include <lv2/time/time.h>
 #include <lv2/urid/urid.h>
 #include <lv2/worker/worker.h>
 
+#include "amyx_host_svc.h"
 #include "amyx_lv2_layout.h"
 #include "amyx_mpe.h"
 
@@ -91,7 +99,7 @@ typedef struct {
     uint32_t max_block;
     double rate;
     amyx_lv2_layout_t L;
-    float *port[128];
+    float *port[AMYX_LV2_MAX_PORTS];
     float last[AMYX_LV2_MAX_PARAMS];   /* the values sent to set_param */
     int first_run;
     float bend;                        /* the last bend, normalized -1..1 */
@@ -119,6 +127,11 @@ typedef struct {
     amyx_mpe_t mpe;                    /* API v9: MIDI -> per-note events */
     float mpe_bend;                    /* the mpe_bend_range port value applied (-1: none yet) */
     const amyx_lv2_variant_t *var;     /* NULL: the base plugin */
+    /* API v10: the host services (init_ex plugins) */
+    amyx_hsvc_t *svc;
+    LV2_URID log_note, log_error;
+    LV2_Log_Log *log_feature;
+    atomic_int status_set;
 } inst_t;
 
 #ifdef AMYX_LV2_VARIANTS_H
@@ -139,6 +152,21 @@ static void *amem(size_t n)
     return m;
 }
 
+/* API v10 status: the host's log (or stderr) and the status port */
+static void on_status(void *user, const char *label, const char *text)
+{
+    inst_t *s = (inst_t *)user;
+    atomic_store(&s->status_set, text && *text ? 1 : 0);
+    if (!text || !*text)
+        return;
+    int missing = !strncmp(text, "MISSING", 7) || !strncmp(text, "ERROR", 5);
+    if (s->log_feature)
+        s->log_feature->printf(s->log_feature->handle, missing ? s->log_error : s->log_note, "amyx %s: %s\n", label,
+                               text);
+    else
+        fprintf(stderr, "amyx %s: %s\n", label, text);
+}
+
 static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *bundle, const LV2_Feature *const *f)
 {
     (void)d;
@@ -155,6 +183,8 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
             s->sched = (LV2_Worker_Schedule *)f[i]->data;
         else if (!strcmp(f[i]->URI, LV2_OPTIONS__options))
             opts = (const LV2_Options_Option *)f[i]->data;
+        else if (!strcmp(f[i]->URI, LV2_LOG__log))
+            s->log_feature = (LV2_Log_Log *)f[i]->data;
     }
     if (!s->map) {
         free(s);
@@ -178,8 +208,25 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
     s->zero = (float *)amem(s->max_block * sizeof(float));
     s->sink[0] = (float *)amem(s->max_block * sizeof(float));
     s->sink[1] = (float *)amem(s->max_block * sizeof(float));
+    if (P->init_ex) {   /* API v10: the host services */
+        s->svc = (amyx_hsvc_t *)calloc(1, sizeof *s->svc);
+        if (s->svc) {
+            amyx_hsvc_init(s->svc, NULL, P->name);
+            s->svc->on_status = on_status;
+            s->svc->user = s;
+            if (s->log_feature) {
+                s->log_note = s->map->map(s->map->handle, LV2_LOG__Note);
+                s->log_error = s->map->map(s->map->handle, LV2_LOG__Error);
+            }
+        }
+    }
     if (!s->mem || !s->fast || !s->in_l || !s->in_r || !s->zero || !s->sink[0] || !s->sink[1] ||
-        P->init(s->mem, s->fast, (float)rate, s->max_block) != 0) {
+        (P->init_ex && !s->svc) ||
+        (s->svc ? P->init_ex(s->mem, s->fast, (float)rate, s->max_block, &s->svc->table)
+                : P->init(s->mem, s->fast, (float)rate, s->max_block)) != 0) {
+        if (s->svc)
+            amyx_hsvc_release(s->svc);
+        free(s->svc);
         free(s->mem);
         free(s->fast);
         free(s->in_l);
@@ -228,7 +275,7 @@ static LV2_Handle instantiate(const LV2_Descriptor *d, double rate, const char *
 static void connect_port(LV2_Handle h, uint32_t port, void *data)
 {
     inst_t *s = (inst_t *)h;
-    if (port < 128)
+    if (port < AMYX_LV2_MAX_PORTS)
         s->port[port] = (float *)data;
 }
 
@@ -558,6 +605,7 @@ static void run(LV2_Handle h, uint32_t nframes)
     const LV2_Atom_Event *ev = seq ? lv2_atom_sequence_begin(&seq->body) : NULL;
     uint32_t pos = 0;
     int ctl_done = 0;
+    amyx_hsvc_audio_enter();   /* API v10: no host services from the audio side */
     while (pos < nframes) {
         if (s->frame % s->max_block == 0) {
             if (!ctl_done) {
@@ -570,7 +618,9 @@ static void run(LV2_Handle h, uint32_t nframes)
                 apply_event(s, ev);
                 ev = lv2_atom_sequence_next(ev);
             }
+            amyx_hsvc_audio_leave();   /* background() may use them (synchronous without a worker) */
             kick_background(s);
+            amyx_hsvc_audio_enter();
         }
         uint32_t n = s->max_block - (uint32_t)(s->frame % s->max_block);
         if (n > nframes - pos)
@@ -591,7 +641,10 @@ static void run(LV2_Handle h, uint32_t nframes)
         if (mp[k] >= 0 && s->port[mp[k]])
             *s->port[mp[k]] = s->m[k].level > 6.0f ? 6.0f : s->m[k].level;
     if (L->latency >= 0 && s->port[L->latency])
-        *s->port[L->latency] = (float)P->latency;
+        *s->port[L->latency] = (float)amyx_dsp_latency(P, s->mem);
+    if (L->status >= 0 && s->port[L->status])
+        *s->port[L->status] = (float)atomic_load(&s->status_set);
+    amyx_hsvc_audio_leave();
 }
 
 static void deactivate(LV2_Handle h) { (void)h; }
@@ -611,6 +664,9 @@ static void cleanup(LV2_Handle h)
     free(s->sink[0]);
     free(s->sink[1]);
     free(s->parts);
+    if (s->svc)
+        amyx_hsvc_release(s->svc);   /* the shared blocks it still holds */
+    free(s->svc);
     free(s);
 }
 

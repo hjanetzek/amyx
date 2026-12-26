@@ -501,7 +501,19 @@ DspPluginInfo Control::dsp_plugin(const std::string &name)
 {
     DspPluginInfo p;
     p.raw = parse_kv(dsp_req(*this, "P " + name));
+    // the params come in pages (next=<k> when the reply was full: D P <plugin> <k>)
+    for (int guard = 0; guard < 64 && p.raw.count("next"); guard++) {
+        size_t nx = (size_t)ul(p.raw, "next");
+        KeyValues more = parse_kv(dsp_req(*this, "P " + name + " " + std::to_string(nx)));
+        p.raw.erase("next");
+        for (auto &kv : more)
+            if ((kv.first.size() > 1 && kv.first[0] == 'p' && isdigit((unsigned char)kv.first[1])) || kv.first == "next")
+                p.raw[kv.first] = kv.second;
+        if (more.count("next") && (size_t)ul(more, "next") <= nx)
+            break;
+    }
     p.name = str(p.raw, "name");
+    p.display_name = str(p.raw, "display");
     p.category = str(p.raw, "cat");
     p.version = str(p.raw, "ver");
     p.license = str(p.raw, "license");

@@ -9,9 +9,10 @@
 #include "amyx_port.h"
 #include "amyx_dsp.h"
 #include "usb_audio.h"   // AMYX_SAMPLE_RATE
+#include "dsp_host_svc.h"   // API v10 host services
 
 #define DSP_SLOTS        8
-#define DSP_MAX_PARAMS   32
+#define DSP_MAX_PARAMS   128         // values[] mirror per slot (D P pages: D P <plugin> <from>)
 #define DSP_MAPS         32
 #define DSP_QN           64          // per-slot event queue entries (power of 2)
 #define DSP_B            AMYX_BLOCK_FRAMES
@@ -155,12 +156,14 @@ typedef struct {
     const amyx_dsp_plugin_t *v6;   // == pl when the slot splits
     uint32_t est0;              // split slots: core 0's admitted share (cycles per block)
     struct dsp_split *sp;
+    dsp_hsvc_t svc;             // API v10 host services of the instance (init_ex plugins)
 } dsp_slot_t;
 
 typedef struct {
     uint8_t used, src, ch;        // src: DSP_SRC_*, ch 0 = omni
     uint16_t num;                 // CC number / NRPN number (14 bit)
-    uint8_t slot, param, curve;
+    uint8_t slot, curve;
+    uint16_t param;
     float lo, hi;
 } dsp_map_t;
 enum { DSP_SRC_CC = 0, DSP_SRC_NRPN, DSP_SRC_PB, DSP_SRC_CV0, DSP_SRC_CV1, DSP_SRC_N };

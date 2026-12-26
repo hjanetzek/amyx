@@ -100,7 +100,8 @@ the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
 7. Meters computed by the wrapper: `mon_in_l`, `mon_in_r` (when there is audio in),
    `mon_out_l`, `mon_out_r`. Peak dBFS over -60..+6, held for 300 ms, then falling at 60 dB/s.
 8. `latency` (`lv2:reportsLatency`): present if the plugin reports a latency; macro_osc
-   reports 16.
+   reports 16. With the API v10 `latency_now` the port follows it (e.g. a native-rate engine
+   whose rate changes with the program).
 9. `cv_in_1`, `cv_in_2`, `cv_out_1`, `cv_out_2`: `lv2:CVPort`s in group "CV": the ins only for
    plugins that read CV (no `AMYX_DSP_FLAG_NO_CV_IN`: macro_osc, modal_res), the outs only for
    plugins that declare `AMYX_DSP_FLAG_CV_OUT` (none so far, so no bundle has them). The ins are declared -1..1 (symmetric: hosts such as zynthian's zynmod treat them as
@@ -119,6 +120,10 @@ the URI uses that dir's `AMYX_LV2_URI_BASE`). Variants have no presets.
     (the default; `amyx-lv2gen --cv-params`). Hosts without CV routing, such as Zynthian,
     build with `-DAMYX_LV2_CV_PARAMS=OFF` (`--no-cv-params`): the params then have no port
     and keep their default (off). Every other index is the same either way.
+12. `mpe_bend_range` (see 5).
+13. `status` (API v10, only plugins with `init_ex`): a control output, 1 while the plugin reports
+    a status (a missing data file, "loading 40%"); the text goes to the host's log (LV2 log
+    feature, else stderr).
 
 Each param group (at most 4 controls) becomes a `pg:Group`. Stepped params become
 `lv2:enumeration` with the plugin's labels as scale points. Log params get `pprops:logarithmic`.
@@ -128,6 +133,22 @@ label, else the label) and, on continuous params, at most one `lv2:scalePoint` m
 points into a selector of just those points, even without `lv2:enumeration`, so `amyx-dsp check`
 fails a continuous param with more than one point and the generator writes only the first;
 without it `lv2:name` is derived from the param name (`band1_q` -> "B1 Q").
+Stepped params with `AMYX_DSP_PARAM_RUNTIME_LABELS` (API v10: a program list named from the
+user's data files) get `lv2:integer` only, no enumeration (their names exist only at run time).
+
+The plugin's `doap:name`: `AMYX_LV2_NAME` from an out-of-tree plugin's `<name>.cmake` (the whole
+name), else "<prefix> <display_name>" (API v10 descriptor field; the prefix is the dir's
+`AMYX_LV2_NAME_PREFIX`, default "AMYX"), else "<prefix> <the id's words>" ("AMYX Biquad EQ" etc.
+for the built-in plugins, unchanged).
+
+## Data files (API v10 host services)
+
+Plugins with `init_ex` read their data (ROMs, banks) through the host table: the wrapper's data
+root is `$AMYX_DATA_DIR`, else `${XDG_DATA_HOME:-~/.local/share}/amyx`; a plugin's files are in
+its own folder there (e.g. `JV880/jv880_rom2.bin`). Shared read-only blocks (a ROM two instances
+use) exist once per bundle binary in the host process. Without its files a plugin instantiates,
+plays silence and says why (`status` port, log). The data is loaded in `background()` (the LV2
+worker, or synchronously at the first `run()` without one).
 
 ## Host model (and why the output is bit-exact)
 
@@ -150,6 +171,8 @@ The wrapper behaves like the board's slot host:
   for macro_osc's model changes, and per-block smoothing.
 - `background()` runs on the host's LV2 worker if there is one, concurrent with `run()`.
   Without a worker it runs synchronously in `run()`, which is deterministic.
+- API v10 host services are refused from `run()` (the audio side: a failing call, logged),
+  except the synchronous `background()` pass without a worker.
 - Inputs are copied before processing, so in-place buffers are safe. The input feeds every
   input bus. The DAC busses, which become the outputs, are pre-filled with the input (the
   board's dry insert route), or with silence for oscillators.

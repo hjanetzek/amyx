@@ -234,6 +234,62 @@ if command -v python3 >/dev/null; then
             python3 "$(dirname "$0")/check_notes.py" notes_mr.wav "modal_res $m (internal exciter)" || fail=1; }
     done
 fi
+# LV2 names (the test bundles): AMYX_LV2_NAME (oot_gain), the API v10 display_name (oot_rom)
+for nb in "oot_gain:AMYX Test Gain" "oot_rom:AMYX Test ROM Wave"; do
+    bn=${nb%%:*} want=${nb#*:}
+    if have "$bn"; then
+        if grep -q "doap:name \"$want\" ;" "$B/$bn.lv2/$bn.ttl"; then
+            printf '  ok    %s doap:name "%s"\n' "$bn" "$want"
+        else
+            printf '  FAIL  %s doap:name: want "%s", have %s\n' "$bn" "$want" "$(grep -m1 doap:name "$B/$bn.lv2/$bn.ttl")"
+            fail=1
+        fi
+    fi
+done
+# API v10 (the oot_rom test bundle, build tree only): its data file from AMYX_DATA_DIR, loaded in
+# background() at the first period; notes, program and native-rate changes (the resampler's ratio)
+# on 4096-frame boundaries; the status port without the file
+if have oot_rom && command -v python3 >/dev/null; then
+    XU=https://example.org/amyx-extra-test/oot_rom
+    mkdir -p romdata/OOTROM
+    python3 -c "
+import struct, math
+d = b'OOTR' + struct.pack('<I', 4) + b''.join(('Wave %02d' % k).encode().ljust(16, b'\\0') for k in range(4))
+d += b''.join(struct.pack('<h', int(round(20000 * math.sin(2 * math.pi * i / 256) ** 3))) for i in range(256))
+open('romdata/OOTROM/oot_rom.bin', 'wb').write(d)"
+    export AMYX_DATA_DIR=$W/romdata
+    for sr in 48000 44100; do
+        awk -v sr=$sr 'function t(k) { return k * 4096 / sr - 1e-8 }
+            BEGIN { printf "0.0503 note 57 100 0.4\n%.10f set 0.native 1\n0.4507 note 64 90 0.3\n", t(4);
+                    printf "%.10f set 0.program 2\n0.8011 note 60 110 0.4\n%.10f set 0.native 2\n", t(8), t(10);
+                    printf "1.2009 note 45 100 0.5\n" }' > rom_$sr.txt
+        "$H" --gen sil_rom_$sr.wav $sr silence
+        "$D" offline -i sil_rom_$sr.wav -o ref_rom_$sr.wav -p oot_rom --rate $sr -n 32 --data-dir romdata \
+            --script rom_$sr.txt >/dev/null 2>&1
+        for m in "-n 32" "-n 256" "-n 4096 --max-block 4096"; do
+            check "oot_rom $sr $m" "$XU" --rate $sr --seconds 2.5 -o o.wav --quant 1 $m \
+                --script rom_$sr.txt --ref ref_rom_$sr.wav
+        done
+        grep -v ' set ' rom_$sr.txt > romn_$sr.txt
+        "$D" offline -i sil_rom_$sr.wav -o ref_romn_$sr.wav -p oot_rom --rate $sr -n 32 --data-dir romdata \
+            --script romn_$sr.txt >/dev/null 2>&1
+        for m in "-n 7" "-n 300 --var"; do
+            check "oot_rom $sr $m (events only)" "$XU" --rate $sr --seconds 2.5 -o o.wav \
+                --quant 1 $m --script romn_$sr.txt --ref ref_romn_$sr.wav
+        done
+    done
+    unset AMYX_DATA_DIR
+    st=$(AMYX_DATA_DIR=$W/romdata "$H" "$XU" --seconds 0.1 -o o.wav --trace status 2>&1 | sed -n 's/.*status = \([0-9]*\) at.*/\1/p' | paste -sd' ')
+    stm=$(AMYX_DATA_DIR=$W/nodata "$H" "$XU" --seconds 0.1 -o o.wav --trace status 2>&1 | sed -n 's/.*status = \([0-9]*\) at.*/\1/p' | paste -sd' ')
+    if { [ "$st" = "" ] || [ "$st" = "0" ]; } && [ "$stm" = "1" ]; then
+        printf '  ok    oot_rom status port (with the file: 0; without: 1)\n'
+    else
+        printf '  FAIL  oot_rom status port: with the file "%s", without "%s" (want "0", "1")\n' "$st" "$stm"
+        fail=1
+    fi
+else
+    skip oot_rom
+fi
 # out-of-tree cases (AMYX_LV2_BITEXACT_CASES)
 for c in "$@"; do
     cw="$W/case_$(basename "$c")"

@@ -19,6 +19,7 @@
 
 #include "amyx_dsp.h"
 #include "amyx_mpe.h"
+#include "amyx_host_svc.h"
 
 #include <array>
 #include <atomic>
@@ -97,6 +98,9 @@ struct Slot {
     uint32_t parts_max = 0;
     // API v9: the MIDI -> per-note event translator (plugins with note_on_ex; null otherwise)
     std::shared_ptr<amyx_mpe_t> mpe;
+    // API v10: the host services of this instance (plugins with init_ex; null otherwise). The
+    // shared references it holds are dropped with it.
+    std::shared_ptr<amyx_hsvc_t> svc;
 };
 
 class SlotHost {
@@ -120,6 +124,10 @@ class SlotHost {
     int mpe = 1;                   // v9 plugins added from now on: 1 = MPE zones (default lower zone,
                                    // 15 members), 0 = plain MIDI (synthesized note ids)
     float mpe_bend_range = 48.0f;  // the MPE member channels' bend range (an RPN 0 overrides it)
+    static std::string default_data_dir;   // the initial data_dir of every SlotHost (amyx-dsp --data-dir)
+    bool quiet_status = false;     // API v10: don't print the plugins' status lines (stderr)
+    std::string data_dir;          // API v10: the data root for slots added from now on ("" = the
+                                   // default: $AMYX_DATA_DIR, ${XDG_DATA_HOME:-~/.local/share}/amyx)
     void set_mpe(int slot, int on);   // re-initializes that slot's translator
     std::vector<CcMap> cc_maps;
     // CV in -> param maps, as the board's D M src=cv0|cv1 (lin): x = (V + 5) / 10, clamped, applied

@@ -230,6 +230,7 @@ idf_component_register(
         # DSP slot host (Phase 4c)
         ${DSP}/host_esp/dsp_host_rt.c
         ${DSP}/host_esp/dsp_host_ctl.c
+        ${DSP}/host_esp/dsp_host_svc.c       # API v10 host services (no files; shared blocks in PSRAM)
         ${DSP}/host_esp/dsp_kbench.c
         ${DSP}/host_esp/kernels_iram.c       # host agent's calibration kernels (D Q)
         ${DSP}/host_esp/kernels_flash.c

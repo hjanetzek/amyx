@@ -98,6 +98,7 @@ class PluginSpec:
     presets: list = field(default_factory=list)
     params: list = field(default_factory=list)
     slot: int = -1
+    display_name: str = ""       # API v10 display_name (D P display=)
     raw: dict = field(default_factory=dict)
 
 
@@ -106,6 +107,7 @@ def parse_plugin(text):
     spec = PluginSpec(kv.get("name", ""), kv.get("cat", ""), kv.get("ver", ""), kv.get("desc", ""),
                       int(_num(kv.get("api"), 0)), kv.get("events", ""), int(_num(kv.get("swap_blocks"), 0)),
                       raw=kv)
+    spec.display_name = kv.get("display", "")
     n, _, names = kv.get("presets", "0").partition(":")
     names = names.split("|") if names else []
     count = int(_num(n, 0))
@@ -122,6 +124,19 @@ def parse_plugin(text):
                                     _opt(f[8])))
     spec.params = sorted(params, key=lambda p: p.index)
     return spec
+
+
+def next_page(text):
+    """the `next=<k>` of a paged reply (D P, D I), or None"""
+    nxt = parse_kv(text).get("next")
+    return int(nxt) if nxt and nxt.isdigit() else None
+
+
+def merge_plugin_page(spec, text):
+    """the params of a later `D P <plugin> <from>` page into spec"""
+    more = parse_plugin(text)
+    have = {p.index for p in spec.params}
+    spec.params = sorted(spec.params + [p for p in more.params if p.index not in have], key=lambda p: p.index)
 
 
 def parse_info(text, spec):
