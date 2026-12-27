@@ -352,8 +352,9 @@ typedef struct amyx_dsp_plugin {
     //    thread and never concurrently with itself. It MAY run concurrently with
     //    process(), set_param(), midi() and the event callbacks, so the plugin must hand
     //    work over with lock-free single-producer/single-consumer flags or atomics
-    //    (C11 <stdatomic.h> / std::atomic), and must not touch state that process() is
-    //    using.
+    //    (GCC/Clang __atomic builtins in C, std::atomic in C++; avoid C11 <stdatomic.h>: MDT's
+    //    Circle build resolves it to libstdc++'s C++-only header), and must not touch state that
+    //    process() is using.
     //  - The host calls it after any control call (set_param, events, load_preset,
     //    reset) and then again for as long as it returns nonzero ("more work pending").
     //    It returns 0 when idle. Each call should do a bounded chunk of work.

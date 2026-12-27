@@ -14,7 +14,8 @@
 //     31250 or 20000 Hz); amyx_rs_t takes it to the host rate (the ratio changes with the param).
 //   - a mono wave oscillator: the last held note, gate only; program k plays harmonic k % 4 + 1.
 #include <math.h>
-#include <stdatomic.h>
+// Atomics: the GCC/Clang __atomic builtins, not <stdatomic.h> (MDT's Circle build puts
+// libstdc++'s C++-only stdatomic.h first, even for C files). Template for C ROM plugins.
 #include <stdio.h>
 #include <string.h>
 
@@ -44,8 +45,8 @@ typedef struct {
 
 typedef struct {
     const amyx_dsp_host_t *host;
-    _Atomic(const oot_rom_data_t *) rom;   // published by background(), read by param_str/process
-    atomic_int load_req;
+    const oot_rom_data_t *rom;      // published by background(), read by param_str/process
+    int load_req;
     float sr;
     uint32_t host_rate;
     // engine (audio thread)
@@ -80,7 +81,7 @@ static int oot_init_ex(void *mem, void *fast, float sr, uint32_t max_block, cons
     (void)max_block;
     oot_rom_t *s = (oot_rom_t *)mem;
     s->host = host;
-    atomic_store(&s->rom, NULL);
+    __atomic_store_n(&s->rom, NULL, __ATOMIC_SEQ_CST);
     s->sr = sr;
     s->host_rate = (uint32_t)lrintf(sr);
     for (int i = 0; i < P_NUM; i++)
@@ -88,7 +89,7 @@ static int oot_init_ex(void *mem, void *fast, float sr, uint32_t max_block, cons
     s->note = -1;
     if (amyx_rs_init(&s->rs, (char *)mem + state_size(), 2, OOT_CHUNK, native_rates[0], s->host_rate))
         return -1;
-    atomic_store(&s->load_req, 1);   // the loading runs in background() (called after init_ex)
+    __atomic_store_n(&s->load_req, 1, __ATOMIC_SEQ_CST);   // the loading runs in background() (called after init_ex)
     host->status(host->ctx, "loading");
     return 0;
 }
@@ -126,7 +127,7 @@ static int fill_rom(void *block, void *ctx)
 static int oot_background(void *mem)
 {
     oot_rom_t *s = (oot_rom_t *)mem;
-    if (!atomic_exchange(&s->load_req, 0))
+    if (!__atomic_exchange_n(&s->load_req, 0, __ATOMIC_SEQ_CST))
         return 0;
     const amyx_dsp_host_t *h = s->host;
     int64_t sz = h->file_size(h->ctx, OOT_ROM_PATH);
@@ -140,7 +141,7 @@ static int oot_background(void *mem)
         h->status(h->ctx, "ERROR: " OOT_ROM_PATH ": bad format");
         return 0;
     }
-    atomic_store_explicit(&s->rom, d, memory_order_release);   // names and wave complete: publish
+    __atomic_store_n(&s->rom, d, __ATOMIC_RELEASE);   // names and wave complete: publish
     h->status(h->ctx, "");
     return 0;
 }
@@ -178,7 +179,7 @@ static void render_chunk(void *ctx, float *const *out, uint32_t n)
 static void oot_process(void *mem, amyx_dsp_io_t *io)
 {
     oot_rom_t *s = (oot_rom_t *)mem;
-    render_ctx_t rc = { s, atomic_load_explicit(&s->rom, memory_order_acquire) };
+    render_ctx_t rc = { s, __atomic_load_n(&s->rom, __ATOMIC_ACQUIRE) };
     float tmp_l[256], tmp_r[256];
     for (uint32_t done = 0; done < io->n;) {
         uint32_t k = io->n - done > 256 ? 256 : io->n - done;
@@ -212,7 +213,7 @@ static void oot_param_str(void *mem, uint32_t i, float v, char *buf, uint32_t le
     oot_rom_t *s = (oot_rom_t *)mem;
     int k = (int)floorf(v + 0.5f);
     if (i == P_PROGRAM) {
-        const oot_rom_data_t *d = atomic_load_explicit(&s->rom, memory_order_acquire);
+        const oot_rom_data_t *d = __atomic_load_n(&s->rom, __ATOMIC_ACQUIRE);
         snprintf(buf, len, "%s", d && k >= 0 && (uint32_t)k < d->count ? d->names[k] : "");
     } else if (i == P_NATIVE) {
         snprintf(buf, len, "%u Hz", (unsigned)native_rates[k < 0 ? 0 : k > 2 ? 2 : k]);
